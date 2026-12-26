@@ -1,0 +1,303 @@
+pub mod builder;
+pub mod commit;
+pub mod diff;
+pub mod server;
+pub mod store;
+
+use crate::engine::SvnEngine;
+use crate::review::store::ReviewStore;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub const UI_HTML: &str = include_str!("ui.html");
+
+fn open_flag(args: &Value, default_val: bool) -> bool {
+    args.get("open").or_else(|| args.get("open_browser")).and_then(|v| v.as_bool()).unwrap_or(default_val)
+}
+
+pub fn open_review_in_browser(store: &ReviewStore, id: &str, open_browser: bool) -> Result<Value, String> {
+    let data_dir = &store.engine.cache.data_dir;
+    let info = server::ensure_review_server(data_dir)?;
+    let url = format!("http://127.0.0.1:{}/r/{}?k={}", info.port, id, info.token);
+    let mut opened = false;
+    if open_browser {
+        opened = server::open_url_in_browser(&url);
+    }
+    Ok(json!({
+        "review_id": id,
+        "review_url": url,
+        "browser_opened": opened,
+        "server_running": true,
+        "server_port": info.port,
+    }))
+}
+
+fn post_process_review_created(store: &ReviewStore, res: Value, args: &Value) -> Result<Value, String> {
+    let id = res.get("review_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut out = res;
+    let want_open = open_flag(args, true);
+    let review_json_path = store.reviews_dir().join(&id).join("review.json");
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("review_json_path".into(), json!(review_json_path));
+    }
+    if !want_open {
+        // When caller explicitly passes open=false, only persist the artifact; do NOT spawn background server
+        if let Some(info) = server::probe_running_server(&store.engine.cache.data_dir) {
+            out["review_url"] = json!(format!("http://127.0.0.1:{}/r/{}?k={}", info.port, id, info.token));
+            out["server_running"] = json!(true);
+        } else {
+            out["review_url"] = Value::Null;
+            out["server_running"] = json!(false);
+            out["note"] = json!("审阅单已落盘保存（open=false 未拉起浏览器/HTTP服务）。需要查看时调用 svn_review_open 或 svn-agent review open <id>。");
+        }
+        return Ok(out);
+    }
+    let open_info = open_review_in_browser(store, &id, true)?;
+    if let Some(obj) = out.as_object_mut() {
+        for (k, v) in open_info.as_object().unwrap() {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(out)
+}
+
+pub fn create_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
+    let store = ReviewStore::new(engine.clone());
+    let kind = args
+        .get("kind")
+        .or_else(|| args.get("source"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if args.get("wc_path").is_some() {
+                "wc_local".into()
+            } else if args.get("dst_url").is_some() || args.get("dst").is_some() {
+                "merge".into()
+            } else if args.get("ops").is_some() {
+                "ops".into()
+            } else {
+                "edit".into()
+            }
+        });
+
+    let res = match kind.as_str() {
+        "edit" => builder::build_from_edit(&store, args)?,
+        "ops" | "commit" => builder::build_from_ops(&store, args)?,
+        "merge" => builder::build_from_merge(&store, args)?,
+        "sparse_merge" | "sparse_wc_merge" => {
+            let mut a = args.clone();
+            a["mode"] = json!("sparse_wc");
+            builder::build_from_merge(&store, &a)?
+        }
+        "wc_local" | "local_wc" => builder::build_from_wc_local(&store, args)?,
+        other => return Err(format!("不支持的 review kind '{}'", other)),
+    };
+    // Persist rebuild_spec for one-click/one-tool rebuild-in-place later
+    if let Some(rid) = res.get("review_id").and_then(|v| v.as_str()) {
+        if let Ok(mut m) = store.get_meta(rid) {
+            let mut spec = args.clone();
+            if let Some(obj) = spec.as_object_mut() {
+                obj.insert("kind".into(), json!(kind));
+            }
+            m["rebuild_spec"] = spec;
+            let _ = store.save_meta(&m);
+        }
+    }
+    post_process_review_created(&store, res, args)
+}
+
+pub fn list_reviews_tool(engine: &Arc<SvnEngine>, args: &Value) -> Value {
+    let store = ReviewStore::new(engine.clone());
+    let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50) as usize;
+    let state_filter = args.get("state").and_then(|v| v.as_str());
+    let items = store.list_reviews(limit, state_filter);
+    let srv = server::review_status_value(&engine.cache.data_dir);
+    json!({"ok": true, "count": items.len(), "reviews": items, "server": srv})
+}
+
+pub fn get_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
+    let store = ReviewStore::new(engine.clone());
+    let id = args
+        .get("review_id")
+        .or_else(|| args.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("svn_review_get 需要 review_id")?;
+    let with_diff = args.get("with_diff").and_then(|v| v.as_bool()).unwrap_or(true);
+    let full = store.get_full_review(id, with_diff, args.get("file_id").and_then(|v| v.as_str()))?;
+    // If not including text, keep hunks omitted and give a concise structured summary for LLM context efficiency
+    if !with_diff {
+        let mut compact = full;
+        if let Some(fs) = compact.get("files_view").and_then(|v| v.as_array()).cloned() {
+            let slim: Vec<Value> = fs
+                .iter()
+                .map(|f| {
+                    json!({
+                        "id": f.get("id"), "path": f.get("path"), "change": f.get("change"),
+                        "included": f.get("included"), "reviewed": f.get("reviewed"), "conflicted": f.get("conflicted"),
+                        "additions": f.get("additions"), "deletions": f.get("deletions"),
+                        "comments": f.get("comments"), "comment": f.get("comment"), "prop_changes": f.get("prop_changes"),
+                        "diff_preview": f.get("diff_preview"),
+                    })
+                })
+                .collect();
+            compact["files_view"] = json!(slim);
+        }
+        return Ok(compact);
+    }
+    // Even with diff, slim down huge raw fields for MCP consumption
+    let mut compact = full;
+    if let Some(fs) = compact.get("files_view").and_then(|v| v.as_array()).cloned() {
+        let slim: Vec<Value> = fs
+            .iter()
+            .map(|f| {
+                let mut c = f.clone();
+                // Remove internal blob hash & huge fields not needed by agent
+                if let Some(obj) = c.as_object_mut() {
+                    obj.remove("old_blob");
+                    obj.remove("new_blob");
+                    obj.remove("diff_preview");
+                    // Provide unified-style patch text succinctly
+                    if let (Some(old_t), Some(new_t)) = (f.get("old_text").and_then(|v| v.as_str()), f.get("new_text").and_then(|v| v.as_str())) {
+                        if let Some(rel) = f.get("path").and_then(|v| v.as_str()) {
+                            let dt = crate::ffi::diff_strings(old_t.as_bytes(), new_t.as_bytes(), &format!("a/{}", rel), &format!("b/{}", rel)).unwrap_or_default();
+                            obj.insert("diff".into(), json!(dt));
+                        }
+                    }
+                    obj.remove("old_text");
+                    obj.remove("new_text");
+                }
+                c
+            })
+            .collect();
+        compact["files_view"] = json!(slim);
+    }
+    Ok(compact)
+}
+
+pub fn update_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
+    let store = ReviewStore::new(engine.clone());
+    let id = args
+        .get("review_id")
+        .or_else(|| args.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("svn_review_update 需要 review_id")?;
+
+    // Allow resolved_overrides map keyed by file path (convenient for Agent resolving merge conflicts)
+    if let Some(ov) = args.get("resolved_overrides").and_then(|v| v.as_object()) {
+        let meta = store.get_meta(id)?;
+        let files = meta.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let mut edits = Vec::new();
+        for (k, v) in ov {
+            if let Some(content) = v.as_str() {
+                if let Some(f) = files.iter().find(|f| {
+                    f.get("path").and_then(|v| v.as_str()) == Some(k.as_str())
+                        || f.get("id").and_then(|v| v.as_str()) == Some(k.as_str())
+                }) {
+                    if let Some(fid) = f.get("id").and_then(|v| v.as_str()) {
+                        edits.push(json!({"id": fid, "content": content}));
+                    }
+                }
+            }
+        }
+        if !edits.is_empty() {
+            store.apply_client_patch(id, &json!({"file_edits": edits}))?;
+        }
+    }
+
+    if let (Some(fid), Some(content)) = (
+        args.get("file_id").and_then(|v| v.as_str()),
+        args.get("content").and_then(|v| v.as_str()),
+    ) {
+        store.apply_client_patch(id, &json!({"file_edits": [{"id": fid, "content": content}]}))?;
+    }
+
+    // Rebuild in place: keep same review_id, comments & URL, replace code content with freshly computed diffs, state -> pending, iteration+1
+    if let Some(upd) = args.get("rebuild") {
+        if !upd.is_null() {
+            let meta = store.get_meta(id)?;
+            let mut build_args: Value = meta.get("rebuild_spec").cloned().unwrap_or(json!({}));
+            if let Some(obj) = upd.as_object() {
+                for (k, v) in obj {
+                    build_args[k] = v.clone();
+                }
+            }
+            // Also accept top-level rebuild params when rebuild=true
+            if upd.as_bool() == Some(true) {
+                for key in ["url", "old_text", "new_text", "content", "ops", "base_url", "src_url", "dst_url", "revs", "message", "mode"] {
+                    if let Some(v) = args.get(key) {
+                        build_args[key] = v.clone();
+                    }
+                }
+            }
+            build_args["open"] = json!(false);
+            let kind_b = build_args.get("kind").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| {
+                let k0 = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("edit");
+                if k0 == "zero_wc_merge" || k0 == "sparse_wc_merge" { "merge".into() } else if k0 == "edit" { "edit".into() } else { "ops".into() }
+            });
+            build_args["kind"] = json!(kind_b);
+            let fresh = create_review_tool(engine, &build_args)?;
+            let res = store.rebuild_in_place(id, fresh)?;
+            return Ok(res);
+        }
+    }
+
+    // Auto-persist rebuild_spec on create so rebuild without args is easy:
+    let mut patch = args.clone();
+    if let Some(m) = patch.get("review_note").and_then(|v| v.as_str()) {
+        patch["review_note"] = json!(m);
+    }
+    // If action is approve/reject/reopen/discard, apply_client_patch handles it (fingerprint recorded on approve)
+    let summary = store.apply_client_patch(id, &patch)?;
+    Ok(json!({"ok": true, "summary": summary}))
+}
+
+pub fn commit_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
+    let store = ReviewStore::new(engine.clone());
+    let id = args
+        .get("review_id")
+        .or_else(|| args.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("svn_review_commit 需要 review_id")?;
+    let opts = json!({
+        "approve_first": args.get("approve_first").and_then(|v| v.as_bool()).unwrap_or(false),
+        "force_approve": args.get("force_approve").and_then(|v| v.as_bool()).unwrap_or(false),
+        "allow_placeholder_message": args.get("allow_placeholder_message").and_then(|v| v.as_bool()).unwrap_or(false),
+        "by": args.get("by").and_then(|v| v.as_str()).unwrap_or("agent"),
+    });
+    if let Some(m) = args.get("message").and_then(|v| v.as_str()) {
+        let _ = m;
+    }
+    if let Some(m) = args.get("message").and_then(|v| v.as_str()) {
+        store.apply_client_patch(id, &json!({"message": m}))?;
+    }
+    store.commit_review(id, "agent", &opts)
+}
+
+pub fn dry_run_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
+    let store = ReviewStore::new(engine.clone());
+    let id = args
+        .get("review_id")
+        .or_else(|| args.get("id"))
+        .and_then(|v| v.as_str())
+        .ok_or("svn_review_dry_run 需要 review_id")?;
+    store.dry_run_review(id, Some(args))
+}
+
+pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
+    let store = ReviewStore::new(engine.clone());
+    let open_browser = open_flag(args, true);
+    if let Some(id) = args.get("review_id").or_else(|| args.get("id")).and_then(|v| v.as_str()) {
+        let mut out = open_review_in_browser(&store, id, open_browser)?;
+        let meta = store.get_meta(id).ok();
+        if let Some(m) = meta {
+            out["state"] = m.get("state").cloned().unwrap_or(json!("pending"));
+            out["title"] = m.get("title").cloned().unwrap_or(Value::Null);
+        }
+        return Ok(out);
+    }
+    let data_dir = &engine.cache.data_dir;
+    let info = server::ensure_review_server(data_dir)?;
+    let base = format!("http://127.0.0.1:{}?k={}", info.port, info.token);
+    let opened = if open_browser { server::open_url_in_browser(&base) } else { false };
+    Ok(json!({"review_url": base, "browser_opened": opened, "server_running": true, "port": info.port}))
+}

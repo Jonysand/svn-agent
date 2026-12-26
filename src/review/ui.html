@@ -1,0 +1,1119 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SVN 代码审阅 · svn-agent</title>
+<style>
+:root {
+  --bg: #f6f8fa; --panel: #ffffff; --panel2: #f6f8fa; --border: #d0d7de; --border-light: #e8ecef;
+  --fg: #1f2328; --muted: #656d76; --accent: #0969da; --accent-bg: #ddf4ff;
+  --green: #1a7f37; --green-bg: #dafbe1; --green-word: #86efac;
+  --red: #cf222e; --red-bg: #ffebe9; --red-word: #ff9d97;
+  --yellow: #9a6700; --yellow-bg: #fff8c5; --purple: #8250df; --purple-bg: #fbefff;
+  --shadow: 0 1px 2px rgba(31,35,40,0.06), 0 3px 10px rgba(31,35,40,0.04);
+  --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, "Liberation Mono", "Microsoft YaHei", monospace;
+}
+[data-theme="dark"] {
+  --bg: #0d1117; --panel: #161b22; --panel2: #1c2128; --border: #30363d; --border-light: #21262d;
+  --fg: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --accent-bg: #121d2f;
+  --green: #3fb950; --green-bg: #12261e; --green-word: #1f6e43;
+  --red: #f85149; --red-bg: #2d1517; --red-word: #8e1d21;
+  --yellow: #d29922; --yellow-bg: #2b2110; --purple: #d2a8ff; --purple-bg: #241631;
+  --shadow: 0 1px 3px rgba(0,0,0,0.4);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+.topbar { position: sticky; top: 0; z-index: 50; display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border); box-shadow: var(--shadow); }
+.brand { font-weight: 700; font-size: 15px; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
+.brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
+.top-title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 36vw; }
+.spacer { flex: 1; }
+.badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid transparent; white-space: nowrap; }
+.b-pending { background: var(--yellow-bg); color: var(--yellow); }
+.b-approved { background: var(--accent-bg); color: var(--accent); }
+.b-committed { background: var(--green-bg); color: var(--green); }
+.b-rejected, .b-discarded { background: var(--red-bg); color: var(--red); }
+.b-muted { background: var(--panel2); color: var(--muted); border-color: var(--border); }
+.b-conflict { background: var(--red-bg); color: var(--red); border-color: var(--red); }
+.stat-add { color: var(--green); font-weight: 600; font-family: var(--mono); font-size: 12px; }
+.stat-del { color: var(--red); font-weight: 600; font-family: var(--mono); font-size: 12px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel); color: var(--fg); font-size: 13px; font-weight: 500; transition: filter .12s, background .12s; white-space: nowrap; }
+.btn:hover { background: var(--panel2); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-sm { padding: 3px 8px; font-size: 12px; }
+.btn-primary { background: #1f883d; border-color: rgba(0,0,0,0.12); color: #fff; }
+.btn-primary:hover { background: #1a7f37; }
+.btn-accent { background: var(--accent); border-color: transparent; color: #fff; }
+.btn-accent:hover { filter: brightness(0.92); }
+.btn-danger { color: var(--red); }
+.btn-outline-accent { color: var(--accent); border-color: var(--accent); }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.seg button { border: 0; background: var(--panel); padding: 4px 10px; font-size: 12px; color: var(--muted); }
+.seg button.active { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.layout { display: grid; grid-template-columns: 280px 1fr 310px; height: calc(100vh - 57px); }
+.layout.hide-left { grid-template-columns: 0 1fr 310px; }
+.layout.hide-left.hide-right { grid-template-columns: 0 1fr 0; }
+.layout.hide-right { grid-template-columns: 280px 1fr 0; }
+.layout.hide-left .sidebar-left, .layout.hide-right .sidebar-right { display: none; }
+.sidebar-left { background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 12px 10px; }
+.sidebar-right { background: var(--panel); border-left: 1px solid var(--border); overflow-y: auto; padding: 14px 14px 24px; }
+.main { overflow-y: auto; padding: 14px 20px 90px; scroll-behavior: smooth; }
+.side-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-weight: 600; font-size: 13px; }
+.search { width: 100%; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 12.5px; margin-bottom: 8px; outline: none; }
+.search:focus, textarea:focus, input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(9,105,218,0.12); outline: none; }
+.file-item { display: flex; align-items: flex-start; gap: 7px; padding: 7px 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; margin-bottom: 2px; }
+.file-item:hover { background: var(--bg); }
+.file-item.active { background: var(--accent-bg); border-color: rgba(9,105,218,0.25); }
+.file-item input[type=checkbox] { margin-top: 3px; flex-shrink: 0; accent-color: var(--accent); }
+.fi-body { flex: 1; min-width: 0; }
+.fi-name { font-family: var(--mono); font-size: 12px; word-break: break-all; line-height: 1.35; }
+.fi-dir { color: var(--muted); }
+.fi-meta { display: flex; align-items: center; gap: 6px; margin-top: 3px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+.tag { display: inline-block; min-width: 18px; text-align: center; padding: 0 4px; border-radius: 4px; font-family: var(--mono); font-size: 10.5px; font-weight: 700; }
+.tag-A { background: var(--green-bg); color: var(--green); }
+.tag-M { background: var(--yellow-bg); color: var(--yellow); }
+.tag-D { background: var(--red-bg); color: var(--red); }
+.tag-P { background: var(--purple-bg); color: var(--purple); }
+.reviewed-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; }
+.toolbar { position: sticky; top: -14px; z-index: 30; background: var(--bg); padding: 2px 0 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; border-bottom: 1px solid var(--border-light); margin-bottom: 12px; }
+.toolbar label.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); user-select: none; cursor: pointer; }
+.file-card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px; overflow: hidden; box-shadow: var(--shadow); scroll-margin-top: 60px; }
+.file-card.has-conflict { border-color: var(--red); }
+.fc-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--panel2); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.fc-head.collapsed { border-bottom: 0; }
+.fc-path { font-family: var(--mono); font-size: 12.5px; font-weight: 600; word-break: break-all; }
+.fc-url { font-size: 11px; color: var(--muted); word-break: break-all; width: 100%; margin-top: -4px; font-family: var(--mono); opacity: 0.85; }
+.fc-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.conflict-banner { background: var(--red-bg); color: var(--fg); padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }
+.props-box { padding: 10px 14px; background: var(--purple-bg); border-bottom: 1px solid var(--border); font-family: var(--mono); font-size: 12px; }
+.prop-row { margin-bottom: 8px; padding: 6px 8px; border-radius: 4px; background: var(--panel); }
+.prop-old { color: var(--red); white-space: pre-wrap; word-break: break-all; }
+.prop-new { color: var(--green); white-space: pre-wrap; word-break: break-all; }
+.hunk { border-top: 1px solid var(--border-light); }
+.hunk:first-child { border-top: 0; }
+.hunk-hdr { background: var(--accent-bg); color: var(--accent); font-family: var(--mono); font-size: 11.5px; padding: 3px 12px; display: flex; justify-content: space-between; }
+.diff-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--mono); font-size: 12px; line-height: 1.55; }
+.diff-table col.c-gut { width: 52px; }
+.diff-table col.c-sign { width: 22px; }
+.diff-table td { padding: 0 8px; vertical-align: top; white-space: pre; overflow: hidden; text-overflow: clip; }
+.wrap-on .diff-table td { white-space: pre-wrap; word-break: break-all; }
+.gut { color: var(--muted); text-align: right; user-select: none; background: var(--panel); border-right: 1px solid var(--border-light); position: relative; font-size: 11px; padding: 0 6px !important; }
+.gut:hover .add-comment-btn { display: inline-block; }
+.add-comment-btn { display: none; position: absolute; left: 3px; top: 1px; background: var(--accent); color: #fff; border: 0; border-radius: 3px; font-size: 10px; line-height: 15px; padding: 0 4px; }
+.sign { text-align: center; user-select: none; padding: 0 !important; width: 22px; color: var(--muted); }
+.diff-wrap { overflow-x: auto; }
+.diff-table td { min-width: 0; }
+td.ln-del { background: var(--red-bg); }
+td.ln-add { background: var(--green-bg); }
+td.sign-del { background: var(--red-bg); color: var(--red); }
+td.sign-add { background: var(--green-bg); color: var(--green); }
+span.word-del { background: var(--red-word); border-radius: 3px; font-weight: 600; box-shadow: inset 0 -1px 0 rgba(207,34,46,0.35); }
+span.word-add { background: var(--green-word); border-radius: 3px; font-weight: 600; box-shadow: inset 0 -1px 0 rgba(26,127,55,0.35); }
+.comment-box-inline { background: var(--panel2); padding: 8px 14px; border-left: 3px solid var(--accent); font-family: -apple-system, "Microsoft YaHei", sans-serif; font-size: 12.5px; }
+.comment-box-inline textarea { width: 100%; min-height: 54px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel); resize: vertical; }
+.cm-item { background: var(--yellow-bg); border-left: 3px solid var(--yellow); margin: 4px 8px; padding: 6px 10px; border-radius: 4px; font-size: 12px; display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+.cm-item .cm-loc { font-family: var(--mono); color: var(--muted); font-size: 11px; margin-right: 6px; }
+.editor-area { width: 100%; min-height: 360px; max-height: 75vh; padding: 12px 14px; border: 0; background: var(--panel); color: var(--fg); font-family: var(--mono); font-size: 12.5px; line-height: 1.6; resize: vertical; display: block; white-space: pre; overflow: auto; tab-size: 4; }
+.empty-box { text-align: center; color: var(--muted); padding: 60px 20px; font-size: 14px; }
+.side-section { border-bottom: 1px solid var(--border-light); padding-bottom: 14px; margin-bottom: 14px; }
+.side-label { font-weight: 600; font-size: 12.5px; margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between; }
+.side-section input[type=text], .side-section textarea { width: 100%; padding: 7px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 12.5px; resize: vertical; }
+.hint { font-size: 11.5px; color: var(--muted); margin-top: 4px; line-height: 1.45; }
+.check-ok { color: var(--green); font-weight: 600; font-size: 12px; }
+.check-fail { color: var(--red); font-weight: 600; font-size: 12px; }
+.check-pending { color: var(--muted); font-size: 12px; }
+.stack { display: flex; flex-direction: column; gap: 8px; }
+.toast-wrap { position: fixed; top: 68px; right: 20px; z-index: 200; display: flex; flex-direction: column; gap: 8px; max-width: 460px; }
+.toast { background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--accent); box-shadow: 0 8px 24px rgba(0,0,0,0.14); border-radius: 8px; padding: 10px 14px; font-size: 13px; white-space: pre-wrap; word-break: break-word; animation: fadeIn .18s ease-out; }
+.toast.err { border-left-color: var(--red); }
+.toast.ok { border-left-color: var(--green); }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+.modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,0.45); z-index: 300; display: none; align-items: center; justify-content: center; padding: 20px; }
+.modal-mask.show { display: flex; }
+.modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; width: 580px; max-width: 96vw; max-height: 90vh; overflow-y: auto; padding: 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.25); }
+.modal h3 { margin: 0 0 12px; font-size: 16px; }
+.kv { font-size: 13px; margin-bottom: 6px; }
+.kv b { display: inline-block; min-width: 90px; color: var(--muted); font-weight: 500; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.pill-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.pill { background: var(--panel2); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; font-size: 11px; font-family: var(--mono); }
+.commit-banner { background: var(--green-bg); border: 1px solid rgba(26,127,55,0.35); color: var(--fg); border-radius: 8px; padding: 14px 18px; margin-bottom: 14px; }
+.reject-banner { background: var(--red-bg); border: 1px solid rgba(207,34,46,0.35); border-radius: 8px; padding: 12px 16px; margin-bottom: 14px; }
+.filter-pills { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
+.filter-pills .btn-sm.active { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-thumb { background: rgba(128,128,128,0.3); border-radius: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-dot"></span> SVN 代码审阅</div>
+  <button class="btn btn-sm" id="btnToggleLeft" title="显示/隐藏文件列表">☰ 文件</button>
+  <div class="top-title" id="topTitle">加载中…</div>
+  <span class="badge b-muted" id="topState">…</span>
+  <span id="topStats"></span>
+  <span class="spacer"></span>
+  <a class="btn btn-sm" id="linkAllReviews" href="#">全部审阅单</a>
+  <button class="btn btn-sm" id="btnTheme" title="切换深浅色主题">🌓</button>
+  <button class="btn btn-sm" id="btnToggleRight" title="显示/隐藏审阅面板">审阅面板 ⇥</button>
+</header>
+<div class="layout" id="layout">
+  <aside class="sidebar-left">
+    <div class="side-head"><span>变更文件 (<span id="fileCnt">0</span>)</span><button class="btn btn-sm" id="btnToggleAllChk" title="全选/取消">全选</button></div>
+    <input class="search" id="fileSearch" placeholder="过滤文件名…">
+    <div class="filter-pills">
+      <button class="btn btn-sm active" data-f="all">全部</button>
+      <button class="btn btn-sm" data-f="unreviewed">未阅</button>
+      <button class="btn btn-sm" data-f="conflict">冲突</button>
+    </div>
+    <div id="fileList"></div>
+  </aside>
+  <main class="main" id="mainPane">
+    <div id="bannerArea"></div>
+    <div class="toolbar">
+      <div class="seg" id="viewSeg">
+        <button data-v="split" class="active">并排对比</button>
+        <button data-v="inline">行内 Diff</button>
+      </div>
+      <label class="chk"><input type="checkbox" id="chkWrap"> 自动换行</label>
+      <label class="chk"><input type="checkbox" id="chkOnlyUnreviewed"> 只看未阅</label>
+      <span class="spacer"></span>
+      <span style="font-size:12px;color:var(--muted)">快捷键: j/k 切文件 · s 切视图 · 点行号左侧 + 写行内意见</span>
+      <button class="btn btn-sm" id="btnRefresh">↻ 刷新</button>
+      <button class="btn btn-sm" id="btnExpandAll">全部展开</button>
+    </div>
+    <div id="fileCards"><div class="empty-box">正在加载审阅内容…</div></div>
+  </main>
+  <aside class="sidebar-right" id="sideRight"></aside>
+</div>
+<div class="toast-wrap" id="toastWrap"></div>
+<div class="modal-mask" id="modalMask"><div class="modal" id="modalBody"></div></div>
+<script>
+const state = {
+  id: null, review: null, view: 'split', wrap: false, onlyUnreviewed: false,
+  search: '', filter: 'all', collapsed: new Set(), editing: new Map(), dirtyEditor: new Set(),
+  activeFileId: null, openCommentAt: null, dirtyForm: false, listFilter: '',
+};
+const TOKEN = new URLSearchParams(location.search).get('k') || '';
+const isListPage = location.pathname === '/' || location.pathname === '/index.html';
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function withToken(url) {
+  const sep = url.includes('?') ? '&' : '?';
+  return url + sep + 'k=' + encodeURIComponent(TOKEN);
+}
+async function api(path, method='GET', body=null) {
+  const opts = { method, headers: { 'X-Review-Token': TOKEN } };
+  if (body !== null) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+  const r = await fetch(path, opts);
+  const data = await r.json();
+  if (!r.ok && data.ok !== false) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+function toast(msg, kind='') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  document.getElementById('toastWrap').appendChild(el);
+  setTimeout(() => el.remove(), kind === 'err' ? 9000 : 4500);
+}
+function fmtTime(sec) {
+  if (!sec) return '-';
+  const d = new Date(sec * 1000);
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+function stateBadge(st) {
+  const map = { pending: ['待审阅', 'b-pending'], approved: ['已批准 · 待提交', 'b-approved'], committed: ['已提交', 'b-committed'], rejected: ['已驳回', 'b-rejected'], discarded: ['已丢弃', 'b-discarded'], committing: ['提交中…', 'b-pending'] };
+  const [txt, cls] = map[st] || [st || '未知', 'b-muted'];
+  return `<span class="badge ${cls}">${txt}</span>`;
+}
+function changeTag(c, conflicted) {
+  if (conflicted) return '<span class="tag tag-D" title="有冲突">!</span>';
+  const m = { added: 'A', modified: 'M', modified_or_added: 'M', deleted: 'D', props: 'P', mkdir: 'A', copied: 'A' };
+  return `<span class="tag tag-${m[c] || 'M'}">${m[c] || 'M'}</span>`;
+}
+
+function kindLabel(k) {
+  const m = { ops: '零Checkout批量提交', edit: '单文件修改', zero_wc_merge: '内存三方合并 (zero_wc)', sparse_wc_merge: '稀疏工作副本官方合并 (sparse_wc)', wc_local: '本地工作副本改动' };
+  return m[k] || k;
+}
+
+// ---------------- LIST PAGE ----------------
+async function renderListPage() {
+  document.getElementById('topTitle').textContent = '审阅单列表';
+  document.getElementById('topState').outerHTML = '';
+  document.getElementById('linkAllReviews').href = withToken('/');
+  document.querySelector('.layout').style.gridTemplateColumns = '1fr';
+  document.querySelector('.sidebar-left').style.display = 'none';
+  document.getElementById('sideRight').style.display = 'none';
+  const main = document.getElementById('mainPane');
+  const r = await api('/api/reviews', 'GET');
+  const items = r.reviews || [];
+  const rows = items.map(it => `
+    <tr style="border-bottom:1px solid var(--border-light)">
+      <td style="padding:10px 8px"><a href="${withToken('/r/' + encodeURIComponent(it.id))}" style="color:var(--accent);text-decoration:none;font-weight:600">${esc(it.title)}</a>
+        <div class="mono" style="color:var(--muted);font-size:11px">${esc(it.id)} · ${esc(kindLabel(it.kind))}</div></td>
+      <td style="padding:10px 8px">${stateBadge(it.state)}</td>
+      <td style="padding:10px 8px;font-size:12px">${it.files_count} 文件<br><span class="stat-add">+${it.total_additions || 0}</span> <span class="stat-del">-${it.total_deletions || 0}</span></td>
+      <td style="padding:10px 8px;font-size:12px;max-width:320px;word-break:break-all">${esc(it.message)}${it.commit_revision ? `<div class="mono" style="color:var(--green);font-weight:600">r${it.commit_revision}</div>` : ''}</td>
+      <td style="padding:10px 8px;font-size:12px;color:var(--muted)">${fmtTime(it.updated_at)}</td>
+      <td style="padding:10px 8px"><a class="btn btn-sm" href="${withToken('/r/' + encodeURIComponent(it.id))}">打开审阅</a></td>
+    </tr>`).join('');
+  main.innerHTML = `
+    <div style="max-width:1200px;margin:0 auto">
+      <div style="display:flex;align-items:center;gap:10px;margin:8px 0 14px">
+        <h2 style="margin:0;font-size:18px">SVN 待审 / 历史审阅单</h2>
+        <span class="spacer"></span>
+        <button class="btn" onclick="renderListPage()">↻ 刷新</button>
+        <button class="btn btn-accent" id="btnNewReview">+ 新建审阅单</button>
+      </div>
+      <div style="background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden">
+        <table style="width:100%;border-collapse:collapse">
+          <thead><tr style="background:var(--panel2);text-align:left;font-size:12px;color:var(--muted)">
+            <th style="padding:9px 8px">标题 / ID / 类型</th><th style="padding:9px 8px">状态</th><th style="padding:9px 8px">规模</th><th style="padding:9px 8px">提交说明</th><th style="padding:9px 8px">更新时间</th><th style="padding:9px 8px"></th>
+          </tr></thead>
+          <tbody>${rows || '<tr><td colspan="6" class="empty-box">暂无审阅单。让 Agent 用 svn_review_create / svn_edit(review=true) / svn_merge(review=true) 创建，或点右上角「新建审阅单」。</td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>`;
+  document.getElementById('btnNewReview').onclick = openCreateModal;
+}
+
+function openCreateModal() {
+  const m = document.getElementById('modalBody');
+  m.innerHTML = `
+    <h3>新建代码审阅单</h3>
+    <div class="stack">
+      <div><label>类型</label><select id="crKind" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px">
+        <option value="edit">修改单个远程文件（old_text → new_text 或全文）</option>
+        <option value="ops">批量远程操作 JSON（ops 数组）</option>
+        <option value="merge">跨分支合并预演（zero_wc 内存合并）</option>
+      </select></div>
+      <div id="crFieldsEdit">
+        <div style="margin-bottom:8px"><label>文件 URL</label><input type="text" id="crUrl" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px" placeholder="https://svn.example.com/repo/trunk/src/main.py"></div>
+        <div style="margin-bottom:8px"><label>要替换的原内容 old_text（留空则需直接填下方全文）</label><textarea id="crOld" rows="3" style="width:100%;border:1px solid var(--border);border-radius:6px"></textarea></div>
+        <div style="margin-bottom:8px"><label>新内容 new_text（或完整文件内容）</label><textarea id="crNew" rows="5" style="width:100%;border:1px solid var(--border);border-radius:6px"></textarea></div>
+      </div>
+      <div id="crFieldsOps" style="display:none">
+        <label>ops JSON 数组（相对 base_url 或绝对 URL）</label>
+        <input type="text" id="crBaseUrl" placeholder="base_url（可选）" style="width:100%;padding:6px;margin:4px 0;border:1px solid var(--border);border-radius:6px">
+        <textarea id="crOps" rows="7" placeholder='[{"action":"put","path":"a.py","content":"print(1)\n"}]' style="width:100%;border:1px solid var(--border);border-radius:6px"></textarea>
+      </div>
+      <div id="crFieldsMerge" style="display:none">
+        <div style="margin-bottom:6px"><label>源分支 src_url</label><input id="crSrc" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px"></div>
+        <div style="margin-bottom:6px"><label>目标分支 dst_url</label><input id="crDst" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px"></div>
+        <div style="margin-bottom:6px"><label>版本号 revs（逗号分隔）或 issue 关键字</label><input id="crRevs" placeholder="101,102 或 issue:12345" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px"></div>
+      </div>
+      <div><label>提交说明（Commit Message）</label><input type="text" id="crMsg" value="" placeholder="提交说明（按仓库要求填写）" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+        <button class="btn" id="crCancel">取消</button>
+        <button class="btn btn-accent" id="crSubmit">生成审阅单</button>
+      </div>
+    </div>`;
+  document.getElementById('modalMask').classList.add('show');
+  const toggle = () => {
+    const k = document.getElementById('crKind').value;
+    document.getElementById('crFieldsEdit').style.display = k === 'edit' ? '' : 'none';
+    document.getElementById('crFieldsOps').style.display = k === 'ops' ? '' : 'none';
+    document.getElementById('crFieldsMerge').style.display = k === 'merge' ? '' : 'none';
+  };
+  document.getElementById('crKind').onchange = toggle;
+  document.getElementById('crCancel').onclick = closeModal;
+  document.getElementById('crSubmit').onclick = async () => {
+    try {
+      const k = document.getElementById('crKind').value;
+      const msg = document.getElementById('crMsg').value.trim();
+      const payload = { kind: k === 'edit' ? 'edit' : (k === 'merge' ? 'merge' : 'ops'), message: msg || undefined };
+      if (k === 'edit') {
+        payload.url = document.getElementById('crUrl').value.trim();
+        const o = document.getElementById('crOld').value;
+        const n = document.getElementById('crNew').value;
+        if (o) { payload.old_text = o; payload.new_text = n; } else { payload.content = n; }
+      } else if (k === 'ops') {
+        payload.ops = JSON.parse(document.getElementById('crOps').value);
+        payload.base_url = document.getElementById('crBaseUrl').value.trim() || undefined;
+      } else {
+        payload.src_url = document.getElementById('crSrc').value.trim();
+        payload.dst_url = document.getElementById('crDst').value.trim();
+        const rv = document.getElementById('crRevs').value.trim();
+        if (rv.startsWith('issue:') || /^#?\d{5,6}$/.test(rv) && rv.replace('#','').length < 7 && !rv.includes(',')) {
+          payload.issue = rv.replace('issue:', '');
+        } else {
+          payload.revs = rv.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
+        }
+      }
+      const r = await api('/api/review/create', 'POST', payload);
+      closeModal();
+      location.href = withToken('/r/' + encodeURIComponent(r.result.review_id));
+    } catch (e) { toast('创建失败：' + e.message, 'err'); }
+  };
+}
+function closeModal() { document.getElementById('modalMask').classList.remove('show'); }
+
+// ---------------- DETAIL PAGE ----------------
+async function loadReview(initial=false) {
+  try {
+    const r = await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=1', 'GET');
+    if (!r.ok || !r.review) { document.getElementById('fileCards').innerHTML = `<div class="empty-box">${esc(r.error || '审阅单不存在')}</div>`; return; }
+    const incoming = r.review;
+    if (!initial && state.review) {
+      if (state.dirtyForm || state.editing.size > 0 || state.openCommentAt) {
+        // Local unsaved changes: only update if remote iteration didn't conflict
+        if (incoming.iteration !== state.review.iteration && !state.lastWarnedIter) {
+          state.lastWarnedIter = incoming.iteration;
+          toast('提示：Agent 或另一个窗口更新了审阅单。保存当前编辑后点「刷新」即可同步最新版本。');
+        }
+        return;
+      }
+      if (incoming.iteration === state.review.iteration && incoming.state === state.review.state &&
+          incoming.message === state.review.message && incoming.files.length === state.review.files.length &&
+          JSON.stringify(incoming.files.map(f=>[f.id,f.included,f.reviewed,f.comments&&f.comments.length,f.new_blob])) === JSON.stringify(state.review.files.map(f=>[f.id,f.included,f.reviewed,f.comments&&f.comments.length,f.new_blob]))) {
+        return;
+      }
+    }
+    const prevIter = state.review ? state.review.iteration : null;
+    if (prevIter !== null && incoming.iteration !== prevIter && state.review && incoming.iteration > prevIter) {
+      setTimeout(() => toast(`审阅内容已更新到第 ${incoming.iteration} 轮（代码已按意见刷新）`, 'ok'), 50);
+    }
+    const hadId = state.review && state.review.id === incoming.id;
+    if (!hadId) { state.collapsed = new Set(); }
+    state.review = incoming;
+    state.dirtyForm = false;
+    renderDetail();
+  } catch (e) {
+    if (initial) document.getElementById('fileCards').innerHTML = `<div class="empty-box">加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+function visibleFiles() {
+  if (!state.review) return [];
+  const s = state.search.toLowerCase();
+  return state.review.files.filter(f => {
+    if (s && !(f.path.toLowerCase().includes(s) || (f.url || '').toLowerCase().includes(s))) return false;
+    if (state.filter === 'unreviewed' && f.reviewed) return false;
+    if (state.filter === 'conflict' && !f.conflicted) return false;
+    if (state.onlyUnreviewed && f.reviewed && !f.included) return true;
+    if (state.onlyUnreviewed && f.reviewed) return false;
+    return true;
+  });
+}
+
+function renderDetail() {
+  const r = state.review;
+  if (!r) return;
+  document.getElementById('topTitle').textContent = r.title || r.id;
+  document.getElementById('topState').outerHTML = `<span id="topState">${stateBadge(r.state)}</span>`;
+  document.getElementById('topStats').innerHTML = `<span class="stat-add">+${r.total_additions || 0}</span> <span class="stat-del">-${r.total_deletions || 0}</span>`;
+  document.getElementById('fileCnt').textContent = String(r.files.length);
+  document.getElementById('linkAllReviews').href = withToken('/');
+  document.querySelectorAll('#viewSeg button').forEach(b => b.classList.toggle('active', b.dataset.v === state.view));
+  document.getElementById('chkWrap').checked = state.wrap;
+  document.getElementById('chkOnlyUnreviewed').checked = state.onlyUnreviewed;
+  document.querySelectorAll('.filter-pills .btn').forEach(b => b.classList.toggle('active', b.dataset.f === state.filter));
+  document.getElementById('mainPane').classList.toggle('wrap-on', state.wrap);
+
+  renderBanners();
+  renderFileList();
+  renderFileCards();
+  renderSidePanel();
+}
+
+function renderBanners() {
+  const r = state.review;
+  let html = '';
+  if (r.state === 'committed') {
+    const rev = (r.commit_result && (r.commit_result.revision || (r.commit_result.commit_result && r.commit_result.commit_result.revision))) || (r.commit_result && r.commit_result.revision);
+    html += `<div class="commit-banner"><b>✅ 已提交到 SVN</b> ${rev ? `Revision <span class="mono" style="font-weight:700">r${esc(rev)}</span>` : ''} · 提交时间 ${fmtTime(r.committed_at)} · 提交人 ${esc((r.commit_result && r.commit_result.author) || r.approved_by || '')}
+      ${r.commit_error ? '' : ''}</div>`;
+  } else if (r.state === 'rejected') {
+    html += `<div class="reject-banner"><b>已驳回此审阅单。</b><div style="margin-top:4px">原因：${esc(r.review_note || '未填写')}</div><div style="margin-top:6px;font-size:12px;color:var(--muted)">你可以直接修改下方代码或让 Agent 按意见修改后重新提交到审阅，再点击「重新打开并批准」。</div></div>`;
+  }
+  if (r.commit_error) {
+    html += `<div class="reject-banner" style="background:var(--red-bg)"><b>上一次提交未成功（远端未写入部分修改，可修正后重试）：</b><div class="mono" style="margin-top:5px;white-space:pre-wrap">${esc(r.commit_error)}</div></div>`;
+  }
+  document.getElementById('bannerArea').innerHTML = html;
+}
+
+function renderFileList() {
+  const list = visibleFiles();
+  const html = list.map(f => {
+    const inc = f.included !== false;
+    const nm = esc(f.path);
+    return `<div class="file-item ${state.activeFileId === f.id ? 'active' : ''}" data-fid="${esc(f.id)}" onclick="scrollToFile('${esc(f.id)}')">
+      <input type="checkbox" ${inc ? 'checked' : ''} onclick="event.stopPropagation(); toggleInclude('${esc(f.id)}', this.checked)" title="勾选则包含在本次提交中">
+      <div class="fi-body">
+        <div class="fi-name">${changeTag(f.change, f.conflicted)} ${nm}</div>
+        <div class="fi-meta">
+          ${f.is_dir ? '<span class="badge b-muted" style="padding:0 5px;font-size:10px">目录/属性</span>' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
+          ${f.conflicted ? '<span class="badge b-conflict" style="padding:0 5px;font-size:10px">冲突</span>' : ''}
+          ${f.reviewed ? '<span class="reviewed-dot" title="已标记审阅通过"></span>' : ''}
+          ${(f.comments && f.comments.length) ? `<span title="评论">💬${f.comments.length}</span>` : ''}
+          <span>base r${f.base_rev || 0}</span>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+  document.getElementById('fileList').innerHTML = html || '<div class="empty-box" style="padding:20px 6px;font-size:12px">没有匹配的文件</div>';
+}
+
+function scrollToFile(fid) {
+  state.activeFileId = fid;
+  state.collapsed.delete(fid);
+  document.querySelectorAll('.file-item').forEach(el => el.classList.toggle('active', el.dataset.fid === fid));
+  const card = document.getElementById('card-' + fid);
+  if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function toggleInclude(fid, val) {
+  const f = state.review.files.find(x => x.id === fid);
+  if (f) { f.included = val; sendPatch({ included_files: state.review.files.filter(x => x.included !== false).map(x => x.id) }, false); renderFileList(); renderSidePanel(); }
+}
+
+async function sendPatch(patch, reload=true, silent=false) {
+  patch.id = state.id;
+  try {
+    const r = await api('/api/review/patch', 'POST', patch);
+    if (!r.ok) { toast(r.error || '保存失败', 'err'); return false; }
+    if (reload && r.review) {
+      state.review = r.review;
+      state.dirtyForm = false;
+      renderDetail();
+    }
+    if (!silent) toast('已保存', 'ok');
+    return true;
+  } catch (e) {
+    toast('保存失败：' + e.message, 'err');
+    return false;
+  }
+}
+
+// ---------------- DIFF RENDER ----------------
+function renderWordSpans(text, spans, cls) {
+  if (!spans || !spans.length || !text) return esc(text);
+  const chars = Array.from(text);
+  let out = '', pos = 0;
+  const sorted = spans.slice().sort((a, b) => a[0] - b[0]);
+  for (const [s0, e0] of sorted) {
+    const s = Math.max(pos, Math.min(s0, chars.length));
+    const e = Math.max(s, Math.min(e0, chars.length));
+    if (s > pos) out += esc(chars.slice(pos, s).join(''));
+    if (e > s) out += `<span class="${cls}">${esc(chars.slice(s, e).join(''))}</span>`;
+    pos = e;
+  }
+  if (pos < chars.length) out += esc(chars.slice(pos).join(''));
+  return out;
+}
+
+function flattenDiff(f) {
+  const rows = [];
+  const hunks = f.hunks || [];
+  if (!hunks.length) return rows;
+  for (const h of hunks) {
+    rows.push({ type: 'hunk', header: h.header, oid: f.id });
+    for (const ln of (h.lines || [])) rows.push({ type: ln.t, ...ln });
+  }
+  return rows;
+}
+
+function pairSplitRows(flat) {
+  // Pair runs of del/add into side-by-side aligned pairs
+  const pairs = [];
+  let i = 0;
+  while (i < flat.length) {
+    if (flat[i].type === 'hunk') { pairs.push({ kind: 'hunk', h: flat[i] }); i++; continue; }
+    if (flat[i].type === 'ctx') { pairs.push({ kind: 'pair', l: flat[i], r: flat[i] }); i++; continue; }
+    const dels = [], adds = [];
+    while (i < flat.length && flat[i].type === 'del') { dels.push(flat[i]); i++; }
+    while (i < flat.length && flat[i].type === 'add') { adds.push(flat[i]); i++; }
+    const n = Math.max(dels.length, adds.length);
+    for (let k = 0; k < n; k++) {
+      pairs.push({ kind: 'pair', l: dels[k] || null, r: adds[k] || null });
+    }
+  }
+  return pairs;
+}
+
+function renderHunkHeader(h) {
+  const label = h.header.replace(/^@@.*?@@\s*/, '');
+  return `<tr><td colspan="4" style="padding:0"><div class="hunk-hdr"><span>${esc(h.header)}</span><span style="opacity:0.8;font-size:11px">${esc(label)}</span></div></td></tr>`;
+}
+
+function renderInlineDiff(f) {
+  const flat = flattenDiff(f);
+  let html = '<table class="diff-table"><colgroup><col class="c-gut"><col class="c-gut"><col class="c-sign"><col style="width:auto"></colgroup>';
+  for (const row of flat) {
+    if (row.type === 'hunk') { html += renderHunkHeader(row); continue; }
+    const o = row.old || '', n = row.new || '';
+    const sign = row.t === 'add' ? '+' : (row.t === 'del' ? '-' : ' ');
+    const cls = row.t === 'add' ? 'ln-add' : (row.t === 'del' ? 'ln-del' : '');
+    const scls = row.t === 'add' ? 'sign-add' : (row.t === 'del' ? 'sign-del' : '');
+    const spans = row.spans;
+    const wordCls = row.t === 'add' ? 'word-add' : 'word-del';
+    const body = row.t === 'ctx' ? esc(row.s) : renderWordSpans(row.s, spans, wordCls);
+    const key = `new:${row.new || 0}`;
+    const lineRef = row.new || row.old || 0;
+    html += `<tr id="row-${f.id}-${row.t}-${row.old || row.new}">
+      <td class="gut">${o}${o ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','old',${row.old})" title="对这行写审阅意见">+</button>` : ''}</td>
+      <td class="gut">${n}${n ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','new',${row.new})" title="对这行写审阅意见">+</button>` : ''}</td>
+      <td class="sign ${scls}">${sign}</td>
+      <td class="${cls}" title="点击右键或点行号+写意见">${body}${row.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : ''}</td>
+    </tr>`;
+    html += renderCommentsUnderLine(f, 'old', row.old, 4) + renderCommentsUnderLine(f, 'new', row.new, 4);
+    if (state.openCommentAt && state.openCommentAt.fid === f.id && ((state.openCommentAt.side === 'new' && String(row.new) === String(state.openCommentAt.line)) || (state.openCommentAt.side === 'old' && String(row.old) === String(state.openCommentAt.line)))) {
+      html += `<tr><td colspan="4" style="padding:0"><div class="comment-box-inline"><div style="margin-bottom:4px;color:var(--muted);font-size:12px">对 ${state.openCommentAt.side === 'new' ? '新版' : '旧版'} 第 ${esc(state.openCommentAt.line)} 行写意见：</div>
+        <textarea id="cmInput"></textarea><div style="margin-top:6px;display:flex;gap:6px;justify-content:flex-end"><button class="btn btn-sm" onclick="closeInlineComment()">取消</button><button class="btn btn-sm btn-accent" onclick="submitInlineComment('${esc(f.id)}')">发表评论</button></div></div></td></tr>`;
+    }
+  }
+  html += '</table>';
+  return html;
+}
+
+function renderSplitDiff(f) {
+  const pairs = pairSplitRows(flattenDiff(f));
+  let html = '<table class="diff-table"><colgroup><col style="width:46px"><col style="width:16px"><col style="width:calc(50% - 62px)"><col style="width:46px"><col style="width:16px"><col style="width:calc(50% - 62px)"></colgroup>';
+  for (const p of pairs) {
+    if (p.kind === 'hunk') {
+      html += `<tr><td colspan="6" style="padding:0"><div class="hunk-hdr"><span>${esc(p.h.header)}</span></div></td></tr>`;
+      continue;
+    }
+    const { l, r } = p;
+    let lCls = '', lSCls = '', lSign = '', rCls = '', rSCls = '', rSign = '';
+    let lHtml = '', rHtml = '';
+    if (l) {
+      if (l.type === 'del') { lCls = 'ln-del'; lSCls = 'sign-del'; lSign = '-'; lHtml = renderWordSpans(l.s, l.spans, 'word-del'); }
+      else { lHtml = esc(l.s); lSign = ''; }
+    }
+    if (r) {
+      if (r.type === 'add') { rCls = 'ln-add'; rSCls = 'sign-add'; rSign = '+'; rHtml = renderWordSpans(r.s, r.spans, 'word-add'); }
+      else { rHtml = esc(r.s); rSign = ''; }
+    }
+    const lBtn = l && l.old ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','old',${l.old})">+</button>` : '';
+    const rBtn = r && r.new ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','new',${r.new})">+</button>` : '';
+    html += `<tr>
+      <td class="gut">${l && l.old ? l.old : ''}${lBtn}</td>
+      <td class="sign ${lSCls}" style="background:${l && l.type === 'del' ? 'var(--red-bg)' : 'var(--panel)'}">${lSign}</td>
+      <td class="${lCls}" style="border-right:1px solid var(--border)">${lHtml}</td>
+      <td class="gut">${r && r.new ? r.new : ''}${rBtn}</td>
+      <td class="sign ${rSCls}" style="background:${r && r.type === 'add' ? 'var(--green-bg)' : 'var(--panel)'}">${rSign}</td>
+      <td class="${rCls}">${rHtml}</td>
+    </tr>`;
+    if (l) html += renderCommentsUnderLine(f, 'old', l.old, 6);
+    if (r) html += renderCommentsUnderLine(f, 'new', r.new, 6);
+    if (state.openCommentAt && state.openCommentAt.fid === f.id) {
+      const oc = state.openCommentAt;
+      const matchL = l && ((oc.side === 'old' && String(l.old) === String(oc.line)) || (oc.side === 'new' && String(l.new || '') === String(oc.line) && !r));
+      const matchR = r && oc.side === 'new' && String(r.new) === String(oc.line);
+      if (matchL || matchR) {
+        html += `<tr><td colspan="6" style="padding:0"><div class="comment-box-inline"><div style="margin-bottom:4px;color:var(--muted);font-size:12px">对 ${oc.side === 'new' ? '新版' : '旧版'} 第 ${esc(oc.line)} 行写意见：</div>
+          <textarea id="cmInput" placeholder="写下问题、建议或需要 Agent 修改的地方…"></textarea><div style="margin-top:6px;display:flex;gap:6px;justify-content:flex-end"><button class="btn btn-sm" onclick="closeInlineComment()">取消</button><button class="btn btn-sm btn-accent" onclick="submitInlineComment('${esc(f.id)}')">发表评论</button></div></div></td></tr>`;
+      }
+    }
+  }
+  html += '</table>';
+  return html;
+}
+
+function renderCommentsUnderLine(f, side, lineNo, colspan=6) {
+  if (!lineNo) return '';
+  const cms = (f.comments || []).filter(c => (c.side || 'new') === side && String(c.line) === String(lineNo));
+  if (!cms.length) return '';
+  return cms.map((c, idx) => {
+    const realIdx = (f.comments || []).indexOf(c);
+    return `<tr><td colspan="${colspan}" style="padding:0"><div class="cm-item">
+      <div><span class="cm-loc">💬 ${side === 'new' ? '新版' : '旧版'} L${lineNo}</span>${esc(c.text)} <span style="color:var(--muted);font-size:11px">— ${esc(c.author || 'reviewer')} · ${fmtTime(c.created_at)}</span></div>
+      <button class="btn btn-sm btn-danger" onclick="deleteComment('${esc(f.id)}',${realIdx})">删除</button>
+    </div></td></tr>`;
+  }).join('');
+}
+
+function renderFileCards() {
+  const r = state.review;
+  const files = visibleFiles();
+  const editable = r.state === 'pending' || r.state === 'rejected';
+  if (!files.length) {
+    document.getElementById('fileCards').innerHTML = `<div class="empty-box">${r.files.length ? '当前筛选条件下没有文件' : '本次变更没有文本文件差异（可能是空变更或全部已提交）'}</div>`;
+    return;
+  }
+  const html = files.map(f => {
+    const collapsed = state.collapsed.has(f.id);
+    const editing = state.editing.get(f.id);
+    const commentsAll = (f.comments || []).map((c, idx) => {
+      // Render general comments or ones whose lines aren't in hunks only at bottom; lines matched above already render inline, track to avoid duplicates
+      return { c, idx };
+    });
+    const allLinesInHunks = new Set();
+    (f.hunks || []).forEach(h => (h.lines || []).forEach(l => { if (l.old) allLinesInHunks.add('old:' + l.old); if (l.new) allLinesInHunks.add('new:' + l.new); }));
+    const orphanCms = commentsAll.filter(({c}) => !allLinesInHunks.has((c.side || 'new') + ':' + c.line));
+    let body = '';
+    if (!collapsed) {
+      let propsHtml = '';
+      if (f.prop_changes && f.prop_changes.length) {
+        propsHtml = `<div class="props-box"><div style="font-weight:600;margin-bottom:4px">属性变更 (${f.prop_changes.length})</div>` + f.prop_changes.map(p => `
+          <div class="prop-row"><div>属性 <b>${esc(p.name)}</b> <span class="badge b-muted" style="padding:0 5px;font-size:10px">${esc(p.action || 'modified')}</span></div>
+          ${p.old ? `<div class="prop-old">- ${esc(p.old)}</div>` : ''}${p.new ? `<div class="prop-new">+ ${esc(p.new)}</div>` : ''}</div>`).join('') + '</div>';
+      }
+      let contentHtml = '';
+      if (f.binary) {
+        contentHtml = `<div class="empty-box" style="padding:24px">二进制文件变更（旧 ${f.old_size} 字节 → 新 ${f.new_size} 字节）</div>`;
+      } else if (editing !== undefined) {
+        contentHtml = `<div style="background:var(--accent-bg);padding:6px 12px;font-size:12px;color:var(--accent);display:flex;justify-content:space-between;align-items:center">
+            <span>正在编辑「新文件内容」（点「保存并应用」后重新计算 diff）</span>
+            <div style="display:flex;gap:6px"><button class="btn btn-sm" onclick="cancelEdit('${esc(f.id)}')">取消</button><button class="btn btn-sm btn-accent" onclick="saveEdit('${esc(f.id)}')">保存并应用</button></div>
+          </div>
+          <textarea class="editor-area" id="editor-${esc(f.id)}" spellcheck="false" oninput="onEditorInput('${esc(f.id)}')">${esc(editing)}</textarea>`;
+      } else {
+        contentHtml = (f.hunks && f.hunks.length)
+          ? (state.view === 'split' ? renderSplitDiff(f) : renderInlineDiff(f))
+          : (f.prop_changes && f.prop_changes.length ? (f.comment ? `<div style="padding:8px 14px;color:var(--muted);font-size:12px">${esc(f.comment)}</div>` : '') : `<div class="empty-box" style="padding:20px">文本内容未变化</div>`);
+      }
+      const orphanHtml = orphanCms.length ? `<div style="padding:8px 14px;border-top:1px solid var(--border-light);background:var(--panel2)">${orphanCms.map(({c, idx}) => `<div class="cm-item"><div><span class="cm-loc">💬 ${c.side === 'old' ? '旧版' : '新版'} L${c.line}</span>${esc(c.text)}</div><button class="btn btn-sm btn-danger" onclick="deleteComment('${esc(f.id)}',${idx})">删除</button></div>`).join('')}</div>` : '';
+      body = propsHtml + `<div class="${state.wrap ? 'wrap-on' : ''}">${contentHtml}${orphanHtml}</div>`;
+    }
+    return `<div class="file-card ${f.conflicted ? 'has-conflict' : ''}" id="card-${esc(f.id)}">
+      <div class="fc-head ${collapsed ? 'collapsed' : ''}">
+        <button class="btn btn-sm" style="padding:1px 6px;border:0;background:transparent" onclick="toggleCollapse('${esc(f.id)}')">${collapsed ? '▸' : '▾'}</button>
+        <input type="checkbox" ${f.included !== false ? 'checked' : ''} onchange="toggleInclude('${esc(f.id)}', this.checked)" title="包含在提交中">
+        ${changeTag(f.change, f.conflicted)}
+        <div><div class="fc-path">${esc(f.path)}</div><div class="fc-url">${esc(f.url || '')}</div></div>
+        ${f.is_dir ? '' : `<span style="font-size:11px;color:var(--muted)">base r${f.base_rev || '-'}</span>`}
+        <span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>
+        ${f.conflicted ? '<span class="badge b-conflict">有冲突</span>' : (f.reviewed ? '<span class="badge b-committed" style="padding:1px 7px;font-size:11px">已阅 ✓</span>' : '')}
+        <div class="fc-actions">
+          ${editable ? `<button class="btn btn-sm ${editing !== undefined ? 'btn-accent' : ''}" onclick="startEdit('${esc(f.id)}')" ${f.is_dir ? 'disabled' : ''}>${editing !== undefined ? '编辑中…' : '修改代码'}</button>` : ''}
+          ${editable ? `<button class="btn btn-sm ${f.reviewed ? 'btn-outline-accent' : ''}" onclick="toggleReviewed('${esc(f.id)}')">${f.reviewed ? '✓ 已审阅' : '标记已阅'}</button>` : ''}
+        </div>
+      </div>
+      ${f.conflicted && editable && !collapsed ? `<div class="conflict-banner">
+          <span>⚠ <b>此文件存在合并冲突</b>（带 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> 标记）。请编辑解决，或：</span>
+          <button class="btn btn-sm" onclick="resolveConflictQuick('${esc(f.id)}', 'keep_both_manual')">手动编辑标记</button>
+          <button class="btn btn-sm" onclick="resolveConflictQuick('${esc(f.id)}', 'target')">保留我方(TARGET)</button>
+          <button class="btn btn-sm" onclick="resolveConflictQuick('${esc(f.id)}', 'source')">采用对方(SOURCE)</button>
+          <button class="btn btn-sm btn-accent" onclick="resolveConflictQuick('${esc(f.id)}', 'accept_current')">清除标记按当前内容解决</button>
+        </div>` : ''}
+      ${body}
+    </div>`;
+  }).join('');
+  document.getElementById('fileCards').innerHTML = html;
+}
+
+function toggleCollapse(fid) {
+  if (state.collapsed.has(fid)) state.collapsed.delete(fid); else state.collapsed.add(fid);
+  renderFileCards();
+}
+function toggleReviewed(fid) {
+  const f = state.review.files.find(x => x.id === fid);
+  if (!f) return;
+  f.reviewed = !f.reviewed;
+  sendPatch({ reviewed_files: state.review.files.filter(x => x.reviewed).map(x => x.id) }, false).then(() => renderDetail());
+}
+function startEdit(fid) {
+  const f = state.review.files.find(x => x.id === fid);
+  if (!f) return;
+  state.editing.set(fid, f.new_text != null ? f.new_text : '');
+  state.openCommentAt = null;
+  renderFileCards();
+  setTimeout(() => { const el = document.getElementById('editor-' + fid); if (el) el.focus(); }, 20);
+}
+function onEditorInput(fid) {
+  const el = document.getElementById('editor-' + fid);
+  if (el) { state.editing.set(fid, el.value); state.dirtyForm = true; }
+}
+function cancelEdit(fid) {
+  state.editing.delete(fid);
+  state.dirtyForm = state.editing.size > 0;
+  renderFileCards();
+}
+async function saveEdit(fid) {
+  const el = document.getElementById('editor-' + fid);
+  const content = el ? el.value : state.editing.get(fid);
+  try {
+    const r = await api('/api/review/patch', 'POST', { id: state.id, file_edits: [{ id: fid, content }] });
+    if (!r.ok) { toast(r.error || '保存失败', 'err'); return; }
+    state.editing.delete(fid);
+    state.dirtyForm = state.editing.size > 0;
+    state.review = r.review;
+    renderDetail();
+    toast('代码已保存并重新生成 diff', 'ok');
+  } catch (e) { toast('保存异常：' + e.message, 'err'); }
+}
+async function resolveConflictQuick(fid, how) {
+  const f = state.review.files.find(x => x.id === fid);
+  if (!f || f.new_text == null) return;
+  let txt = f.new_text;
+  if (how === 'keep_both_manual') {
+    startEdit(fid);
+    setTimeout(() => scrollToFile(fid), 30);
+    return;
+  }
+  if (how === 'target' || how === 'source' || how === 'ours' || how === 'theirs') {
+    const wantSource = (how === 'source' || how === 'theirs');
+    const out = [];
+    let mode = 'normal';
+    for (const line of txt.split('\n')) {
+      if (line.startsWith('<<<<<<<')) { mode = 'ours'; continue; }
+      if (mode === 'ours' && line.startsWith('|||||||')) { mode = 'base'; continue; }
+      if (mode === 'base' && line === '=======') { mode = 'theirs'; continue; }
+      if (mode === 'ours' && line === '=======') { mode = 'theirs'; continue; }
+      if (line.startsWith('>>>>>>>')) { mode = 'normal'; continue; }
+      if (mode === 'normal' || (!wantSource && mode === 'ours') || (wantSource && mode === 'theirs')) out.push(line);
+    }
+    txt = out.join('\n');
+  } else if (how === 'accept_current') {
+    txt = txt.split('\n').filter(l => !(l.startsWith('<<<<<<< ') || l.startsWith('>>>>>>> ') || l.startsWith('||||||| ') || l === '=======')).join('\n');
+  }
+  await sendPatch({ file_edits: [{ id: fid, content: txt }] });
+  const nf = (state.review.files || []).find(x => x.id === fid) || f;
+  if (nf.conflicted) toast('已写入内容，但仍存在冲突标记 <<<<<<<，请手动检查解决。', 'err');
+  else toast('冲突已解决！已清除冲突标记，可以继续审阅和提交。', 'ok');
+}
+function openInlineComment(fid, side, line) {
+  state.openCommentAt = { fid, side, line };
+  state.collapsed.delete(fid);
+  renderFileCards();
+  setTimeout(() => { const t = document.getElementById('cmInput'); if (t) t.focus(); }, 20);
+}
+function closeInlineComment() { state.openCommentAt = null; renderFileCards(); }
+async function submitInlineComment(fid) {
+  const t = document.getElementById('cmInput');
+  const txt = t ? t.value.trim() : '';
+  if (!txt) { toast('评论内容不能为空', 'err'); return; }
+  const oc = state.openCommentAt || { side: 'new', line: 0 };
+  state.openCommentAt = null;
+  await sendPatch({ comments: [{ file_id: fid, side: oc.side, line: oc.line, text: txt, author: 'human-reviewer' }] }, true, true);
+}
+function deleteComment(fid, idx) {
+  sendPatch({ comments: [{ file_id: fid, delete_index: idx }] }, true, true);
+}
+
+// ---------------- SIDE PANEL ----------------
+function collectUncommittedForm() {
+  const msg = document.getElementById('commitMsgInput');
+  const rn = document.getElementById('reviewNoteInput');
+  const patch = { id: state.id };
+  if (msg && state.review && msg.value !== (state.review.message || '')) { patch.message = msg.value; state.review.message = msg.value; }
+  if (rn && state.review && rn.value !== (state.review.review_note || '')) { patch.review_note = rn.value; state.review.review_note = rn.value; }
+  return patch;
+}
+
+async function saveFormOnly(silent=true) {
+  const patch = collectUncommittedForm();
+  if (Object.keys(patch).length > 1 || !silent) {
+    return await sendPatch(patch, true, silent);
+  }
+  return true;
+}
+
+function isPlaceholderMsg(m) {
+  const rule = (state.review && state.review.message_rule) || {};
+  const ph = rule.message_placeholder || '';
+  if (ph && (m.trim() === ph || m.trim().startsWith(ph + ' '))) return true;
+  if (!ph && rule.message_regex) {
+    try { return !(new RegExp(rule.message_regex)).test(m.trim()); } catch (_) {}
+  }
+  return !m || !m.trim();
+}
+function updateMsgHint(m, dirty=false) {
+  const el = document.getElementById('msgHint');
+  if (!el || !state.review) return;
+  const rule = state.review.message_rule || {};
+  if (isPlaceholderMsg(m)) {
+    const ph = rule.message_placeholder ? `占位前缀 ${rule.message_placeholder}` : '空提交说明';
+    el.innerHTML = `<span style="color:var(--red)">提示：当前是${esc(ph)}。${esc(rule.message_hint || '提交前请填写符合仓库规范的提交说明。')}</span>`;
+  } else {
+    el.innerHTML = (rule.message_hint ? esc(rule.message_hint) : '提交说明将随本次变更一起写入 SVN 历史记录。') + (dirty ? ' <span style="color:var(--accent)">(已修改，提交时自动保存)</span>' : '');
+  }
+}
+
+function renderSidePanel() {
+  const r = state.review;
+  if (!r) return;
+  const side = document.getElementById('sideRight');
+  const checks = r.checks || {};
+  const files = r.files || [];
+  const incFiles = files.filter(f => f.included !== false);
+  const reviewedCnt = files.filter(f => f.reviewed).length;
+  const confCount = incFiles.filter(f => f.conflicted).length;
+  const commentsCnt = files.reduce((s, f) => s + ((f.comments && f.comments.length) || 0), 0);
+  const editable = r.state === 'pending' || r.state === 'rejected' || r.state === 'approved';
+  const msgDirtyClass = state.dirtyForm ? 'border-color:var(--yellow)' : '';
+
+  let checkHtml = '';
+  if (checks.server_dry_run_ok === true) {
+    checkHtml = `<div class="check-ok">✔ ${esc(checks.server_dry_run_msg || '服务端预演通过')}</div>`;
+  } else if (checks.server_dry_run_ok === false) {
+    checkHtml = `<div class="check-fail">✘ ${esc(checks.server_dry_run_msg || '服务端预演失败')}</div>`;
+  } else {
+    checkHtml = `<div class="check-pending">ℹ 未预演：预演会在服务端执行完整事务后回滚（0 写入），提前暴露权限/冲突/钩子问题。</div>`;
+  }
+
+  side.innerHTML = `
+    <div class="side-section">
+      <div style="font-weight:700;font-size:14px;margin-bottom:6px">审阅与提交控制</div>
+      <div class="kv"><b>审阅单号</b><span class="mono">${esc(r.id)}</span></div>
+      <div class="kv"><b>类型</b>${esc(kindLabel(r.kind))}</div>
+      <div class="kv"><b>文件进度</b>${reviewedCnt} / ${files.length} 已阅</div>
+      ${r.state === 'approved' ? `<div class="hint" style="color:var(--accent)">批准时间：${fmtTime(r.approved_at)} · ${esc(r.approved_by || '')}</div>` : ''}
+    </div>
+    <div class="side-section">
+      <div class="side-label">提交说明 Commit Message</div>
+      <input type="text" id="commitMsgInput" value="${esc(r.message || '')}" placeholder="填写本次提交的说明" ${editable ? '' : 'disabled'}>
+      <div class="hint" id="msgHint"></div>
+    </div>
+    <div class="side-section">
+      <div class="side-label">本次审阅整体意见 / 驳回原因</div>
+      <textarea id="reviewNoteInput" rows="3" placeholder="整体评价、需要 Agent 注意的事项、驳回原因…">${esc(r.review_note || '')}</textarea>
+      <div style="display:flex;gap:6px;margin-top:6px">
+        <button class="btn btn-sm" id="btnSaveForm" onclick="saveFormOnly(false)">保存说明</button>
+        <button class="btn btn-sm" onclick="copyFeedbackForAgent()">复制修改意见给 Agent</button>
+      </div>
+    </div>
+    <div class="side-section">
+      <div class="side-label">提交前预检</div>
+      <div style="margin-bottom:8px">${checkHtml}</div>
+      <div class="stack">
+        ${confCount ? `<div class="check-fail">⚠ 已勾选文件中还有 ${confCount} 个冲突未解决</div>` : `<div class="check-ok">✔ 已勾选文件无未解决冲突</div>`}
+        ${commentsCnt ? `<div class="check-pending">💬 当前有 ${commentsCnt} 条行内审阅意见</div>` : ''}
+      </div>
+      <div style="margin-top:10px">
+        <button class="btn" style="width:100%" id="btnDryRun" onclick="runDryRun()" ${r.state === 'committed' || r.state === 'committing' ? 'disabled' : ''}>服务端事务预演（0 写入）</button>
+      </div>
+    </div>
+    <div class="side-section">
+      <div class="stack">
+        ${r.state === 'pending' || r.state === 'rejected' || r.state === 'approved' ? `
+          <button class="btn btn-primary" style="width:100%;padding:8px 10px;font-weight:700" id="btnApproveCommit" onclick="approveAndCommit()">✔ 批准并提交到 SVN</button>
+          <button class="btn btn-accent" style="width:100%" id="btnApproveOnly" onclick="approveOnly()">仅标记「已批准」（稍后提交）</button>
+          ${r.state === 'pending' ? `<button class="btn btn-danger" style="width:100%" onclick="rejectReview()">✖ 驳回修改（写回意见）</button>` : ''}
+        ` : ''}
+        ${r.state === 'rejected' ? `<button class="btn" style="width:100%" onclick="reopenReview()">重新打开为待审状态</button>` : ''}
+        ${r.state === 'approved' ? `<div class="hint" style="text-align:center">已在页面批准。可直接点上方「批准并提交」，或告诉 Agent「提交审阅单 ${esc(r.id)}」。</div>` : ''}
+        ${r.state === 'pending' || r.state === 'approved' ? `<button class="btn btn-sm" style="width:100%;margin-top:4px;color:var(--muted)" onclick="discardReview()">丢弃此审阅单（不提交）</button>` : ''}
+      </div>
+    </div>
+    ${r.extra && (r.extra.src_url || r.extra.dst_url) ? `<div class="side-section">
+      <div class="side-label">合并信息</div>
+      <div class="kv" style="word-break:break-all"><b>源分支</b><span class="mono" style="font-size:11px">${esc(r.extra.src_url || '')}</span></div>
+      <div class="kv" style="word-break:break-all"><b>目标分支</b><span class="mono" style="font-size:11px">${esc(r.extra.dst_url || r.dst_url || '')}</span></div>
+      <div class="kv"><b>合并版本</b><span class="mono" style="font-size:11px">${esc(JSON.stringify(r.extra.revs || r.revs || []))}</span></div>
+    </div>` : ''}
+  `;
+
+  updateMsgHint(r.message || '');
+  document.getElementById('commitMsgInput').addEventListener('input', () => { state.dirtyForm = true; updateMsgHint(document.getElementById('commitMsgInput').value, true); });
+  document.getElementById('reviewNoteInput').addEventListener('input', () => { state.dirtyForm = true; });
+}
+
+async function runDryRun() {
+  const btn = document.getElementById('btnDryRun');
+  if (btn) { btn.disabled = true; btn.textContent = '正在服务端执行事务并回滚…'; }
+  try {
+    const patch = collectUncommittedForm();
+    state.dirtyForm = false;
+    const body = { id: state.id, message: patch.message, file_edits: [] };
+    if (state.editing.size) {
+      for (const [fid, txt] of state.editing) body.file_edits.push({ id: fid, content: txt });
+      state.editing.clear();
+    }
+    const r = await api('/api/review/dry-run', 'POST', body);
+    if (r.review) state.review = r.review;
+    renderDetail();
+    if (r.result && r.result.dry_run_ok) toast('✅ ' + r.result.message, 'ok');
+    else toast('❌ ' + (r.result ? r.result.message : (r.error || '预演失败')), 'err');
+  } catch (e) { toast('预演异常：' + e.message, 'err'); renderSidePanel(); }
+}
+
+async function approveAndCommit() {
+  const r = state.review;
+  if (r.state === 'approved' && r.approved_fingerprint) {
+    // If no edits pending, do a final confirm then commit
+  }
+  if (state.editing.size > 0) {
+    for (const [fid] of Array.from(state.editing.entries())) {
+      const ok = await new Promise(async resolve => { await saveEdit(fid); resolve(true); });
+    }
+  }
+  const patch = collectUncommittedForm();
+  const body = { id: state.id, approve: true, by: 'browser-human', message: patch.message !== undefined ? patch.message : r.message };
+  try {
+    const m = (body.message || '').trim();
+    if (isPlaceholderMsg(m)) {
+      const rule = r.message_rule || {};
+      const ruleDesc = rule.message_hint || (rule.message_regex ? `需匹配正则 ${rule.message_regex}` : '请填写有效的提交说明');
+      openModalHtml(`<h3>请完善提交说明</h3>
+        <p style="color:var(--muted);font-size:13px">当前提交说明为：<code class="mono">${esc(m || '(空)')}</code></p>
+        <p style="font-size:13px">${esc(ruleDesc)}</p>
+        <input id="fixMsgInput" type="text" value="${esc(!isPlaceholderMsg(m) ? m : '')}" placeholder="输入提交说明…" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px;margin:10px 0">
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button class="btn" onclick="closeModal()">取消</button>
+          <button class="btn btn-primary" id="btnFixAndCommit">修改并提交</button>
+        </div>`);
+      document.getElementById('btnFixAndCommit').onclick = async () => {
+        const nm = document.getElementById('fixMsgInput').value.trim();
+        if (!nm) { toast('请填写提交说明', 'err'); return; }
+        closeModal();
+        await doApproveCommit({ id: state.id, approve: true, message: nm, by: 'browser-human' });
+      };
+      return;
+    }
+    openConfirmCommitModal(body);
+  } catch (e) { toast('提交前检查失败：' + e.message, 'err'); }
+}
+
+function openConfirmCommitModal(body) {
+  const inc = state.review.files.filter(f => f.included !== false);
+  const conflicts = inc.filter(f => f.conflicted);
+  const fMsgs = conflicts.length ? `<p style="color:var(--red)">注意：还有 ${conflicts.length} 个文件标记为冲突，提交将被阻止。</p>` : '';
+  openModalHtml(`
+    <h3>确认提交到 SVN 仓库</h3>
+    <div class="kv"><b>目标位置</b><span class="mono" style="font-size:12px;word-break:break-all">${esc(state.review.dst_url || state.review.base_url || '')}</span></div>
+    <div class="kv"><b>提交文件数</b>${inc.length} 个（共 ${state.review.files.length} 个）</div>
+    <div class="kv"><b>提交方式</b>${state.review.kind === 'wc_local' || state.review.kind === 'sparse_wc_merge' ? '通过 SVN 原生客户端提交（单原子版本）' : '零 Checkout 原子事务提交（提交前自动做一次服务端事务预演）'}</div>
+    <div style="background:var(--panel2);padding:10px;border-radius:6px;margin:10px 0;font-size:13px"><b>提交说明：</b><div style="margin-top:4px" class="mono">${esc(body.message)}</div></div>
+    ${fMsgs}
+    <p class="hint">提示：未勾选「标记已阅」的文件不会被拦截（可留空未阅项），但已勾选的所有文件改动会一次性写入远端 SVN。提交成功后不可撤销（需反向合并）。</p>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
+      <button class="btn" onclick="closeModal()">再看看</button>
+      <button class="btn btn-primary" id="btnConfirmGo">确认批准并提交</button>
+    </div>`);
+  document.getElementById('btnConfirmGo').onclick = async () => { closeModal(); await doApproveCommit(body); };
+}
+function openModalHtml(html) {
+  document.getElementById('modalBody').innerHTML = html;
+  document.getElementById('modalMask').classList.add('show');
+}
+
+async function doApproveCommit(body) {
+  try {
+    toast('正在提交（先预演事务再正式原子提交）…');
+    const r = await api('/api/review/commit', 'POST', body);
+    if (r.review) state.review = r.review;
+    renderDetail();
+    if (r.ok && r.result && r.result.committed) {
+      const rev = r.result.revision || (r.result.commit_result && (r.result.commit_result.revision || (r.result.commit_result.commit_result && r.result.commit_result.commit_result.revision)));
+      toast('🎉 提交成功！' + (rev ? 'Revision r' + rev : ''), 'ok');
+    } else {
+      toast('提交未完成：\n' + (r.error || '未知原因'), 'err');
+    }
+  } catch (e) {
+    toast('提交请求异常：' + e.message, 'err');
+  }
+}
+
+async function approveOnly() {
+  await saveFormOnly(true);
+  const ok = await sendPatch({ action: 'approve', by: 'browser-human', review_note: (state.review.review_note || '') }, true, true);
+  if (ok) toast('已标记为「已批准」。现在 Agent 可以用 svn_review_commit 提交这份审阅单，你也可以在此页面直接点击「批准并提交」。', 'ok');
+}
+async function rejectReview() {
+  const note = (document.getElementById('reviewNoteInput') || {}).value || '';
+  if (!note.trim() && state.review.files.every(f => !(f.comments && f.comments.length))) {
+    toast('请先在「整体意见」或代码行内写一下驳回原因，方便 Agent 修改', 'err');
+    document.getElementById('reviewNoteInput').focus();
+    return;
+  }
+  await sendPatch({ action: 'reject', review_note: note }, true, true);
+  toast('已驳回。点击「复制修改意见给 Agent」发给 AI，或直接在对话里说「按审阅意见改」', 'ok');
+}
+async function reopenReview() { await sendPatch({ action: 'reopen' }, true, true); }
+async function discardReview() {
+  openModalHtml(`<h3>丢弃审阅单？</h3><p>仅删除/归档此审阅记录，不会对 SVN 远端或本地工作副本做任何改动。</p>
+    <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn" onclick="closeModal()">取消</button><button class="btn btn-danger" id="btnDiscYes">确认丢弃</button></div>`);
+  document.getElementById('btnDiscYes').onclick = async () => { closeModal(); await sendPatch({ action: 'discard' }, true, true); };
+}
+
+async function copyFeedbackForAgent() {
+  const r = state.review;
+  const patch = collectUncommittedForm();
+  await saveFormOnly(true);
+  const fresh = (await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=0', 'GET')).review;
+  const lines = [];
+  lines.push(`审阅单 ${r.id}（${fresh.title}）审阅意见：`);
+  if (fresh.review_note) lines.push(`整体意见：${fresh.review_note}`);
+  let any = false;
+  for (const f of fresh.files) {
+    if (f.comments && f.comments.length) {
+      for (const c of f.comments) { lines.push(`- 文件 ${f.path} (${c.side === 'new' ? '新版' : '旧版'} 第 ${c.line} 行): ${c.text}`); any = true; }
+    }
+  }
+  if (fresh.state === 'rejected') lines.push('处理状态：已被人工驳回，请根据上述意见修改代码并更新/重新生成审阅单后再次提交审阅。');
+  else if (fresh.state === 'approved') lines.push(`处理状态：人工已批准。若确认无额外修改，可调用 svn_review_commit 工具提交审阅单 ${r.id}（会带乐观锁与事务预演保护）。`);
+  else lines.push('处理状态：待 Agent 修改意见（尚未批准）。');
+  const text = lines.join('\n');
+  try { await navigator.clipboard.writeText(text); toast('已复制修改意见到剪贴板，直接粘贴给 Agent 即可', 'ok'); }
+  catch (_) {
+    openModalHtml(`<h3>复制以下意见给 Agent</h3><textarea style="width:100%;height:240px" class="mono">${esc(text)}</textarea><div style="text-align:right;margin-top:8px"><button class="btn" onclick="closeModal()">关闭</button></div>`);
+  }
+}
+
+// ---------------- EVENTS & INIT ----------------
+document.getElementById('btnTheme').onclick = () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  const next = cur === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  localStorage.setItem('svnAgentTheme', next);
+};
+(function initTheme() {
+  const t = localStorage.getItem('svnAgentTheme') || 'light';
+  document.documentElement.setAttribute('data-theme', t);
+})();
+document.getElementById('btnToggleLeft').onclick = () => document.getElementById('layout').classList.toggle('hide-left');
+document.getElementById('btnToggleRight').onclick = () => document.getElementById('layout').classList.toggle('hide-right');
+document.getElementById('viewSeg').onclick = (e) => {
+  const b = e.target.closest('button[data-v]');
+  if (b) { state.view = b.dataset.v; localStorage.setItem('svnAgentView', state.view); renderDetail(); }
+};
+state.view = localStorage.getItem('svnAgentView') || 'split';
+document.getElementById('chkWrap').onchange = (e) => { state.wrap = e.target.checked; renderDetail(); };
+document.getElementById('chkOnlyUnreviewed').onchange = (e) => { state.onlyUnreviewed = e.target.checked; renderFileCards(); };
+document.getElementById('fileSearch').oninput = (e) => { state.search = e.target.value; renderFileList(); renderFileCards(); };
+document.querySelectorAll('.filter-pills .btn').forEach(b => {
+  b.onclick = () => { state.filter = b.dataset.f; renderDetail(); };
+});
+document.getElementById('btnRefresh').onclick = () => { state.dirtyForm = false; state.editing.clear(); state.openCommentAt = null; loadReview(true).then(() => toast('已刷新为最新版本', 'ok')); };
+document.getElementById('btnExpandAll').onclick = (e) => {
+  if (state.collapsed.size) { state.collapsed.clear(); e.target.textContent = '全部折叠'; }
+  else { state.review.files.forEach(f => state.collapsed.add(f.id)); e.target.textContent = '全部展开'; }
+  renderFileCards();
+};
+document.getElementById('btnToggleAllChk').onclick = () => {
+  if (!state.review) return;
+  const allChecked = state.review.files.every(f => f.included !== false);
+  const next = !allChecked;
+  state.review.files.forEach(f => f.included = next);
+  sendPatch({ included_files: next ? state.review.files.map(f => f.id) : [] }, true, true);
+};
+document.addEventListener('keydown', (e) => {
+  if (isListPage || !state.review) return;
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') { if (e.key === 'Escape' && state.openCommentAt) closeInlineComment(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const vis = visibleFiles();
+  if (!vis.length) return;
+  let idx = vis.findIndex(f => f.id === state.activeFileId);
+  if (e.key === 'j') { scrollToFile(vis[Math.min(vis.length - 1, idx + 1)].id); e.preventDefault(); }
+  else if (e.key === 'k') { scrollToFile(vis[Math.max(0, idx - 1)].id); e.preventDefault(); }
+  else if (e.key === 's') { state.view = state.view === 'split' ? 'inline' : 'split'; renderDetail(); }
+});
+document.getElementById('modalMask').addEventListener('click', (e) => { if (e.target.id === 'modalMask') closeModal(); });
+
+(async function main() {
+  const m = location.pathname.match(/^\/r\/([^/]+)\/?$/);
+  if (m && m[1]) {
+    state.id = decodeURIComponent(m[1]);
+    await loadReview(true);
+    if (state.review && state.review.files.length) state.activeFileId = state.review.files[0].id, renderFileList();
+    setInterval(() => loadReview(false), 4000);
+  } else {
+    document.getElementById('linkAllReviews').style.display = 'none';
+    await renderListPage();
+  }
+})();
+</script>
+</body>
+</html>

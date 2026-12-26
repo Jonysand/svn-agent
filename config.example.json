@@ -1,0 +1,8 @@
+{
+  "repo_root": "https://svn.example.com/repos/myproject",
+  "default_url": "https://svn.example.com/repos/myproject/trunk/src",
+  "message_placeholder": "",
+  "message_regex": "",
+  "message_hint": "",
+  "wc_search_roots": []
+}

@@ -1,0 +1,922 @@
+use crate::engine::SvnEngine;
+use crate::ffi::{diff_strings, mergeinfo_add_revs, wc_status, CommitOp};
+use crate::review::diff::{bytes_to_text, props_diff_from_maps};
+use crate::review::store::{FileDraft, ReviewStore};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn resolve_op_url(repo_root: &str, base_url: &str, raw: &str) -> String {
+    let r = raw.trim();
+    if r.contains("://") {
+        return r.trim_end_matches('/').to_string();
+    }
+    if r.starts_with("^/") {
+        return format!("{}{}", repo_root, &r[1..]).trim_end_matches('/').to_string();
+    }
+    if r.starts_with('/') {
+        return format!("{}{}", repo_root, r).trim_end_matches('/').to_string();
+    }
+    let b = base_url.trim_end_matches('/');
+    let rel = r.trim_matches('/');
+    if rel.is_empty() {
+        b.to_string()
+    } else {
+        format!("{}/{}", b, rel)
+    }
+}
+
+fn get_remote_file(engine: &SvnEngine, url: &str) -> Option<(Vec<u8>, i64)> {
+    let repo_rel = engine.rel_to_repo(url).1;
+    match engine.with_read_session_pub("", |s| s.get_file(&repo_rel, -1)) {
+        Ok((bytes, meta)) => {
+            let crev = meta.get("committed_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
+            Some((bytes, crev))
+        }
+        Err(_) => None,
+    }
+}
+
+fn get_remote_info(engine: &SvnEngine, url: &str) -> Option<Value> {
+    let repo_rel = engine.rel_to_repo(url).1;
+    let st = engine.with_read_session_pub("", |s| s.stat(&repo_rel, -1)).ok()?;
+    if st.get("exists").and_then(|v| v.as_bool()).unwrap_or(false) {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+fn get_remote_props(engine: &SvnEngine, url: &str) -> HashMap<String, String> {
+    match engine.proplist(url, -1) {
+        Ok(v) => v
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+pub fn build_from_ops(store: &ReviewStore, args: &Value) -> Result<Value, String> {
+    let engine = &store.engine;
+    let base_url = crate::tools::target_or_default(engine, args, &["base_url", "url"]);
+    if base_url.is_empty() {
+        return Err("ops 审阅需要 base_url（或在 config.json 配置 default_url）".into());
+    }
+    let base_url = engine.normalize_url(&base_url);
+    let ops = args.get("ops").and_then(|v| v.as_array()).cloned().ok_or("create_review(ops) 需要非空 ops 数组")?;
+    if ops.is_empty() {
+        return Err("ops 数组不能为空".into());
+    }
+
+    let mut map: BTreeMap<String, FileDraft> = BTreeMap::new();
+    let mut want_remote_read: HashSet<String> = HashSet::new();
+    for op in &ops {
+        let action = op.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let path_raw = op.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if path_raw.is_empty() {
+            return Err("ops 中存在缺少 path 的操作".into());
+        }
+        let url = resolve_op_url(&engine.repo_root, &base_url, path_raw);
+        let path_disp = if url == base_url {
+            ".".to_string()
+        } else if let Some(s) = url.strip_prefix(&(base_url.clone() + "/")) {
+            s.to_string()
+        } else {
+            url.clone()
+        };
+        want_remote_read.insert(url.clone());
+        map.entry(url.clone()).or_insert_with(|| FileDraft {
+            path: path_disp,
+            url: url.clone(),
+            local_path: String::new(),
+            is_dir: false,
+            change_hint: String::new(),
+            old_bytes: None,
+            new_bytes: None,
+            base_rev: -1,
+            remote_changed_rev: -1,
+            conflicted: false,
+            src_path: String::new(),
+            src_rev: -1,
+            prop_changes: Vec::new(),
+            comment: String::new(),
+        });
+
+        let entry = map.get_mut(&url).unwrap();
+        match action {
+            "put" => {
+                let bytes = if let Some(b64) = op.get("content_base64").and_then(|v| v.as_str()) {
+                    use base64::Engine;
+                    base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| format!("bad base64: {}", e))?
+                } else {
+                    op.get("content").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec()
+                };
+                entry.new_bytes = Some(bytes);
+            }
+            "rm" => {
+                entry.new_bytes = None;
+                entry.change_hint = "deleted".to_string();
+            }
+            "mkdir" => {
+                entry.is_dir = true;
+                entry.change_hint = "mkdir".to_string();
+            }
+            "cp" => {
+                let src_raw = op.get("src_path").or_else(|| op.get("src_url")).and_then(|v| v.as_str()).unwrap_or("");
+                let src_url = resolve_op_url(&engine.repo_root, &base_url, src_raw);
+                let src_rev = op.get("src_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
+                entry.src_path = src_url.clone();
+                entry.src_rev = src_rev;
+                if op.get("content").is_none() && op.get("content_base64").is_none() {
+                    let fetch_u = src_url.clone();
+                    entry.new_bytes = engine
+                        .with_read_session_pub(&src_url, |s| {
+                            let rel = engine.rel_to_repo(&fetch_u).1;
+                            s.get_file(&rel, src_rev).map(|(b, _)| b)
+                        })
+                        .ok();
+                }
+            }
+            "propset" => {
+                let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let value = op.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let is_dir = op.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+                entry.is_dir = is_dir;
+                entry.prop_changes.push(json!({"name": name, "op": "set", "value": value, "is_dir": is_dir}));
+            }
+            "propdel" => {
+                let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let is_dir = op.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+                entry.is_dir = is_dir;
+                entry.prop_changes.push(json!({"name": name, "op": "del", "is_dir": is_dir}));
+            }
+            other => return Err(format!("不支持的 action '{}'", other)),
+        }
+    }
+
+    // Batch remote pre-state fetch (files + props + created_rev), not per-op remote open editor
+    let urls: Vec<String> = map.keys().cloned().collect();
+    let mut remote_bytes_map: HashMap<String, Option<(Vec<u8>, i64)>> = HashMap::new();
+    let mut remote_info_map: HashMap<String, Option<Value>> = HashMap::new();
+    let mut remote_props_map: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for chunk in urls.chunks(16) {
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for u in chunk {
+                let uc = u.to_string();
+                handles.push(sc.spawn(move || {
+                    let fb = get_remote_file(engine, &uc);
+                    let inf = get_remote_info(engine, &uc);
+                    let props = if inf.is_some() { get_remote_props(engine, &uc) } else { HashMap::new() };
+                    (uc, fb, inf, props)
+                }));
+            }
+            for h in handles {
+                if let Ok((u, fb, inf, props)) = h.join() {
+                    remote_bytes_map.insert(u.clone(), fb);
+                    remote_info_map.insert(u.clone(), inf);
+                    remote_props_map.insert(u, props);
+                }
+            }
+        });
+    }
+
+    let mut drafts = Vec::new();
+    for (_, mut d) in map {
+        let rb = remote_bytes_map.get(&d.url).cloned().flatten();
+        let inf = remote_info_map.get(&d.url).cloned().flatten();
+        if inf.is_some() {
+            d.old_bytes = rb.as_ref().map(|(b, _)| b.clone());
+            d.base_rev = rb.as_ref().map(|(_, r)| *r).unwrap_or_else(|| inf.as_ref().and_then(|i| i.get("created_rev").and_then(|v| v.as_i64())).unwrap_or(-1));
+            d.remote_changed_rev = d.base_rev;
+            d.is_dir = inf.as_ref().and_then(|i| i.get("kind").and_then(|v| v.as_i64())) == Some(2);
+        } else {
+            d.old_bytes = None;
+            d.base_rev = -1;
+            d.remote_changed_rev = -1;
+        }
+        if let Some(base_rev_in_op) = op_base_rev_override(&ops, &base_url, &engine.repo_root, &d.url) {
+            d.base_rev = base_rev_in_op;
+        }
+        if d.new_bytes.is_none() && d.change_hint != "deleted" {
+            // Pure propset/mkdir on existing node keeps file content
+            if d.old_bytes.is_some() {
+                d.new_bytes = d.old_bytes.clone();
+            } else if d.is_dir {
+                d.new_bytes = None;
+            }
+        }
+        if d.change_hint.is_empty() {
+            if d.old_bytes.is_none() && d.new_bytes.is_some() && !d.is_dir {
+                d.change_hint = "added".to_string();
+            } else if !d.src_path.is_empty() {
+                d.change_hint = "copied".to_string();
+            } else if d.old_bytes != d.new_bytes {
+                d.change_hint = "modified".to_string();
+            } else if !d.prop_changes.is_empty() {
+                d.change_hint = "props".to_string();
+            }
+        }
+        if d.is_dir {
+            d.path = format!("{}/", d.path.trim_end_matches('/'));
+        }
+        if !d.prop_changes.is_empty() {
+            let old_p = remote_props_map.get(&d.url).cloned().unwrap_or_default();
+            let mut new_p = old_p.clone();
+            for pc in &d.prop_changes {
+                let name = pc.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                if pc.get("op").and_then(|v| v.as_str()) == Some("del") {
+                    new_p.remove(name);
+                } else {
+                    new_p.insert(name.to_string(), pc.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string());
+                }
+            }
+            let (pitems, _) = props_diff_from_maps(&old_p, &new_p);
+            d.prop_changes = pitems;
+        }
+        drafts.push(d);
+    }
+
+    let kind = if args.get("kind").and_then(|v| v.as_str()) == Some("edit") { "edit" } else { "ops" };
+    let spec = json!({
+        "title": args.get("title").and_then(|v| v.as_str()).unwrap_or(if kind == "edit" { "远程文件修改" } else { "零 Checkout 批量提交" }),
+        "message": args.get("message").map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|| default_placeholder_or(engine, "commit")),
+        "kind": kind,
+        "base_url": base_url,
+    });
+    store.create_from_drafts(&spec, drafts, json!({"raw_ops": ops}))
+}
+
+fn op_base_rev_override(ops: &[Value], base_url: &str, repo_root: &str, target_url: &str) -> Option<i64> {
+    for op in ops {
+        let p = op.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if resolve_op_url(repo_root, base_url, p) == target_url {
+            if let Some(br) = op.get("base_rev").and_then(|v| v.as_i64()) {
+                if br >= 0 {
+                    return Some(br);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn build_from_edit(store: &ReviewStore, args: &Value) -> Result<Value, String> {
+    let engine = &store.engine;
+    let url = args
+        .get("url")
+        .or_else(|| args.get("path"))
+        .and_then(|v| v.as_str())
+        .ok_or("create_review(edit) 需要 url")?;
+    let url = engine.normalize_url(url);
+    let (current_bytes, _eff_rev, meta, _src) = engine.cat_inner(&url, -1, false)?;
+    let committed_rev = meta.get("committed_rev").and_then(|v| v.as_i64()).unwrap_or(_eff_rev);
+    let expected_rev = args.get("expected_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let base_for_lock = if expected_rev >= 0 { expected_rev } else { committed_rev };
+    if expected_rev >= 0 && committed_rev > expected_rev {
+        return Err(format!("文件已被他人修改：当前 created_rev={} > expected_rev={}，请先重读最新代码再改", committed_rev, expected_rev));
+    }
+
+    let new_bytes = if let Some(b64) = args.get("content_base64").and_then(|v| v.as_str()) {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| format!("bad base64: {}", e))?
+    } else if let Some(full) = args.get("content").and_then(|v| v.as_str()) {
+        full.as_bytes().to_vec()
+    } else if let Some(re) = args.get("regex").and_then(|v| v.as_str()) {
+        let new_t = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+        let text = String::from_utf8(current_bytes.clone()).map_err(|_| "非 UTF-8 文件请用 content 全文或 content_base64 修改".to_string())?;
+        let regex = regex::Regex::new(re).map_err(|e| format!("正则无效: {}", e))?;
+        if regex.find_iter(&text).count() == 0 {
+            return Err(format!("正则 '{}' 没有匹配到任何内容", re));
+        }
+        regex.replace_all(&text, new_t).into_owned().into_bytes()
+    } else if let Some(old) = args.get("old_text").and_then(|v| v.as_str()) {
+        let new_t = args.get("new_text").and_then(|v| v.as_str()).unwrap_or("");
+        if old.is_empty() {
+            return Err("old_text 不能为空（全文替换请用 content）".into());
+        }
+        let text = String::from_utf8(current_bytes.clone()).map_err(|_| "非 UTF-8 文件请用 content 全文或 content_base64 修改".to_string())?;
+        let cnt = text.matches(old).count();
+        if cnt != 1 {
+            return Err(format!("old_text 需要唯一匹配，但在文件中出现 {} 次（请补充更多上下文行）", cnt));
+        }
+        text.replacen(old, new_t, 1).into_bytes()
+    } else {
+        return Err("edit 审阅需要提供 old_text+new_text / regex / content 之一".into());
+    };
+
+    let name_only = url.rsplit('/').next().unwrap_or("file");
+    let draft = FileDraft {
+        path: name_only.to_string(),
+        url: url.clone(),
+        local_path: String::new(),
+        is_dir: false,
+        change_hint: "modified".to_string(),
+        old_bytes: Some(current_bytes),
+        new_bytes: Some(new_bytes),
+        base_rev: base_for_lock,
+        remote_changed_rev: committed_rev,
+        conflicted: false,
+        src_path: String::new(),
+        src_rev: -1,
+        prop_changes: Vec::new(),
+        comment: String::new(),
+    };
+    let spec = json!({
+        "title": args.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("修改 {}", name_only)),
+        "message": args.get("message").map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|| default_placeholder_or(engine, "edit")),
+        "kind": "edit",
+        "base_url": url.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_else(|| url.clone()),
+    });
+    store.create_from_drafts(&spec, vec![draft], json!({"url": url}))
+}
+
+pub fn build_from_merge(store: &ReviewStore, args: &Value) -> Result<Value, String> {
+    let engine = &store.engine;
+    let src = args.get("src_url").or_else(|| args.get("src")).and_then(|v| v.as_str()).ok_or("merge review 需要 src_url")?;
+    let dst = args.get("dst_url").or_else(|| args.get("dst")).and_then(|v| v.as_str()).ok_or("merge review 需要 dst_url")?;
+    let revs: Vec<i64> = match args.get("revs").and_then(|v| v.as_array()) {
+        Some(arr) => arr.iter().filter_map(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).collect(),
+        None => {
+            if let Some(r) = args.get("rev").and_then(|v| v.as_i64()) {
+                vec![r]
+            } else if let Some(issue) = args.get("issue").and_then(|v| v.as_str()) {
+                let found = engine.find_revs_by_issue(src, issue, args.get("scan_limit").and_then(|v| v.as_i64()).unwrap_or(300) as i32)?;
+                found.get("revisions").and_then(|r| r.as_array()).map(|a| a.iter().filter_map(|x| x.get("rev").and_then(|v| v.as_i64())).collect()).unwrap_or_default()
+            } else {
+                return Err("merge review 需要 revs 数组或 rev 或 issue".into());
+            }
+        }
+    };
+    if revs.is_empty() {
+        return Err("没有可合并的 revision（可能已被 mergeinfo 记录或输入为空）".into());
+    }
+    let src_url = engine.normalize_url(src);
+    let dst_url = engine.normalize_url(dst);
+    let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("zero_wc");
+    let message = args.get("message").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| {
+        let list = revs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(",");
+        let pfx = engine.config.message_placeholder.as_deref().map(|p| format!("{} ", p)).unwrap_or_default();
+        format!("{}merge r{} from {}", pfx, list, src_url.rsplit('/').next().unwrap_or("branch"))
+    });
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("合并 r{} ({} → {})", format_revs_short(&revs), short_branch(&src_url), short_branch(&dst_url)));
+
+    if mode == "sparse_wc" || mode == "native" {
+        let res = engine.merge_sparse_wc(&src_url, &dst_url, &revs, false, true, &message, args.get("branch_key").and_then(|v| v.as_str()), true)?;
+        let wc_path_str = res.get("wc_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let wc_path = PathBuf::from(&wc_path_str);
+        let mut drafts = Vec::new();
+        let status_list = wc_status(&engine.ctx, &wc_path, 3)?;
+        for st in &status_list {
+            let pstr = st.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let text_st = st.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let prop_st = st.get("prop").and_then(|v| v.as_str()).unwrap_or("");
+            let node_st = st.get("node").and_then(|v| v.as_str()).unwrap_or("");
+            let is_conf = st.get("conflicted").and_then(|v| v.as_bool()).unwrap_or(false) || text_st == "conflicted";
+            if pstr.ends_with(".mine") || is_svn_rev_tmp(pstr) || pstr.contains("\\.svn\\") {
+                continue;
+            }
+            let changed = (text_st != "normal" && text_st != "none" && text_st != "unversioned")
+                || prop_st == "modified"
+                || node_st == "added"
+                || node_st == "deleted"
+                || node_st == "replaced";
+            if !changed && !is_conf {
+                continue;
+            }
+            if st.get("versioned").and_then(|v| v.as_bool()).unwrap_or(true) == false {
+                continue;
+            }
+            let full_p = absolutize(&PathBuf::from(pstr));
+            let rel = full_p
+                .strip_prefix(&wc_path)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| pstr.to_string());
+            if rel.is_empty() || rel == ".svn" {
+                continue;
+            }
+            let is_dir = st.get("kind").and_then(|v| v.as_i64()) == Some(2) || full_p.is_dir();
+            if is_dir {
+                // Only include dir for svn:mergeinfo property change
+                let new_props = props_of_local_dir(&full_p);
+                let old_props = dir_base_props(engine, &dst_url, &rel);
+                if new_props.get("svn:mergeinfo") == old_props.get("svn:mergeinfo") {
+                    continue;
+                }
+                let (pitems, _) = props_diff_from_maps(&old_props, &new_props);
+                drafts.push(FileDraft {
+                    path: rel.clone(),
+                    url: format!("{}/{}", dst_url, rel),
+                    local_path: pstr.to_string(),
+                    is_dir: true,
+                    change_hint: "props".to_string(),
+                    old_bytes: None,
+                    new_bytes: None,
+                    base_rev: -1,
+                    remote_changed_rev: -1,
+                    conflicted: false,
+                    src_path: String::new(),
+                    src_rev: -1,
+                    prop_changes: pitems,
+                    comment: "目录属性变更（svn:mergeinfo）".to_string(),
+                });
+                continue;
+            }
+            let old_bytes = if node_st == "added" {
+                None
+            } else {
+                let rel_repo = engine.rel_to_repo(&format!("{}/{}", dst_url, rel)).1;
+                engine.with_read_session_pub("", |s| s.get_file(&rel_repo, -1).map(|(b, _)| b)).ok()
+            };
+            let new_bytes = if node_st == "deleted" || text_st == "deleted" {
+                None
+            } else {
+                std::fs::read(&full_p).ok()
+            };
+            let change_hint = if node_st == "added" {
+                "added"
+            } else if new_bytes.is_none() {
+                "deleted"
+            } else {
+                "modified"
+            };
+            drafts.push(FileDraft {
+                path: rel.clone(),
+                url: format!("{}/{}", dst_url, rel),
+                local_path: pstr.to_string(),
+                is_dir: false,
+                change_hint: change_hint.to_string(),
+                old_bytes,
+                new_bytes,
+                base_rev: -1,
+                remote_changed_rev: -1,
+                conflicted: is_conf,
+                src_path: String::new(),
+                src_rev: -1,
+                prop_changes: Vec::new(),
+                comment: String::new(),
+            });
+        }
+        let extra = json!({
+            "src_url": src_url,
+            "dst_url": dst_url,
+            "revs": revs,
+            "mode": "sparse_wc",
+            "wc_path": wc_path_str,
+            "merge_backend": res,
+            "sparse_wc_commit": true,
+        });
+        return store.create_from_drafts(
+            &json!({"title": title, "message": message, "kind": "sparse_wc_merge", "base_url": dst_url}),
+            drafts,
+            extra,
+        );
+    }
+
+    let mut include_prefixes = str_vec(args.get("include_prefixes")).into_iter().chain(str_vec(args.get("include"))).collect::<Vec<_>>();
+    include_prefixes.dedup();
+    let mut exclude_regexes = str_vec(args.get("exclude_regexes")).into_iter().chain(str_vec(args.get("exclude"))).collect::<Vec<_>>();
+    exclude_regexes.dedup();
+
+    // Run merge in preview mode (commit=false, dry_run=true) which computes work_files + mergeinfo but never touches disk/remote
+    let res = engine.merge_remote(
+        &src_url,
+        &dst_url,
+        &revs,
+        false,
+        true,
+        args.get("resolve_policy").and_then(|v| v.as_str()).unwrap_or("postpone"),
+        args.get("record_mergeinfo").and_then(|v| v.as_bool()).unwrap_or(true),
+        &HashMap::new(),
+        &message,
+        &include_prefixes,
+        &exclude_regexes,
+    )?;
+
+    let mut overrides = HashMap::new();
+    if let Some(obj) = args.get("resolved_overrides").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                overrides.insert(k.clone(), s.as_bytes().to_vec());
+            }
+        }
+    }
+
+    let mut files_map: BTreeMap<String, FileDraft> = BTreeMap::new();
+    if let Some(arr) = res.get("changed_files").and_then(|v| v.as_array()) {
+        for item in arr {
+            let rel = item.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let change = item.get("change").and_then(|v| v.as_str()).unwrap_or("modified_or_added");
+            let old_bytes = get_remote_file(engine, &url).map(|(b, _)| b);
+            let repo_rel = engine.rel_to_repo(&url).1;
+            let new_bytes = if change == "deleted" {
+                None
+            } else if let Some(ov) = overrides.get(&rel) {
+                Some(ov.clone())
+            } else if let Some(b64) = item.get("new_content_base64").and_then(|v| v.as_str()) {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.decode(b64).ok()
+            } else {
+                let diff_s = item.get("diff").and_then(|v| v.as_str()).unwrap_or("");
+                Some(apply_unified_diff(old_bytes.as_deref().unwrap_or(&[]), diff_s))
+            };
+            let _ = repo_rel;
+            files_map.insert(
+                rel.clone(),
+                FileDraft {
+                    path: rel,
+                    url,
+                    local_path: String::new(),
+                    is_dir: false,
+                    change_hint: if change == "deleted" { "deleted".to_string() } else { "modified".to_string() },
+                    old_bytes,
+                    new_bytes,
+                    base_rev: -1,
+                    remote_changed_rev: -1,
+                    conflicted: false,
+                    src_path: String::new(),
+                    src_rev: -1,
+                    prop_changes: Vec::new(),
+                    comment: String::new(),
+                },
+            );
+        }
+    }
+    // Fallback only for entries without base64/new_bytes
+    if let Some(arr) = res.get("changed_files").and_then(|v| v.as_array()) {
+        for item in arr {
+            let rel = item.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if let Some(d) = files_map.get_mut(&rel) {
+                if d.new_bytes.is_none() && d.change_hint != "deleted" {
+                    let diff_s = item.get("diff").and_then(|v| v.as_str()).unwrap_or("");
+                    let base = d.old_bytes.clone().unwrap_or_default();
+                    d.new_bytes = Some(apply_unified_diff(&base, diff_s));
+                }
+            }
+        }
+    }
+    for (rel, bytes) in &overrides {
+        let url = format!("{}/{}", dst_url, rel);
+        files_map.entry(rel.clone()).or_insert_with(|| FileDraft {
+            path: rel.clone(),
+            url: url.clone(),
+            local_path: String::new(),
+            is_dir: false,
+            change_hint: "modified".to_string(),
+            old_bytes: get_remote_file(engine, &url).map(|(b, _)| b),
+            new_bytes: Some(bytes.clone()),
+            base_rev: -1,
+            remote_changed_rev: -1,
+            conflicted: false,
+            src_path: String::new(),
+            src_rev: -1,
+            prop_changes: Vec::new(),
+            comment: String::new(),
+        }).new_bytes = Some(bytes.clone());
+    }
+
+    // Conflict details: files with conflict markers that were NOT in changed_files or need markers preserved
+    let mut conflict_rels = HashSet::new();
+    if let Some(arr) = res.get("conflict_details").and_then(|v| v.as_array()) {
+        for c in arr {
+            let rel = c.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if overrides.contains_key(&rel) {
+                continue;
+            }
+            conflict_rels.insert(rel.clone());
+            let content = c.get("content_with_markers").and_then(|v| v.as_str()).unwrap_or("");
+            let url = format!("{}/{}", dst_url, rel);
+            let old_bytes = get_remote_file(engine, &url).map(|(b, _)| b);
+            files_map.entry(rel.clone()).or_insert_with(|| FileDraft {
+                path: rel.clone(),
+                url: url.clone(),
+                local_path: String::new(),
+                is_dir: false,
+                change_hint: "modified".to_string(),
+                old_bytes: old_bytes.clone(),
+                new_bytes: Some(content.as_bytes().to_vec()),
+                base_rev: -1,
+                remote_changed_rev: -1,
+                conflicted: true,
+                src_path: String::new(),
+                src_rev: -1,
+                prop_changes: Vec::new(),
+                comment: "合并产生冲突，已附标准冲突标记（<<<<<<< TARGET / >>>>>>> SOURCE），请编辑解决后审阅".to_string(),
+            });
+            if let Some(f) = files_map.get_mut(&rel) {
+                if f.new_bytes.is_none() {
+                    f.new_bytes = Some(content.as_bytes().to_vec());
+                    f.conflicted = true;
+                }
+            }
+        }
+    }
+
+    // Fill base_rev (optimistic lock) from remote current created_rev for each file
+    for d in files_map.values_mut() {
+        if let Some((_, crev)) = get_remote_file(engine, &d.url) {
+            d.base_rev = crev;
+            d.remote_changed_rev = crev;
+        } else {
+            d.base_rev = -1;
+        }
+    }
+
+    // Directory svn:mergeinfo entry so diff & commit stay consistent
+    let mut prop_drafts = Vec::new();
+    if let Some(mi_new) = res.get("new_mergeinfo").and_then(|v| v.as_str()) {
+        let mut old_p = HashMap::new();
+        let existing_mi = get_existing_mi_string(engine, &dst_url);
+        if !existing_mi.is_empty() {
+            old_p.insert("svn:mergeinfo".to_string(), existing_mi);
+        }
+        let mut new_p = old_p.clone();
+        new_p.insert("svn:mergeinfo".to_string(), mi_new.to_string());
+        let (pitems, _) = props_diff_from_maps(&old_p, &new_p);
+        prop_drafts.push(FileDraft {
+            path: ".".to_string(),
+            url: dst_url.clone(),
+            local_path: String::new(),
+            is_dir: true,
+            change_hint: "props".to_string(),
+            old_bytes: None,
+            new_bytes: None,
+            base_rev: -1,
+            remote_changed_rev: -1,
+            conflicted: false,
+            src_path: String::new(),
+            src_rev: -1,
+            prop_changes: pitems,
+            comment: format!("记录 svn:mergeinfo（已合入版本：{}）", res.get("applied_revs").map(|v| v.to_string()).unwrap_or_default()),
+        });
+    }
+
+    let mut drafts: Vec<FileDraft> = files_map.into_values().filter(|d| d.old_bytes != d.new_bytes || d.conflicted).collect();
+    drafts.extend(prop_drafts);
+    let extra = json!({
+        "src_url": src_url,
+        "dst_url": dst_url,
+        "revs": revs,
+        "mode": "zero_wc",
+        "merge_backend": res,
+        "sparse_wc_commit": false,
+    });
+    store.create_from_drafts(&json!({"title": title, "message": message, "kind": "zero_wc_merge", "base_url": dst_url}), drafts, extra)
+}
+
+pub fn build_from_wc_local(store: &ReviewStore, args: &Value) -> Result<Value, String> {
+    let engine = &store.engine;
+    let wc_raw = args.get("wc_path").and_then(|v| v.as_str()).ok_or("wc_local review 需要 wc_path")?;
+    let wc_path = PathBuf::from(wc_raw);
+    if !wc_path.exists() {
+        return Err(format!("路径不存在: {}", wc_raw));
+    }
+    // Never touch user's WC: only read-only status + read files + read-only wc.db pristine via remote base rev
+    let status_list = wc_status(&engine.ctx, &wc_path, 3)?;
+    let canonical_wc = absolutize(&wc_path);
+    let mut drafts = Vec::new();
+    let mut root_url = String::new();
+    for st in &status_list {
+        let pstr = st.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if pstr.ends_with(".mine") || is_svn_rev_tmp(pstr) {
+            continue;
+        }
+        if st.get("versioned").and_then(|v| v.as_bool()).unwrap_or(true) == false {
+            continue;
+        }
+        let text_st = st.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let node_st = st.get("node").and_then(|v| v.as_str()).unwrap_or("");
+        let prop_st = st.get("prop").and_then(|v| v.as_str()).unwrap_or("");
+        let is_conf = st.get("conflicted").and_then(|v| v.as_bool()).unwrap_or(false);
+        let prop_normal = prop_st == "normal" || prop_st == "none";
+        let text_normal = text_st == "normal" || text_st == "none";
+        if text_normal && prop_normal && node_st == "normal" && !is_conf {
+            continue;
+        }
+        let full_p = absolutize(&PathBuf::from(pstr));
+        let rel = full_p
+            .strip_prefix(&canonical_wc)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| pstr.to_string());
+        let rel_clean = if rel == "." { String::new() } else { rel.clone() };
+        if root_url.is_empty() && !rel_clean.is_empty() {
+            let info = engine.info(pstr, -1);
+            let _ = info;
+        }
+        let (old_bytes, url, base_rev, is_dir) = local_wc_base_and_url(&engine, &full_p, &wc_path);
+        if root_url.is_empty() && !url.is_empty() {
+            root_url = url.trim_end_matches(&rel_clean).trim_end_matches('/').to_string();
+        }
+        let new_bytes = if node_st == "deleted" || text_st == "deleted" {
+            None
+        } else if full_p.is_dir() {
+            None
+        } else {
+            std::fs::read(&full_p).ok()
+        };
+        let is_dir_flag = full_p.is_dir() || is_dir;
+        let change_hint = if is_dir_flag && prop_st != "normal" {
+            "props"
+        } else if node_st == "added" || text_st == "added" {
+            "added"
+        } else if new_bytes.is_none() && old_bytes.is_some() {
+            "deleted"
+        } else {
+            "modified"
+        };
+        let mut prop_items = Vec::new();
+        if prop_st == "modified" || prop_st == "conflicted" {
+            prop_items.push(json!({"name": "(local WC props)", "action": "modified", "old": "", "new": "本地工作副本属性有改动（提交时由 svn_client_commit 保留）"}));
+        }
+        drafts.push(FileDraft {
+            path: if rel_clean.is_empty() { ".".to_string() } else { rel_clean },
+            url,
+            local_path: full_p.to_string_lossy().to_string(),
+            is_dir: is_dir_flag,
+            change_hint: change_hint.to_string(),
+            old_bytes,
+            new_bytes,
+            base_rev,
+            remote_changed_rev: base_rev,
+            conflicted: is_conf || text_st == "conflicted",
+            src_path: String::new(),
+            src_rev: -1,
+            prop_changes: prop_items,
+            comment: String::new(),
+        });
+    }
+    let msg = args.get("message").map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|| default_placeholder_or(engine, "local WC commit"));
+    let title = args.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("本地 WC 审阅 ({})", wc_raw));
+    store.create_from_drafts(
+        &json!({"title": title, "message": msg, "kind": "wc_local", "base_url": root_url}),
+        drafts,
+        json!({"wc_path": wc_path.to_string_lossy(), "wc_commit": true}),
+    )
+}
+
+fn local_wc_base_and_url(engine: &SvnEngine, full_p: &Path, _wc_root: &Path) -> (Option<Vec<u8>>, String, i64, bool) {
+    let _ = engine.wc_index.ensure_loaded(&[]);
+    let wcs = engine.wc_index.list_wcs();
+    for wc in &wcs {
+        let wc_root_abs = absolutize(&wc.wc_root);
+        let fp_abs = absolutize(full_p);
+        if fp_abs.starts_with(&wc_root_abs) {
+            let sub_rel = fp_abs.strip_prefix(&wc_root_abs).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            let clean = sub_rel.trim_matches('/');
+            if full_p.is_dir() {
+                let url = if clean.is_empty() { wc.wc_url.clone() } else { format!("{}/{}", wc.wc_url.trim_end_matches('/'), clean) };
+                return (None, url, -1, true);
+            }
+            if let Some(row) = engine.wc_index.query_file(wc, clean) {
+                let url = format!("{}/{}", wc.wc_url.trim_end_matches('/'), clean);
+                // Fetch exact pristine at file's base revision (changed_revision is last commit rev; wc base_rev or HEAD before local edit)
+                let base_rel = engine.rel_to_repo(&url).1;
+                let fetched = engine.with_read_session_pub("", |s| {
+                    let st = s.stat(&base_rel, -1);
+                    let head_rev = st.as_ref().ok().and_then(|v| v.get("created_rev").and_then(|c| c.as_i64())).unwrap_or(-1);
+                    s.get_file(&base_rel, if head_rev > 0 { head_rev } else { -1 }).map(|(b, m)| (b, m.get("committed_rev").and_then(|c| c.as_i64()).unwrap_or(-1)))
+                });
+                if let Ok((bytes, committed_rev)) = fetched {
+                    // Only treat remote HEAD content as base when no remote change since checkout? Better: read pristine from .svn/pristine via sha1 hex!
+                    let sha1 = row.sha1_hex.clone();
+                    if sha1.len() == 40 {
+                        let pristine = wc.wc_root.join(".svn").join("pristine").join(&sha1[..2]).join(format!("{}.svn-base", sha1));
+                        if let Ok(pbytes) = std::fs::read(&pristine) {
+                            return (Some(pbytes), url, committed_rev, false);
+                        }
+                    }
+                    return (Some(bytes), url, committed_rev, false);
+                }
+                return (None, url, -1, false);
+            }
+        }
+    }
+    (None, String::new(), -1, full_p.is_dir())
+}
+
+fn absolutize(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf())
+    }
+}
+
+fn props_of_local_dir(p: &Path) -> HashMap<String, String> {
+    // Read svn:mergeinfo via proplist on a temporary non-WC? Avoid; handled by native wc_commit at submit time.
+    let _ = p;
+    HashMap::new()
+}
+
+fn dir_base_props(engine: &SvnEngine, dst_url: &str, rel: &str) -> HashMap<String, String> {
+    get_remote_props(engine, &format!("{}/{}", dst_url, rel))
+}
+
+fn get_existing_mi_string(engine: &SvnEngine, dst_url: &str) -> String {
+    engine
+        .proplist(dst_url, -1)
+        .ok()
+        .and_then(|v| v.get("svn:mergeinfo").and_then(|s| s.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+fn str_vec(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn is_svn_rev_tmp(name: &str) -> bool {
+    if let Some(idx) = name.rfind(".r") {
+        let tail = &name[idx + 2..];
+        return !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn short_branch(url: &str) -> String {
+    let parts: Vec<&str> = url.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        url.to_string()
+    }
+}
+
+fn format_revs_short(revs: &[i64]) -> String {
+    if revs.len() <= 4 {
+        revs.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ")
+    } else {
+        format!("{} 等 {} 个版本", revs[..3].iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", "), revs.len())
+    }
+}
+
+pub fn apply_unified_diff(base: &[u8], diff_text: &str) -> Vec<u8> {
+    if diff_text.trim().is_empty() {
+        return base.to_vec();
+    }
+    let orig: Vec<String> = String::from_utf8_lossy(base).split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
+    let orig = if orig.len() == 1 && orig[0].is_empty() && base.is_empty() { Vec::new() } else { orig };
+    let mut out: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    let mut old_no = 0usize;
+    let mut in_hunk = false;
+    for raw in diff_text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("@@") {
+            if let Some((os, _, _, _)) = crate::review::diff::parse_hunk_header(line) {
+                let target = os.saturating_sub(1);
+                while cursor < target && cursor < orig.len() {
+                    out.push(orig[cursor].clone());
+                    cursor += 1;
+                }
+                old_no = target;
+                in_hunk = true;
+            }
+            continue;
+        }
+        if !in_hunk || line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("Index:") || line.starts_with("Property changes") {
+            continue;
+        }
+        if line.starts_with('\\') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            out.push(rest.to_string());
+        } else if line.strip_prefix('-').is_some() {
+            if old_no < orig.len() {
+                old_no += 1;
+            }
+            cursor = cursor.max(old_no);
+        } else {
+            let body = line.strip_prefix(' ').unwrap_or(line);
+            out.push(body.to_string());
+            if old_no < orig.len() {
+                old_no += 1;
+            }
+            cursor = cursor.max(old_no);
+        }
+    }
+    while cursor < orig.len() {
+        out.push(orig[cursor].clone());
+        cursor += 1;
+    }
+    out.join("\n").into_bytes()
+}
+
+fn default_placeholder_or(engine: &SvnEngine, kind: &str) -> String {
+    crate::tools::default_message(engine, if kind.is_empty() { "change" } else { kind })
+}

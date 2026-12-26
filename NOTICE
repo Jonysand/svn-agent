@@ -1,0 +1,24 @@
+This product includes header files from Apache Subversion and Apache Portable
+Runtime (APR), bundled in native/include/ for ABI compatibility when compiling
+against Subversion client libraries.
+
+1. Apache Subversion (https://subversion.apache.org/)
+   Copyright (c) The Apache Software Foundation and Subversion contributors.
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use those files except in compliance with the License.
+   You may obtain a copy of the License at
+       http://www.apache.org/licenses/LICENSE-2.0
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+2. Apache Portable Runtime (APR / APR-util) (https://apr.apache.org/)
+   Copyright (c) The Apache Software Foundation and APR contributors.
+   Licensed under the Apache License, Version 2.0 (the "License").
+
+Upstream full Apache-2.0 license text is provided in native/LICENSE-APACHE-2.0,
+and upstream copyright/license headers are retained in native/include/*.
+
+Runtime dependency note: libsvn_tsvn.dll, libapr_tsvn.dll, and libaprutil_tsvn.dll
+are loaded from the user's locally installed TortoiseSVN installation and are
+not redistributed in this repository.

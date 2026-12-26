@@ -1,0 +1,47 @@
+# AGENTS.md — svn-agent
+
+本工程是一个**零工作副本（Zero-Checkout）SVN 远程客户端、MCP 服务与提交前代码审阅工作台**，面向 AI 编码 Agent。
+
+## 技术栈与构建约束
+- **纯 Rust + C++ 原生桥接**：严禁引入 Python 作为运行时依赖，严禁 fork `svn.exe` / `svnmucc.exe` 子进程（读取、提交、合并都直接调用 `libsvn_tsvn.dll` 的 RA / diff / merge / WC 接口）。
+- 构建辅助：`py -3 build.py` 自动定位 `vswhere` 与 Windows SDK 环境变量并执行 `cargo build --release`。
+- 链接库：通过 `build.rs` 读取 `libsvn_tsvn.dll` / `libapr_tsvn.dll` / `libaprutil_tsvn.dll`（默认在 `%ProgramFiles%\TortoiseSVN\bin` 或环境变量 `SVNAGENT_SVN_BIN` 下查找）的 PE 导出表生成 `.def` 与 `.lib` 导入库。
+- C++ 头文件位于 `native/include/`（Subversion / APR，Apache-2.0）。
+- **通用性铁律**：源码、测试与文档中**严禁硬编码任何特定公司/组织的内网 SVN 域名、内部路径、个人用户名或特定工单号格式**。仓库特定配置（默认仓库根、提交说明格式校验正则 `message_regex`、本地 WC 搜索目录等）统一放在仓库外的 `<data_dir>/config.json`（见 `src/config.rs`），通过环境变量覆盖。
+
+## 重要开发铁律
+1. **RA 编辑器会话纪律**：一旦 `svn_ra_get_commit_editor3` 开启编辑事务，在 `close_edit`/`abort_edit` 之前**绝对禁止在同一个 `svn_ra_session_t` 上调用 `svn_ra_stat`、`get_file`、`get_log2` 等非编辑器函数**（协议死锁）。所有预检必须在开启事务前批量预取进 `pre_stat_cache`（见 `native/shim_commit.cpp`）。
+2. **SVN node kind 枚举**：`svn_node_file = 1`、`svn_node_dir = 2`。
+3. **SVN 路径与 Session 基准**：
+   - 提交编辑器 `add_file`/`open_file`/`open_directory` 接收的 `path` 必须是**相对 commit session URL** 的路径。
+   - `commit_ops` 将 session 开在 `base_url` 上，传 base_url 相对路径（`src/engine.rs` 会确保 ops 落在 `base_url` 内）。
+   - 只读路径通过 `Engine::with_session_at` 按目标 URL 所属 `repos_root` 池化 session，shim 内 `sh_resolve_url_to_relpaths` 负责相对 session URL 的路径转换。
+4. **服务器权限与 SVN API 边界情况**：
+   - 部分服务器限制根路径浏览，`svn_ra_get_log2` 的 `paths` 参数**必须传非空数组**（空字符串表示 session 根），传 `NULL` 会被解释为仓库根而触发权限拒绝（`Item is not readable`）。
+   - `svn_client_diff*` 的 `header_encoding` 必须显式传 `"UTF-8"`（Windows 非控制台编码探测下传 `NULL` 可能触发断言崩溃）。
+   - `svn_client_diff7` 不支持跨非祖先 URL 比较；跨分支单文件 diff 使用 `engine.diff` 的内存双版本 diff。
+5. **用户工作副本保护**：读取 `.svn/wc.db` 必须使用 `mode=ro&immutable=1` 只读方式。`sparse_wc` 目录属于工具自身，`reset`/`resolve`/`commit` 等破坏性操作必须做 `starts_with(engine.sparse_wc_root)` 硬路径校验，绝不触碰用户工作副本。
+6. **安全测试规范**：
+   - **严禁向远端真实仓库提交任何测试 revision 或测试文件！**
+   - 对远端仓库验证写事务/合并逻辑时，只准 `dry_run=true`（内部 `abort_edit` 回滚）或只读调用。
+   - 完整写入、合并、审阅闭环测试使用 `tests/e2e_local_repo.py` 与 `tests/e2e_review_ui.py`（临时 `svnadmin create` 仓库，测完自动清理）。
+
+## 提交前审阅工作流（人机协同约定）
+- 涉及修改代码并提交时，默认优先生成审阅单让用户过目：
+  - MCP：`svn_edit` / `svn_commit` / `svn_merge` 传 `review: true`，或调用 `svn_review_create`（`edit`/`ops`/`merge`/`sparse_wc_merge`/`wc_local`）。
+  - CLI：顶层 `edit` / `commit` / `merge` 加 `--review`。
+- 创建后把 `review_url` 发给用户，不要自行立刻提交（未批准会被 `svn_review_commit` 拒绝）。
+- 用户驳回或提意见后，用 `svn_review_get` 读取 `review_note` 和 `files[].comments`；修改后用 `svn_review_update`（`file_id`+`content`、`resolved_overrides` 或 `rebuild`）**原地刷新同一 `review_id`**（保留评论和 URL，轮次递增）。
+- 仅当用户在浏览器点过「批准」、或在对话中明确指示直接提交时，才调用 `svn_review_commit`（后者可传 `approve_first=true`）。
+
+## 代码与测试位置
+- 核心模块：`src/engine.rs`（会话池/RA/提交）、`src/merge.rs`（合并）、`src/search.rs`（检索）、`src/review/`（审阅单存储、diff 解析、HTTP 服务、内嵌 UI）。
+- 前端内嵌在 `src/review/ui.html`；`build.rs` 会在有 `node` 时自动执行 `node --check` 校验其 JS 语法。
+- 审阅 HTTP 服务后台派生进程使用 Win32 `CreateProcessW(bInheritHandles=FALSE)`，**严禁改成继承句柄**（会导致调用者 stdout 管道 EOF 挂起）。
+
+## 修改后自检
+- `py -3 build.py`（零警告编译）
+- `py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t.test_local_full_lifecycle()"`
+- `py -3 tests/e2e_review_ui.py`
+- `node tests/browser_ui_check.mjs`（本机有 Edge/Chrome 时）
+- `py -3 tests/verify_remote_https_abort_and_mcp.py`（默认仅测 MCP stdio 协议；设 `SVNAGENT_TEST_REMOTE_URL` 后追加远端 dry-run 验证）

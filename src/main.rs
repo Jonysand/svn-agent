@@ -1,0 +1,658 @@
+#![recursion_limit = "256"]
+#![allow(dead_code, unused_imports, non_snake_case)]
+mod cache;
+mod config;
+mod daemon;
+mod engine;
+mod ffi;
+mod mcp;
+mod merge;
+mod review;
+mod search;
+mod tools;
+mod wcdb;
+
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use cache::default_data_dir;
+
+#[derive(Parser)]
+#[command(
+    name = "svn-agent",
+    version,
+    about = "Zero-checkout, high-speed SVN remote client & AI agent bridge (native Rust + libsvn RA)"
+)]
+struct Cli {
+    /// Repository root URL (defaults to config.json repo_root or SVNAGENT_REPO_ROOT; full URLs work without it)
+    #[arg(long, global = true)]
+    repo_root: Option<String>,
+
+    /// Data/cache directory (defaults to %LOCALAPPDATA%\\SvnCliForAgent)
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    /// Connect to resident daemon for instant shared RA sessions & warm caches (auto-starts daemon if needed)
+    #[arg(long, global = true)]
+    daemon: bool,
+
+    /// Print compact JSON instead of pretty JSON
+    #[arg(long, global = true)]
+    compact: bool,
+
+    /// Print timing info to stderr
+    #[arg(long, global = true)]
+    timing: bool,
+
+    #[command(subcommand)]
+    cmd: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Cat a remote file URL (or relative path inside repo)
+    Cat {
+        url: String,
+        #[arg(short = 'r', long, default_value = "-1")]
+        rev: i64,
+        #[arg(long, default_value = "1")]
+        line_start: i64,
+        #[arg(long, default_value = "0")]
+        line_count: i64,
+        /// Write raw bytes to stdout without JSON wrapper
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Read many remote file URLs in parallel (space separated, or '-' to read list from stdin)
+    CatMany {
+        urls: Vec<String>,
+        #[arg(long, default_value = "-1")]
+        rev: i64,
+    },
+    /// List remote directory entries (non-recursive, instant)
+    Ls {
+        url: String,
+        #[arg(short = 'r', long, default_value = "-1")]
+        rev: i64,
+    },
+    /// Stat remote file or directory
+    Info {
+        url: String,
+        #[arg(short = 'r', long, default_value = "-1")]
+        rev: i64,
+    },
+    /// List properties of a remote directory or file
+    Proplist {
+        url: String,
+        #[arg(short = 'r', long, default_value = "-1")]
+        rev: i64,
+    },
+    /// Remote commit log
+    Log {
+        url: String,
+        #[arg(long, default_value = "-1")]
+        #[arg(short = 'r', long, default_value = "-1")]
+        start_rev: i64,
+        #[arg(long, default_value = "-1")]
+        end_rev: i64,
+        #[arg(short = 'l', long, default_value = "20")]
+        limit: i32,
+        #[arg(long)]
+        paths: bool,
+    },
+    /// Remote unified diff
+    Diff {
+        url1: String,
+        url2: Option<String>,
+        #[arg(long)]
+        rev1: Option<i64>,
+        #[arg(long)]
+        rev2: Option<i64>,
+        #[arg(long)]
+        change_rev: Option<i64>,
+        #[arg(long, default_value = "3")]
+        depth: i32,
+    },
+    /// Blame remote file
+    Blame {
+        url: String,
+        #[arg(long, default_value = "-1")]
+        start_rev: i64,
+        #[arg(long, default_value = "-1")]
+        end_rev: i64,
+    },
+    /// Regex grep across remote SVN files without full checkout
+    Grep {
+        url: String,
+        pattern: String,
+        #[arg(long)]
+        ext: Option<String>,
+        #[arg(long, default_value = "2000")]
+        max_files: usize,
+        #[arg(long, default_value = "200")]
+        max_hits: usize,
+        #[arg(long, default_value = "4")]
+        max_depth_dirs: usize,
+    },
+    /// Edit a remote file directly without checkout (dry_run defaults to true unless --commit)
+    Edit {
+        url: String,
+        #[arg(long)]
+        old: Option<String>,
+        #[arg(long)]
+        new: Option<String>,
+        #[arg(long)]
+        regex: Option<String>,
+        /// Read full new file content from a local file path, or '-' for stdin
+        #[arg(long)]
+        from_file: Option<String>,
+        #[arg(long)]
+        expected_rev: Option<i64>,
+        #[arg(long)]
+        commit: bool,
+        /// Produce a pre-commit review sheet and open browser UI (never commits directly)
+        #[arg(long)]
+        review: bool,
+        /// Commit message (defaults to configured placeholder or "svn-agent edit")
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Commit a JSON array of zero-WC operations
+    Commit {
+        #[arg(long)]
+        base_url: Option<String>,
+        /// JSON string of ops array, or @path/to/ops.json, or '-' for stdin
+        #[arg(long)]
+        ops: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long)]
+        dry_run: bool,
+        /// Produce a pre-commit review sheet and open browser UI (never commits directly)
+        #[arg(long)]
+        review: bool,
+    },
+    /// Merge revisions from source URL to destination URL (zero checkout by default)
+    Merge {
+        #[arg(long)]
+        src: String,
+        #[arg(long)]
+        dst: String,
+        /// Comma separated revisions e.g. 12001,12002
+        #[arg(long)]
+        revs: Option<String>,
+        #[arg(long)]
+        issue: Option<String>,
+        #[arg(long, default_value = "zero_wc")]
+        mode: String,
+        #[arg(long, default_value = "postpone")]
+        resolve_policy: String,
+        /// Perform commit (otherwise dry-run preview)
+        #[arg(long)]
+        commit: bool,
+        #[arg(long)]
+        dry_run: bool,
+        /// Produce a merge review sheet (including conflicts) and open browser UI
+        #[arg(long)]
+        review: bool,
+        /// Commit message (defaults to configured placeholder or "svn-agent merge")
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Find revisions matching a Redmine issue on source URL
+    FindRevs {
+        url: String,
+        issue: String,
+        #[arg(long, default_value = "300")]
+        scan_limit: i32,
+    },
+    /// Local WC cache info
+    LocalWcs,
+    /// Cache statistics
+    Stats,
+    /// MCP stdio server for AI agents (Codex / Claude Code / Cursor)
+    Mcp {
+        /// Forward tool calls to resident daemon if running
+        #[arg(long)]
+        daemon: bool,
+    },
+    /// Resident daemon (keeps libsvn RA sessions & caches hot in memory)
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Call an internal tool by JSON arguments (for scripting/benchmarks)
+    Call {
+        tool: String,
+        /// JSON object arguments, or @file.json, or '-' for stdin
+        args: Option<String>,
+    },
+    /// Pre-commit diff review artifacts and local browser UI
+    Review {
+        #[command(subcommand)]
+        action: ReviewAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReviewAction {
+    /// Create a review sheet and open browser UI (kind: edit | ops | merge | sparse_wc_merge | wc_local)
+    Create {
+        #[arg(long, default_value = "")]
+        kind: String,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        old: Option<String>,
+        #[arg(long)]
+        new: Option<String>,
+        #[arg(long)]
+        from_file: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        ops: Option<String>,
+        #[arg(long)]
+        src: Option<String>,
+        #[arg(long)]
+        dst: Option<String>,
+        #[arg(long)]
+        revs: Option<String>,
+        #[arg(long)]
+        issue: Option<String>,
+        #[arg(long)]
+        wc_path: Option<String>,
+        #[arg(long, default_value = "zero_wc")]
+        mode: String,
+        #[arg(long, default_value = "")]
+        title: String,
+        #[arg(long)]
+        message: Option<String>,
+        /// Do not auto-open browser
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// List review artifacts
+    List {
+        #[arg(long, default_value = "50")]
+        limit: usize,
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Show review detail (with diffs)
+    Show {
+        id: String,
+        /// Omit diffs and only show summary
+        #[arg(long, default_value = "false")]
+        brief: bool,
+    },
+    /// Open browser UI for a review or list page
+    Open {
+        id: Option<String>,
+    },
+    /// Run server-side transaction dry-run (0 writes)
+    DryRun {
+        id: String,
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Approve and commit a review
+    Commit {
+        id: String,
+        #[arg(long)]
+        message: Option<String>,
+        #[arg(long, default_value = "false")]
+        approve_first: bool,
+        #[arg(long, default_value = "false")]
+        allow_placeholder_message: bool,
+    },
+    /// Run or manage the standalone local review UI HTTP server
+    Server {
+        #[command(subcommand)]
+        action: ReviewServerAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReviewServerAction {
+    Run {
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    Start,
+    Status,
+    Stop,
+}
+
+#[derive(Subcommand)]
+enum DaemonAction {
+    Run,
+    Start,
+    Stop,
+    Status,
+}
+
+fn read_text_arg(s: &str) -> Result<String, String> {
+    if s == "-" {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| e.to_string())?;
+        Ok(buf)
+    } else if let Some(path) = s.strip_prefix('@') {
+        std::fs::read_to_string(path).map_err(|e| format!("read {} failed: {}", path, e))
+    } else {
+        Ok(s.to_string())
+    }
+}
+
+fn print_value(v: &Value, compact: bool) {
+    if compact {
+        println!("{}", serde_json::to_string(v).unwrap_or_default());
+    } else {
+        println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+    }
+}
+
+fn main() {
+    // Ensure stdin/stdout binary mode on Windows so cat --raw and MCP binary pipes are never CRLF-mangled.
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "system" {
+            fn GetStdHandle(nStdHandle: i32) -> *mut std::ffi::c_void;
+            fn SetStdHandle(nStdHandle: i32, handle: *mut std::ffi::c_void) -> i32;
+            fn _setmode(fd: i32, mode: i32) -> i32;
+        }
+        let _ = (GetStdHandle, SetStdHandle);
+        _setmode(0, 0x8000); // _O_BINARY
+        _setmode(1, 0x8000);
+        _setmode(2, 0x8000);
+    }
+
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let t_start = Instant::now();
+
+    let result: Result<Value, String> = run(&cli, &data_dir);
+    match result {
+        Ok(v) => {
+            if !v.is_null() {
+                print_value(&v, cli.compact);
+                if cli.timing {
+                    eprintln!("[svn-agent] total wall time: {:.1} ms", t_start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+        Err(e) => {
+            let err_obj = json!({"ok": false, "error": e});
+            eprintln!("{}", serde_json::to_string(&err_obj).unwrap_or_else(|_| e.clone()));
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run(cli: &Cli, data_dir: &PathBuf) -> Result<Value, String> {
+    // Non-engine subcommands
+    match &cli.cmd {
+        Commands::Mcp { daemon } => {
+            let use_daemon = *daemon || cli.daemon;
+            mcp::run_mcp(cli.repo_root.clone(), Some(data_dir.clone()), use_daemon)?;
+            return Ok(Value::Null);
+        }
+        Commands::Daemon { action } => {
+            return match action {
+                DaemonAction::Run => {
+                    daemon::run_daemon(cli.repo_root.clone(), data_dir.clone())?;
+                    Ok(json!({"stopped": true}))
+                }
+                DaemonAction::Start => {
+                    let ok = daemon::ensure_daemon_running(cli.repo_root.as_deref(), data_dir);
+                    Ok(json!({"running": ok, "status": daemon::daemon_status(data_dir)}))
+                }
+                DaemonAction::Stop => daemon::stop_daemon(data_dir),
+                DaemonAction::Status => Ok(daemon::daemon_status(data_dir)),
+            };
+        }
+        Commands::Review { action } => match action {
+            ReviewAction::Server { action } => {
+                return match action {
+                    ReviewServerAction::Run { port } => {
+                        let engine = engine::SvnEngine::new(cli.repo_root.clone(), Some(data_dir.clone()))?;
+                        review::server::run_standalone_server(engine, data_dir, *port)?;
+                        Ok(json!({"stopped": true}))
+                    }
+                    ReviewServerAction::Start => {
+                        let info = review::server::ensure_review_server(data_dir)?;
+                        Ok(json!({"running": true, "port": info.port, "url": format!("http://127.0.0.1:{}?k={}", info.port, info.token)}))
+                    }
+                    ReviewServerAction::Status => Ok(review::server::review_status_value(data_dir)),
+                    ReviewServerAction::Stop => Ok(review::server::stop_review_server(data_dir)),
+                };
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+
+    // For Cat --raw, bypass daemon JSON layer? daemon returns content string which is fine, decode and write raw bytes.
+    if let Commands::Cat { url, rev, line_start, line_count, raw: true } = &cli.cmd {
+        let args = json!({"url": url, "rev": rev, "line_start": line_start, "line_count": line_count});
+        let v = dispatch_via_best_route(cli, data_dir, "cat", &args)?;
+        let text = v.get("content").and_then(|c| c.as_str()).unwrap_or("");
+        use std::io::Write;
+        std::io::stdout().write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        std::io::stdout().flush().ok();
+        return Ok(Value::Null);
+    }
+
+    let (tool_name, args) = build_tool_args(&cli.cmd, data_dir)?;
+    dispatch_via_best_route(cli, data_dir, tool_name, &args)
+}
+
+fn dispatch_via_best_route(cli: &Cli, data_dir: &PathBuf, tool_name: &str, args: &Value) -> Result<Value, String> {
+    if cli.daemon {
+        let timeout = match tool_name {
+            "grep" | "merge" | "commit" | "cat_many" => Duration::from_secs(300),
+            _ => Duration::from_secs(60),
+        };
+        match daemon::try_daemon_tool(data_dir, tool_name, args, timeout) {
+            Ok(v) => return Ok(v),
+            Err(_) => {
+                let _ = daemon::ensure_daemon_running(cli.repo_root.as_deref(), data_dir);
+                if let Ok(v) = daemon::try_daemon_tool(data_dir, tool_name, args, timeout) {
+                    return Ok(v);
+                }
+                // fall through to in-process execution
+            }
+        }
+    }
+    let engine = engine::SvnEngine::new(cli.repo_root.clone(), Some(data_dir.clone()))?;
+    if tool_name == "local_wcs" || tool_name == "scan_local_wcs" {
+        engine.scan_local_wcs(&[]);
+    }
+    tools::call_tool(&engine, tool_name, args)
+}
+
+fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str, Value), String> {
+    match cmd {
+        Commands::Cat { url, rev, line_start, line_count, raw: _ } => Ok((
+            "cat",
+            json!({"url": url, "rev": rev, "line_start": line_start, "line_count": line_count}),
+        )),
+        Commands::CatMany { urls, rev } => {
+            let mut list = urls.clone();
+            if list.len() == 1 && list[0] == "-" {
+                let txt = read_text_arg("-")?;
+                list = txt.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            }
+            Ok(("cat_many", json!({"urls": list, "rev": rev})))
+        }
+        Commands::Ls { url, rev } => Ok(("ls", json!({"url": url, "rev": rev}))),
+        Commands::Info { url, rev } => Ok(("info", json!({"url": url, "rev": rev}))),
+        Commands::Proplist { url, rev } => Ok(("proplist", json!({"url": url, "rev": rev}))),
+        Commands::Log { url, start_rev, end_rev, limit, paths } => Ok((
+            "log",
+            json!({"url": url, "start_rev": start_rev, "end_rev": end_rev, "limit": limit, "with_paths": paths}),
+        )),
+        Commands::Diff { url1, url2, rev1, rev2, change_rev, depth } => {
+            let mut v = json!({
+                "url1": url1,
+                "url2": url2,
+                "rev1": rev1.unwrap_or(-1),
+                "rev2": rev2.unwrap_or(-1),
+                "depth": depth,
+            });
+            if let Some(cr) = change_rev {
+                v["change_rev"] = json!(cr);
+            }
+            Ok(("diff", v))
+        }
+        Commands::Blame { url, start_rev, end_rev } => {
+            Ok(("blame", json!({"url": url, "start_rev": start_rev, "end_rev": end_rev})))
+        }
+        Commands::Grep { url, pattern, ext, max_files, max_hits, max_depth_dirs } => Ok((
+            "grep",
+            json!({"url": url, "pattern": pattern, "ext": ext, "max_files": max_files, "max_hits": max_hits, "max_depth_dirs": max_depth_dirs}),
+        )),
+        Commands::Edit { url, old, new, regex, from_file, expected_rev, commit, review, message } => {
+            let cfg = crate::config::load_config(_data_dir);
+            let default_msg = cfg.message_placeholder.clone().map(|p| format!("{} svn-agent remote edit", p)).unwrap_or_else(|| "svn-agent remote edit".into());
+            let msg = message.clone().unwrap_or(default_msg);
+            let mut v = json!({
+                "url": url,
+                "old_text": old,
+                "new_text": new.clone().unwrap_or_default(),
+                "regex": regex,
+                "expected_rev": expected_rev.unwrap_or(-1),
+                "dry_run": if *review { true } else { !commit },
+                "review": review,
+                "open": true,
+                "message": msg,
+            });
+            if let Some(fp) = from_file {
+                let content = if fp == "-" {
+                    read_text_arg("-")?
+                } else {
+                    std::fs::read_to_string(fp).map_err(|e| format!("read from_file {} failed: {}", fp, e))?
+                };
+                v["content"] = json!(content);
+            }
+            Ok(("edit", v))
+        }
+        Commands::Commit { base_url, ops, message, dry_run, review } => {
+            let txt = read_text_arg(ops)?;
+            let parsed: Value = serde_json::from_str(&txt).map_err(|e| format!("invalid ops JSON: {}", e))?;
+            let bu = base_url.clone().or_else(|| crate::config::load_config(_data_dir).default_url.clone()).ok_or("commit --review/--dry-run requires --base-url (or set default_url in config.json)")?;
+            Ok(("commit", json!({"base_url": bu, "ops": parsed, "message": message, "dry_run": dry_run, "review": review, "open": true})))
+        }
+        Commands::Merge { src, dst, revs, issue, mode, resolve_policy, commit, dry_run, review, message } => {
+            let cfg = crate::config::load_config(_data_dir);
+            let default_msg = cfg.message_placeholder.clone().map(|p| format!("{} svn-agent merge", p)).unwrap_or_else(|| "svn-agent merge".into());
+            let msg = message.clone().unwrap_or(default_msg);
+            let mut v = json!({
+                "src_url": src,
+                "dst_url": dst,
+                "mode": mode,
+                "resolve_policy": resolve_policy,
+                "commit": commit,
+                "dry_run": *dry_run || !*commit || *review,
+                "review": review,
+                "open": true,
+                "message": msg,
+            });
+            if let Some(rs) = revs {
+                let nums: Vec<i64> = rs
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<i64>().ok())
+                    .collect();
+                v["revs"] = json!(nums);
+            }
+            if let Some(iss) = issue {
+                v["issue"] = json!(iss);
+            }
+            Ok(("merge", v))
+        }
+        Commands::FindRevs { url, issue, scan_limit } => {
+            Ok(("find_merge_revs", json!({"src_url": url, "issue": issue, "scan_limit": scan_limit})))
+        }
+        Commands::LocalWcs => Ok(("local_wcs", json!({}))),
+        Commands::Stats => Ok(("stats", json!({}))),
+        Commands::Call { tool, args } => {
+            let obj: Value = match args {
+                Some(s) => {
+                    let txt = read_text_arg(s)?;
+                    serde_json::from_str(&txt).map_err(|e| format!("invalid args JSON: {}", e))?
+                }
+                None => json!({}),
+            };
+            // Leak-free static name via mapping
+            let static_name: &'static str = match tool.as_str() {
+                "cat" => "cat",
+                "cat_many" => "cat_many",
+                "ls" => "ls",
+                "info" => "info",
+                "log" => "log",
+                "diff" => "diff",
+                "diff_c" => "diff_c",
+                "blame" => "blame",
+                "proplist" => "proplist",
+                "grep" => "grep",
+                "edit" => "edit",
+                "commit" => "commit",
+                "merge" => "merge",
+                "find_merge_revs" => "find_merge_revs",
+                "local_wcs" => "local_wcs",
+                "scan_local_wcs" => "scan_local_wcs",
+                "stats" => "stats",
+                "ping" => "ping",
+                "clear_cache" => "clear_cache",
+                other => {
+                    // For custom tool names, execute directly via leaked string
+                    Box::leak(other.to_string().into_boxed_str())
+                }
+            };
+            Ok((static_name, obj))
+        }
+        Commands::Review { action } => match action {
+            ReviewAction::Create { kind, url, old, new, from_file, base_url, ops, src, dst, revs, issue, wc_path, mode, title, message, no_open } => {
+                let k = if kind.is_empty() {
+                    if ops.is_some() { "ops" } else if dst.is_some() { "merge" } else if wc_path.is_some() { "wc_local" } else { "edit" }
+                } else { kind.as_str() };
+                let mut v = json!({
+                    "kind": k, "mode": mode, "open": !no_open,
+                });
+                if !title.is_empty() { v["title"] = json!(title); }
+                if let Some(m) = message { v["message"] = json!(m); }
+                if let Some(u) = url { v["url"] = json!(u); }
+                if let Some(o) = old { v["old_text"] = json!(o); }
+                if let Some(n) = new { v["new_text"] = json!(n); }
+                if let Some(fp) = from_file {
+                    let content = read_text_arg(&format!("@{}", fp)).or_else(|_| if fp == "-" { read_text_arg("-") } else { std::fs::read_to_string(fp).map_err(|e| e.to_string()) })?;
+                    v["content"] = json!(content);
+                }
+                if let Some(b) = base_url { v["base_url"] = json!(b); }
+                if let Some(o) = ops {
+                    v["ops"] = serde_json::from_str(&read_text_arg(o)?).map_err(|e| format!("ops JSON invalid: {}", e))?;
+                }
+                if let Some(s) = src { v["src_url"] = json!(s); }
+                if let Some(d) = dst { v["dst_url"] = json!(d); }
+                if let Some(r) = revs {
+                    v["revs"] = json!(r.split(',').filter_map(|s| s.trim().parse::<i64>().ok()).collect::<Vec<i64>>());
+                }
+                if let Some(i) = issue { v["issue"] = json!(i); }
+                if let Some(w) = wc_path { v["wc_path"] = json!(w); }
+                Ok(("review_create", v))
+            }
+            ReviewAction::List { limit, state } => Ok(("review_list", json!({"limit": limit, "state": state}))),
+            ReviewAction::Show { id, brief } => Ok(("review_get", json!({"review_id": id, "with_diff": !brief}))),
+            ReviewAction::Open { id } => Ok(("review_open", json!({"review_id": id}))),
+            ReviewAction::DryRun { id, message } => Ok(("review_dry_run", json!({"review_id": id, "message": message}))),
+            ReviewAction::Commit { id, message, approve_first, allow_placeholder_message } => Ok((
+                "review_commit",
+                json!({"review_id": id, "message": message, "approve_first": approve_first, "allow_placeholder_message": allow_placeholder_message}),
+            )),
+            ReviewAction::Server { .. } => unreachable!(),
+        },
+        _ => Err("unsupported command".into()),
+    }
+}

@@ -1,0 +1,867 @@
+use crate::engine::SvnEngine;
+use base64::Engine;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub fn default_target(engine: &SvnEngine) -> String {
+    engine.config.default_url.clone().unwrap_or_else(|| engine.repo_root.clone())
+}
+
+pub fn default_message(engine: &SvnEngine, kind: &str) -> String {
+    if let Some(ph) = &engine.config.message_placeholder {
+        format!("{} svn-agent {}", ph, kind)
+    } else {
+        format!("svn-agent {}", kind)
+    }
+}
+
+pub fn target_or_default(engine: &SvnEngine, args: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = s_arg(args, k) {
+            if !s.trim().is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    default_target(engine)
+}
+
+fn s_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str())
+}
+
+fn i_arg(args: &Value, key: &str, default: i64) -> i64 {
+    args.get(key).and_then(|v| v.as_i64()).unwrap_or(default)
+}
+
+fn str_list_arg(args: &Value, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn b_arg(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Value, String> {
+    if matches!(name, "cat" | "cat_many" | "ls" | "grep") {
+        let _ = engine.wc_index.ensure_loaded(&[]);
+    }
+    match name {
+        "ping" | "status" => Ok(json!({
+            "ok": true,
+            "repo_root": engine.repo_root,
+            "head_rev": engine.head_rev(false)?,
+            "default_url": default_target(engine),
+            "message_rule": crate::config::message_rule_json(&engine.config),
+            "stats": engine.stats_snapshot(),
+        })),
+        "stats" => Ok(engine.stats_snapshot()),
+        "info" => {
+            let target = target_or_default(engine, args, &["url", "target"]);
+            engine.info(&target, i_arg(args, "rev", -1))
+        }
+        "ls" | "list" => {
+            let target = target_or_default(engine, args, &["url", "path", "target"]);
+            engine.ls(&target, i_arg(args, "rev", -1))
+        }
+        "cat" => {
+            let target = target_or_default(engine, args, &["url", "path", "target"]);
+            if target.is_empty() { return Err("cat requires 'url' or 'path' (or configure default_url in config.json)".into()); }
+            let rev = i_arg(args, "rev", -1);
+            let (bytes, eff_rev, meta, source) = engine.cat(&target, rev)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let line_start = i_arg(args, "line_start", 1).max(1) as usize;
+            let line_count = i_arg(args, "line_count", 0).max(0) as usize;
+            let content_out = if line_count > 0 || line_start > 1 {
+                let lines: Vec<&str> = text.split('\n').collect();
+                let start_idx = (line_start - 1).min(lines.len());
+                let end_idx = if line_count > 0 { (start_idx + line_count).min(lines.len()) } else { lines.len() };
+                lines[start_idx..end_idx].join("\n")
+            } else {
+                text
+            };
+            Ok(json!({
+                "url": engine.normalize_url(&target),
+                "rev": eff_rev,
+                "committed_rev": meta.get("committed_rev").and_then(|v| v.as_i64()).unwrap_or(eff_rev),
+                "size": bytes.len(),
+                "source": source,
+                "line_start": line_start,
+                "content": content_out,
+            }))
+        }
+        "cat_many" | "cat_batch" => {
+            let targets: Vec<String> = args
+                .get("urls")
+                .or_else(|| args.get("targets"))
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .ok_or("cat_many requires 'urls' array")?;
+            let results = engine.cat_many(&targets, i_arg(args, "rev", -1), i_arg(args, "concurrency", 16) as usize);
+            Ok(json!({"count": results.len(), "results": results}))
+        }
+        "log" => {
+            let target = target_or_default(engine, args, &["url", "target"]);
+            let limit = i_arg(args, "limit", 20) as i32;
+            let with_paths = b_arg(args, "with_paths", false);
+            engine.log(&target, i_arg(args, "start_rev", -1), i_arg(args, "end_rev", -1), limit, with_paths)
+        }
+        "proplist" | "props" => {
+            let target = target_or_default(engine, args, &["url", "target"]);
+            engine.proplist(&target, i_arg(args, "rev", -1))
+        }
+        "diff" => {
+            let url1 = target_or_default(engine, args, &["url1", "url"]);
+            let url2 = s_arg(args, "url2");
+            let rev1 = if args.get("change_rev").is_some() {
+                i_arg(args, "change_rev", -1) - 1
+            } else {
+                i_arg(args, "rev1", -1)
+            };
+            let rev2 = if args.get("change_rev").is_some() {
+                i_arg(args, "change_rev", -1)
+            } else {
+                i_arg(args, "rev2", -1)
+            };
+            let depth = i_arg(args, "depth", 3) as i32;
+            let git = b_arg(args, "git", true);
+            let ignore_props = b_arg(args, "ignore_props", false);
+            let d = engine.diff(&url1, rev1, url2, rev2, depth, git, ignore_props)?;
+            Ok(json!({"url1": url1, "url2": url2, "rev1": rev1, "rev2": rev2, "diff": d}))
+        }
+        "diff_c" => {
+            let url = target_or_default(engine, args, &["url", "target"]);
+            let rev = i_arg(args, "rev", 0);
+            if rev <= 0 {
+                return Err("diff_c requires positive rev".into());
+            }
+            let d = engine.diff_c(&url, rev, i_arg(args, "depth", 3) as i32, b_arg(args, "git", true))?;
+            Ok(json!({"url": url, "rev": rev, "diff": d}))
+        }
+        "blame" => {
+            let url = s_arg(args, "url").or_else(|| s_arg(args, "target")).ok_or("blame requires 'url'")?;
+            let peg = i_arg(args, "peg_rev", -1);
+            let start = i_arg(args, "start_rev", -1);
+            let end = i_arg(args, "end_rev", -1);
+            engine.blame(url, peg, start, end)
+        }
+        "grep" | "search" => {
+            let _ = engine.wc_index.ensure_loaded(&[]);
+            let target = target_or_default(engine, args, &["url", "target"]);
+            let pattern = s_arg(args, "pattern").or_else(|| s_arg(args, "query")).ok_or("grep requires 'pattern'")?;
+            let max_files = i_arg(args, "max_files", 2000).max(1) as usize;
+            let max_hits = i_arg(args, "max_hits", 200).max(1) as usize;
+            let ext = s_arg(args, "ext").or_else(|| s_arg(args, "extension"));
+            let max_depth = i_arg(args, "max_depth_dirs", 4).max(0) as usize;
+            engine.grep(&target, pattern, max_files, max_hits, ext, max_depth)
+        }
+        "edit" | "edit_remote" => {
+            if b_arg(args, "review", false) {
+                return crate::review::create_review_tool(engine, &merge_kind_arg(args, "edit"));
+            }
+            let url = s_arg(args, "url").or_else(|| s_arg(args, "path")).ok_or("edit requires 'url'")?;
+            let old_text = s_arg(args, "old_text");
+            let new_text = s_arg(args, "new_text").unwrap_or("");
+            let regex_pattern = s_arg(args, "regex");
+            let full_bytes: Option<Vec<u8>> = if let Some(b64) = s_arg(args, "content_base64") {
+                Some(base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| format!("bad base64: {}", e))?)
+            } else if let Some(t) = s_arg(args, "content") {
+                Some(t.as_bytes().to_vec())
+            } else {
+                None
+            };
+            engine.edit_remote(
+                url,
+                old_text,
+                new_text,
+                regex_pattern,
+                full_bytes.as_deref(),
+                i_arg(args, "expected_rev", -1),
+                b_arg(args, "dry_run", false),
+                &s_arg(args, "message").map(|m| m.to_string()).unwrap_or_else(|| default_message(engine, "edit")),
+            )
+        }
+        "commit" | "commit_ops" => {
+            if b_arg(args, "review", false) {
+                return crate::review::create_review_tool(engine, &merge_kind_arg(args, "ops"));
+            }
+            let base_url = target_or_default(engine, args, &["base_url", "url"]);
+            let ops = args.get("ops").and_then(|v| v.as_array()).cloned().ok_or("commit requires 'ops' array")?;
+            let msg = s_arg(args, "message").map(|m| m.to_string()).unwrap_or_else(|| default_message(engine, "commit"));
+            let msg = msg.as_str();
+            engine.commit_ops(&base_url, ops, msg, b_arg(args, "dry_run", false))
+        }
+        "put_files" => {
+            // Commit multiple files (url -> content or content_base64) atomically in one revision
+            let files_obj = args.get("files").and_then(|v| v.as_object()).ok_or("put_files requires 'files' map of url->content")?;
+            let mut files = Vec::new();
+            for (url, val) in files_obj {
+                let bytes = if let Some(s) = val.as_str() {
+                    s.as_bytes().to_vec()
+                } else if let Some(b64) = val.get("content_base64").and_then(|v| v.as_str()) {
+                    base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?
+                } else {
+                    return Err(format!("invalid entry for {} in files", url));
+                };
+                files.push((url.clone(), bytes));
+            }
+            let base_rev = i_arg(args, "base_rev", -1);
+            { let m = s_arg(args, "message").map(|x| x.to_string()).unwrap_or_else(|| default_message(engine, "put_files")); engine.commit_files(&files, &m, base_rev, b_arg(args, "dry_run", false)) }
+        }
+        "merge" => {
+            if b_arg(args, "review", false) {
+                return crate::review::create_review_tool(engine, args);
+            }
+            let src = s_arg(args, "src_url").or_else(|| s_arg(args, "source")).ok_or("merge requires 'src_url'")?;
+            let dst = s_arg(args, "dst_url").or_else(|| s_arg(args, "target")).ok_or("merge requires 'dst_url'")?;
+            let mode = s_arg(args, "mode").unwrap_or("zero_wc");
+            let revs: Vec<i64> = match args.get("revs").and_then(|v| v.as_array()) {
+                Some(arr) => arr.iter().filter_map(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).collect(),
+                None => {
+                    if let Some(cr) = args.get("rev").and_then(|v| v.as_i64()) {
+                        vec![cr]
+                    } else if let Some(issue) = s_arg(args, "issue") {
+                        let found = engine.find_revs_by_issue(src, issue, i_arg(args, "scan_limit", 300) as i32)?;
+                        found
+                            .get("revisions")
+                            .and_then(|r| r.as_array())
+                            .map(|arr| arr.iter().filter_map(|r| r.get("rev").and_then(|v| v.as_i64())).collect())
+                            .unwrap_or_default()
+                    } else {
+                        return Err("merge requires 'revs' (array), 'rev', or 'issue'".into());
+                    }
+                }
+            };
+            if mode == "sparse_wc" || mode == "native" {
+                engine.merge_sparse_wc(
+                    src,
+                    dst,
+                    &revs,
+                    b_arg(args, "commit", false),
+                    b_arg(args, "dry_run", true),
+                    &s_arg(args, "message").map(|x| x.to_string()).unwrap_or_else(|| default_message(engine, "merge")),
+                    s_arg(args, "branch_key"),
+                    b_arg(args, "keep_wc", true),
+                )
+            } else {
+                let mut include_prefixes = str_list_arg(args, "include_prefixes");
+                for p in str_list_arg(args, "include") {
+                    include_prefixes.push(p);
+                }
+                let mut exclude_regexes = str_list_arg(args, "exclude_regexes");
+                for r in str_list_arg(args, "exclude") {
+                    exclude_regexes.push(r);
+                }
+                let mut overrides = HashMap::new();
+                if let Some(obj) = args.get("resolved_overrides").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            overrides.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                engine.merge_remote(
+                    src,
+                    dst,
+                    &revs,
+                    b_arg(args, "commit", false),
+                    b_arg(args, "dry_run", true),
+                    s_arg(args, "resolve_policy").unwrap_or("postpone"),
+                    b_arg(args, "record_mergeinfo", true),
+                    &overrides,
+                    &s_arg(args, "message").map(|x| x.to_string()).unwrap_or_else(|| default_message(engine, "merge")),
+                    &include_prefixes,
+                    &exclude_regexes,
+                )
+            }
+        }
+        "find_merge_revs" | "find_issue_revs" => {
+            let src = s_arg(args, "src_url").ok_or("find_merge_revs requires 'src_url'")?;
+            let issue = s_arg(args, "issue").ok_or("find_merge_revs requires 'issue'")?;
+            engine.find_revs_by_issue(src, issue, i_arg(args, "scan_limit", 300) as i32)
+        }
+        "local_wcs" => Ok(engine.local_wc_info_json()),
+        "scan_local_wcs" => {
+            let roots: Vec<PathBuf> = args
+                .get("roots")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
+                .unwrap_or_default();
+            let n = engine.scan_local_wcs(&roots);
+            Ok(json!({"wcs_found": n, "wcs": engine.local_wc_info_json()}))
+        }
+        "sparse_wc_status" => {
+            let wc = s_arg(args, "wc_path").map(PathBuf::from).unwrap_or_else(|| {
+                let key = s_arg(args, "branch_key").unwrap_or("default");
+                engine.sparse_wc_dir_for(key)
+            });
+            let st = crate::ffi::wc_status(&engine.ctx, &wc, 3)?;
+            Ok(json!({"wc_path": wc, "status": st}))
+        }
+        "sparse_wc_resolve" => {
+            let wc = s_arg(args, "wc_path").map(PathBuf::from).unwrap_or_else(|| {
+                let key = s_arg(args, "branch_key").unwrap_or("default");
+                engine.sparse_wc_dir_for(key)
+            });
+            let choice = s_arg(args, "choice").unwrap_or("working");
+            let paths: Vec<PathBuf> = if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
+                arr.iter().filter_map(|v| v.as_str().map(PathBuf::from)).collect()
+            } else {
+                vec![wc.clone()]
+            };
+            // Safety check: must be inside tool sparse_wc_root
+            for p in &paths {
+                if !p.starts_with(&engine.sparse_wc_root) {
+                    return Err(format!("Refusing to resolve path outside tool sparse_wc_root: {:?}", p));
+                }
+            }
+            crate::ffi::wc_resolve_paths(&engine.ctx, &paths, choice)?;
+            Ok(json!({"resolved": true, "paths": paths, "choice": choice}))
+        }
+        "sparse_wc_commit" => {
+            let wc = s_arg(args, "wc_path").map(PathBuf::from).unwrap_or_else(|| {
+                let key = s_arg(args, "branch_key").unwrap_or("default");
+                engine.sparse_wc_dir_for(key)
+            });
+            let msg_s = s_arg(args, "message").map(|x| x.to_string()).unwrap_or_else(|| default_message(engine, "sparse_wc")); let msg = msg_s.as_str();
+            let st = crate::ffi::wc_status(&engine.ctx, &wc, 3)?;
+            let mut conflicted = Vec::new();
+            let mut targets = Vec::new();
+            for item in &st {
+                let text_st = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let prop_st = item.get("prop").and_then(|v| v.as_str()).unwrap_or("");
+                let node_st = item.get("node").and_then(|v| v.as_str()).unwrap_or("");
+                let conf = item.get("conflicted").and_then(|v| v.as_bool()).unwrap_or(false);
+                let p = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if conf || text_st == "conflicted" || node_st == "conflicted" {
+                    conflicted.push(p.to_string());
+                }
+                if (text_st != "normal" && text_st != "none") || prop_st == "modified" || prop_st == "conflicted" || node_st == "added" || node_st == "deleted" || node_st == "replaced" {
+                    targets.push(PathBuf::from(p));
+                }
+            }
+            if !conflicted.is_empty() && (b_arg(args, "resolve_working", false) || b_arg(args, "force_with_conflicts", false)) {
+                // Resolve conflict flags by accepting current working file content (already edited by Agent)
+                let cpaths: Vec<PathBuf> = conflicted.iter().map(PathBuf::from).collect();
+                crate::ffi::wc_resolve_paths(&engine.ctx, &cpaths, "working")?;
+                conflicted.clear();
+            }
+            if !conflicted.is_empty() && !b_arg(args, "force_with_conflicts", false) {
+                return Err(format!("sparse WC still has {} conflicted item(s): {:?}. Resolve them in the WC files and write resolved content first.", conflicted.len(), conflicted));
+            }
+            if targets.is_empty() {
+                return Ok(json!({"committed": false, "reason": "no changes in sparse WC"}));
+            }
+            let res = crate::ffi::wc_commit(&engine.ctx, &targets, msg, 3)?;
+            if b_arg(args, "cleanup_after_commit", true) {
+                // Revert remaining mergeinfo/changelist metadata left in WC so it's clean for next merge
+                let _ = crate::ffi::wc_revert(&engine.ctx, &wc, true);
+            }
+            Ok(json!({"committed": res.get("committed").and_then(|v| v.as_bool()).unwrap_or(true), "commit_info": res, "wc_path": wc}))
+        }
+        "sparse_wc_reset" => {
+            let wc = s_arg(args, "wc_path").map(PathBuf::from).unwrap_or_else(|| {
+                let key = s_arg(args, "branch_key").unwrap_or("default");
+                engine.sparse_wc_dir_for(key)
+            });
+            // SAFETY: ONLY revert tool-owned WCs inside engine.sparse_wc_root! Never allow touching user's WCs!
+            if !wc.starts_with(&engine.sparse_wc_root) {
+                return Err(format!("Refusing to reset WC outside tool-owned sparse_wc_root ({:?})", engine.sparse_wc_root));
+            }
+            if wc.exists() {
+                let _ = crate::ffi::wc_revert(&engine.ctx, &wc, true);
+                // Also remove untracked leftovers from merge conflict (.mine, .rOLD, .rNEW files)
+                cleanup_unversioned_files(&wc);
+            }
+            Ok(json!({"reset": true, "wc_path": wc}))
+        }
+        "clear_cache" => {
+            engine.cache.clear_caches()?;
+            Ok(json!({"cleared": true}))
+        }
+        "review_create" => crate::review::create_review_tool(engine, args),
+        "review_list" => Ok(crate::review::list_reviews_tool(engine, args)),
+        "review_get" => crate::review::get_review_tool(engine, args),
+        "review_update" => crate::review::update_review_tool(engine, args),
+        "review_dry_run" => crate::review::dry_run_review_tool(engine, args),
+        "review_open" => crate::review::open_review_tool(engine, args),
+        "review_commit" => crate::review::commit_review_tool(engine, args),
+        "review_server" => {
+            let action = s_arg(args, "action").unwrap_or("status");
+            let dd = &engine.cache.data_dir;
+            match action {
+                "status" => Ok(crate::review::server::review_status_value(dd)),
+                "start" => {
+                    let info = crate::review::server::ensure_review_server(dd)?;
+                    Ok(json!({"running": true, "port": info.port, "url": format!("http://127.0.0.1:{}?k={}", info.port, info.token)}))
+                }
+                "stop" => Ok(crate::review::server::stop_review_server(dd)),
+                other => Err(format!("unknown review_server action '{}'", other)),
+            }
+        }
+        _ => Err(format!("unknown tool '{}'", name)),
+    }
+}
+
+fn merge_kind_arg(args: &Value, kind: &str) -> Value {
+    let mut a = args.clone();
+    a["kind"] = json!(kind);
+    a
+}
+
+pub fn tool_specs() -> Value {
+    json!([
+        {
+            "name": "svn_cat",
+            "description": "Read a file's content directly from remote SVN URL without checkout (uses keep-alive RA sessions + SHA1 CAS + optional local WC delta-filtered cache). Supports line_start/line_count and rev.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "rev": {"type": "integer", "default": -1},
+                    "line_start": {"type": "integer", "default": 1},
+                    "line_count": {"type": "integer", "default": 0}
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "svn_cat_many",
+            "description": "Read multiple remote SVN files in parallel in one call. Returns array of {target, content, rev, source, ms}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "urls": {"type": "array", "items": {"type": "string"}},
+                    "rev": {"type": "integer", "default": -1}
+                },
+                "required": ["urls"]
+            }
+        },
+        {
+            "name": "svn_ls",
+            "description": "List directory entries of a remote SVN URL without checkout. Non-recursive by default (sub-millisecond from local index when available, ~20ms remote).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "rev": {"type": "integer", "default": -1}
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "svn_info",
+            "description": "Stat a remote SVN file or directory (existence, kind, size, created_rev, author) without checkout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "rev": {"type": "integer", "default": -1}
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "svn_log",
+            "description": "Fetch remote SVN commit log entries (with optional changed_paths) without checkout. Useful for incremental sync and finding issue revisions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "start_rev": {"type": "integer", "default": -1},
+                    "end_rev": {"type": "integer", "default": -1},
+                    "limit": {"type": "integer", "default": 20},
+                    "with_paths": {"type": "boolean", "default": false}
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "svn_diff",
+            "description": "Unified diff between two remote SVN revisions or URLs, or a single revision (-c). Runs natively via libsvn without checkout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "url1": {"type": "string"},
+                    "url2": {"type": "string"},
+                    "rev1": {"type": "integer"},
+                    "rev2": {"type": "integer"},
+                    "change_rev": {"type": "integer"},
+                    "depth": {"type": "integer", "default": 3}
+                }
+            }
+        },
+        {
+            "name": "svn_blame",
+            "description": "Annotate remote SVN file lines with revision and author without checkout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "peg_rev": {"type": "integer", "default": -1},
+                    "start_rev": {"type": "integer", "default": -1},
+                    "end_rev": {"type": "integer", "default": -1}
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "svn_proplist",
+            "description": "List versioned properties of a remote SVN URL without checkout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}, "rev": {"type": "integer", "default": -1}},
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "svn_grep",
+            "description": "Regex search across remote SVN code files without full checkout. Leverages local wc.db metadata index + parallel keep-alive RA fetching + CAS.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "pattern": {"type": "string"},
+                    "ext": {"type": "string", "description": "file suffix filter e.g. '.py'"},
+                    "max_files": {"type": "integer", "default": 2000},
+                    "max_hits": {"type": "integer", "default": 200},
+                    "max_depth_dirs": {"type": "integer", "default": 4}
+                },
+                "required": ["url", "pattern"]
+            }
+        },
+        {
+            "name": "svn_edit",
+            "description": "Edit a remote SVN file WITHOUT checkout: fetch latest content via RA, apply exact old_text->new_text (unique match) or regex replacement or full content, compute diff, and commit atomically with optimistic concurrency lock (created_rev / expected_rev). Supports dry_run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                    "regex": {"type": "string"},
+                    "content": {"type": "string", "description": "full replacement file text"},
+                    "content_base64": {"type": "string"},
+                    "expected_rev": {"type": "integer", "default": -1},
+                    "dry_run": {"type": "boolean", "default": false},
+                    "review": {"type": "boolean", "default": false, "description": "Set true to NOT commit; instead produce a review artifact (diff review sheet) and open browser UI for human review before commit"},
+                    "message": {"type": "string"}
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "svn_commit",
+            "description": "Atomically commit multiple zero-WC operations (put/mkdir/rm/cp/propset/propdel) in ONE new revision using native RA commit editor. Automatic parent dir creation and optimistic concurrency checks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_url": {"type": "string"},
+                    "ops": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {"type": "string", "enum": ["put", "rm", "mkdir", "cp", "propset", "propdel"]},
+                                "path": {"type": "string"},
+                                "content": {"type": "string"},
+                                "content_base64": {"type": "string"},
+                                "src_path": {"type": "string"},
+                                "src_rev": {"type": "integer"},
+                                "name": {"type": "string"},
+                                "value": {"type": "string"},
+                                "is_dir": {"type": "boolean"},
+                                "base_rev": {"type": "integer"}
+                            },
+                            "required": ["action", "path"]
+                        }
+                    },
+                    "message": {"type": "string"},
+                    "review": {"type": "boolean", "default": false, "description": "Set true to produce a human-review diff artifact without committing"},
+                    "dry_run": {"type": "boolean", "default": false}
+                },
+                "required": ["base_url", "ops", "message"]
+            }
+        },
+        {
+            "name": "svn_merge",
+            "description": "Cherry-pick merge from src_url to dst_url with MINIMAL OR ZERO checkout. mode='zero_wc' (default): pure in-memory 3-way merge (libsvn_diff) + mergeinfo tracking + single atomic commit, zero WC touched. mode='sparse_wc': official svn_client merge engine in isolated tool-owned depth-empty sparse WC (pre-expands only touched files, never user's WCs). dry_run defaults to TRUE - inspect result first, then pass commit=true&dry_run=false.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "src_url": {"type": "string"},
+                    "dst_url": {"type": "string"},
+                    "revs": {"type": "array", "items": {"type": "integer"}},
+                    "rev": {"type": "integer"},
+                    "issue": {"type": "string", "description": "issue/ticket number e.g. '12345' to look up revisions by keyword in log messages from src_url"},
+                    "mode": {"type": "string", "enum": ["zero_wc", "sparse_wc"], "default": "zero_wc"},
+                    "resolve_policy": {"type": "string", "enum": ["postpone", "source", "target"], "default": "postpone"},
+                    "resolved_overrides": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "include_prefixes": {"type": "array", "items": {"type": "string"}, "description": "Only merge paths starting with these relative prefixes (e.g. ['src/client/ui'])"},
+                    "exclude_regexes": {"type": "array", "items": {"type": "string"}, "description": "Exclude paths matching these regexes (e.g. ['^src/.*/generated/'])"},
+                    "record_mergeinfo": {"type": "boolean", "default": true},
+                    "commit": {"type": "boolean", "default": false},
+                    "dry_run": {"type": "boolean", "default": true},
+                    "review": {"type": "boolean", "default": false, "description": "Set true to produce a review diff sheet (conflict files included with markers, editable in browser UI) and NOT commit until reviewed/approved"},
+                    "keep_wc": {"type": "boolean", "default": true, "description": "For mode=sparse_wc: keep the isolated tool-owned sparse WC on disk so Agent can edit conflicted files locally and then call svn_sparse_wc_commit. Reset before each merge so merges are clean."},
+                    "message": {"type": "string"}
+                },
+                "required": ["src_url", "dst_url"]
+            }
+        },
+        {
+            "name": "svn_find_issue_revs",
+            "description": "Find revisions on a source branch whose commit message mentions an issue/ticket number (e.g. #12345), returning revisions that touch the source URL.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "src_url": {"type": "string"},
+                    "issue": {"type": "string"},
+                    "scan_limit": {"type": "integer", "default": 300}
+                },
+                "required": ["src_url", "issue"]
+            }
+        },
+        {
+            "name": "svn_sparse_wc_resolve",
+            "description": "Mark conflicted files in the tool-owned sparse WC as resolved using current working file content (equivalent to `svn resolve --accept working`) after Agent has edited them. Must pass --accept policy choice explicitly or default 'working'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wc_path": {"type": "string"},
+                    "branch_key": {"type": "string"},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Specific conflicted file paths to resolve; omit to resolve all conflicted items under wc_path"},
+                    "choice": {"type": "string", "enum": ["working", "mine-full", "theirs-full", "base"], "default": "working"}
+                }
+            }
+        },
+        {
+            "name": "svn_sparse_wc_commit",
+            "description": "Commit the isolated sparse WC used by svn_merge (mode='sparse_wc') after conflicts have been resolved in its files. Fails safely if any conflicts remain unresolved.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wc_path": {"type": "string"},
+                    "branch_key": {"type": "string"},
+                    "message": {"type": "string"},
+                    "cleanup_after_commit": {"type": "boolean", "default": true}
+                }
+            }
+        },
+        {
+            "name": "svn_sparse_wc_status",
+            "description": "Show svn status (modified/conflicted files, mergeinfo property changes) inside the tool-owned sparse WC.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"wc_path": {"type": "string"}, "branch_key": {"type": "string"}}
+            }
+        },
+        {
+            "name": "svn_sparse_wc_reset",
+            "description": "Revert and clean tool-owned sparse WC only (never touches user working copies).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"wc_path": {"type": "string"}, "branch_key": {"type": "string"}}
+            }
+        },
+        {
+            "name": "svn_stats",
+            "description": "Get cache hit rates, RA read counters and cache directory stats.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "svn_local_wcs",
+            "description": "List locally discovered SVN working copies and their URLs/base revisions (read-only, never modifies them).",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "svn_review_create",
+            "description": "Create a persistent pre-commit review artifact (code diff sheet) and open the friendly local browser UI for human review BEFORE committing to SVN. Supports kind='edit' (single remote file edit: old_text/new_text or content), kind='ops' (multi-op put/rm/mkdir/cp/propset), kind='merge' (cross-branch merge preview with conflicts preserved for resolution in UI; pass mode='sparse_wc' for official native merge in tool sparse WC), kind='wc_local' (review existing local working copy modifications via wc_path, read-only never touches user WC). Returns review_id and review_url. Nothing is committed until human approves (or user explicitly instructs Agent with approve_first=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["edit", "ops", "merge", "sparse_wc_merge", "wc_local"], "description": "Inferred if omitted (ops present -> ops, dst_url present -> merge, wc_path -> wc_local, else edit)"},
+                    "title": {"type": "string"},
+                    "message": {"type": "string", "description": "Commit message (if the repository requires a specific format, configure message_regex in config.json)"},
+                    "url": {"type": "string", "description": "For kind='edit': remote file URL"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                    "regex": {"type": "string"},
+                    "content": {"type": "string", "description": "Full new file text (kind='edit')"},
+                    "content_base64": {"type": "string"},
+                    "expected_rev": {"type": "integer"},
+                    "base_url": {"type": "string", "description": "For kind='ops': base URL of relative paths"},
+                    "ops": {"type": "array", "items": {"type": "object"}},
+                    "src_url": {"type": "string", "description": "For merge"},
+                    "dst_url": {"type": "string", "description": "For merge"},
+                    "revs": {"type": "array", "items": {"type": "integer"}},
+                    "rev": {"type": "integer"},
+                    "issue": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["zero_wc", "sparse_wc"], "default": "zero_wc"},
+                    "include_prefixes": {"type": "array", "items": {"type": "string"}},
+                    "exclude_regexes": {"type": "array", "items": {"type": "string"}},
+                    "resolved_overrides": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "wc_path": {"type": "string", "description": "For kind='wc_local': local working copy directory"},
+                    "open": {"type": "boolean", "default": true, "description": "Automatically open browser UI for human review"}
+                }
+            }
+        },
+        {
+            "name": "svn_review_list",
+            "description": "List pending and historical SVN review artifacts with state, file counts, comments count, diff stats and commit revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "state": {"type": "string", "description": "Filter by state: pending / approved / committed / rejected / discarded"},
+                    "limit": {"type": "integer", "default": 50}
+                }
+            }
+        },
+        {
+            "name": "svn_review_get",
+            "description": "Inspect a review artifact's state, human review_note, inline file/line comments, conflicts, per-file diff and resolved content.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "review_id": {"type": "string"},
+                    "with_diff": {"type": "boolean", "default": false, "description": "Include unified diff text per file"},
+                    "file_id": {"type": "string", "description": "Return only a specific file (e.g. 'f3') with full diff"}
+                },
+                "required": ["review_id"]
+            }
+        },
+        {
+            "name": "svn_review_update",
+            "description": "Modify an existing review artifact per human feedback: update commit message, write review_note, set resolved_overrides {path: full_new_content} to resolve conflicts or revise code, or edit a single file via file_id+content. Use rebuild={...} (or rebuild=true) to recompute fresh diffs for the SAME review_id from updated remote code / new edit params (keeps comments & review URL, bumps iteration and resets to pending for human re-review).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "review_id": {"type": "string"},
+                    "message": {"type": "string"},
+                    "review_note": {"type": "string"},
+                    "file_id": {"type": "string"},
+                    "content": {"type": "string"},
+                    "resolved_overrides": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "rebuild": {},
+                    "action": {"type": "string", "enum": ["reopen", "approve", "reject"]}
+                },
+                "required": ["review_id"]
+            }
+        },
+        {
+            "name": "svn_review_dry_run",
+            "description": "Run server-side transaction dry-run preflight for a review (executes all PUT/MKCOL/PROPPATCH/DELETE on server transaction then aborts via abort_edit — ZERO changes committed). Verifies permissions, out-of-date conflicts and server hooks before final submit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "review_id": {"type": "string"},
+                    "message": {"type": "string"}
+                },
+                "required": ["review_id"]
+            }
+        },
+        {
+            "name": "svn_review_open",
+            "description": "Open the local browser review UI (auto-starts the lightweight embedded localhost HTTP server) for a specific review_id or the review list page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "review_id": {"type": "string", "description": "Omit to open the review list page"},
+                    "open": {"type": "boolean", "default": true}
+                }
+            }
+        },
+        {
+            "name": "svn_review_commit",
+            "description": "Submit a review artifact after human approval. Safety rules: (1) requires state='approved' by a human in browser UI, or pass approve_first=true ONLY when the user explicitly told you in chat to commit this reviewed content; (2) verifies content fingerprint has NOT changed since approval; (3) rejects unresolved conflicts or a placeholder message configured via message_placeholder in config.json (override via allow_placeholder_message only if user insists); (4) runs preflight server transaction dry-run (abort) before atomic commit. Call with no write to user WCs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "review_id": {"type": "string"},
+                    "approve_first": {"type": "boolean", "default": false, "description": "Approve and commit in one step (only when user explicitly authorized committing the reviewed diff)"},
+                    "allow_placeholder_message": {"type": "boolean", "default": false},
+                    "message": {"type": "string"}
+                },
+                "required": ["review_id"]
+            }
+        },
+        {
+            "name": "svn_review_server",
+            "description": "Manage the local SVN review UI HTTP server (localhost only, token-protected): action='status'|'start'|'stop'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "start", "stop"], "default": "status"}
+                }
+            }
+        }
+    ])
+}
+
+pub fn dispatch_tool_name<'a>(name: &'a str, _args: &Value) -> &'a str {
+    match name {
+        "svn_cat" => "cat",
+        "svn_cat_many" => "cat_many",
+        "svn_ls" => "ls",
+        "svn_info" => "info",
+        "svn_log" => "log",
+        "svn_diff" => "diff",
+        "svn_blame" => "blame",
+        "svn_proplist" => "proplist",
+        "svn_grep" => "grep",
+        "svn_edit" => "edit",
+        "svn_commit" => "commit",
+        "svn_merge" => "merge",
+        "svn_find_issue_revs" => "find_merge_revs",
+        "svn_sparse_wc_resolve" => "sparse_wc_resolve",
+        "svn_sparse_wc_commit" => "sparse_wc_commit",
+        "svn_sparse_wc_status" => "sparse_wc_status",
+        "svn_sparse_wc_reset" => "sparse_wc_reset",
+        "svn_stats" => "stats",
+        "svn_local_wcs" => "local_wcs",
+        "svn_review_create" => "review_create",
+        "svn_review_list" => "review_list",
+        "svn_review_get" => "review_get",
+        "svn_review_update" => "review_update",
+        "svn_review_dry_run" => "review_dry_run",
+        "svn_review_open" => "review_open",
+        "svn_review_commit" => "review_commit",
+        "svn_review_server" => "review_server",
+        other => other,
+    }
+}
+
+fn cleanup_unversioned_files(root: &std::path::Path) {
+    // Remove standard svn merge conflict leftover files (*.mine, *.r<digits>) inside tool-owned sparse WC
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name == ".svn" {
+                    continue;
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                } else if name.ends_with(".mine") || regex_is_svn_rev_file(&name) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+fn regex_is_svn_rev_file(name: &str) -> bool {
+    if let Some(idx) = name.rfind(".r") {
+        return idx > 0 && name[idx + 2..].chars().all(|c| c.is_ascii_digit()) && !name[idx + 2..].is_empty();
+    }
+    false
+}

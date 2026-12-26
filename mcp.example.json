@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "svn-agent": {
+      "type": "stdio",
+      "command": "C:\\Users\\<YourUser>\\AppData\\Local\\SvnCliForAgent\\bin\\svn-agent.exe",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}
