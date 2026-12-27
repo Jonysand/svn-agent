@@ -18,8 +18,11 @@
    - 只读路径通过 `Engine::with_session_at` 按目标 URL 所属 `repos_root` 池化 session，shim 内 `sh_resolve_url_to_relpaths` 负责相对 session URL 的路径转换。
 4. **服务器权限与 SVN API 边界情况**：
    - 部分服务器限制根路径浏览，`svn_ra_get_log2` 的 `paths` 参数**必须传非空数组**（空字符串表示 session 根），传 `NULL` 会被解释为仓库根而触发权限拒绝（`Item is not readable`）。
+   - 若仓库根本身无读权限，仅传非空 `paths` 仍可能报 `E175013 Access to '/svn/!svn/rvr/<rev>' forbidden`；此时使用 `with_session_anchored(url, |s| s.log("", ...))` 将 session reparent 到目标子树再请求。
    - `svn_client_diff*` 的 `header_encoding` 必须显式传 `"UTF-8"`（Windows 非控制台编码探测下传 `NULL` 可能触发断言崩溃）。
-   - `svn_client_diff7` 不支持跨非祖先 URL 比较；跨分支单文件 diff 使用 `engine.diff` 的内存双版本 diff。
+   - `svn_client_diff7` 跨分支目录对比必须 `ignore_ancestry=TRUE` 且 `git_format=FALSE`（`git_format=TRUE` 叠加 `ignore_ancestry` 会把未变文件输出成假删除/假新增）；跨分支单文件 diff 使用 `engine.diff` 的内存双版本 diff；`ignore_props=true` 时 `properties_only` 必须为 `FALSE`（二者互斥）。
+   - **`svn_client_ctx_t` 不可拷贝后调用**：libsvn 内部用 `offsetof(private_ctx, public_ctx)` 反推 `private_ctx` 指针，必须对 `svn_client_create_context2` 返回的原始指针设置字段并加锁串行使用，拷贝结构体会触发 `ctx.c magic_null` 断言。
+   - 同一个 `svn_ra_session_t` 只能被单线程使用；并行网络请求通过 `Engine` 多槽会话池（`try_lock` 抢占独立 session 槽）实现。
 5. **用户工作副本保护**：读取 `.svn/wc.db` 必须使用 `mode=ro&immutable=1` 只读方式。`sparse_wc` 目录属于工具自身，`reset`/`resolve`/`commit` 等破坏性操作必须做 `starts_with(engine.sparse_wc_root)` 硬路径校验，绝不触碰用户工作副本。
 6. **安全测试规范**：
    - **严禁向远端真实仓库提交任何测试 revision 或测试文件！**
@@ -28,7 +31,8 @@
 
 ## 提交前审阅工作流（人机协同约定）
 - 涉及修改代码并提交时，默认优先生成审阅单让用户过目：
-  - MCP：`svn_edit` / `svn_commit` / `svn_merge` 传 `review: true`，或调用 `svn_review_create`（`edit`/`ops`/`merge`/`sparse_wc_merge`/`wc_local`）。
+   - MCP：`svn_edit` / `svn_commit` / `svn_merge` 传 `review: true`，或调用 `svn_review_create`（`edit`/`ops`/`merge`/`sparse_wc_merge`/`wc_local`/`branch_compare`）。
+- **跨分支差异审阅（只读）**：使用 `svn_compare`（`url1`/`url2` 支持目录或文件，`review: true`）或 `svn_review_create`（`kind: "branch_compare"`）。生成的审阅单为只读模式，不可提交/批准，用于给用户展示分支差异并收集评论。
   - CLI：顶层 `edit` / `commit` / `merge` 加 `--review`。
 - 创建后把 `review_url` 发给用户，不要自行立刻提交（未批准会被 `svn_review_commit` 拒绝）。
 - 用户驳回或提意见后，用 `svn_review_get` 读取 `review_note` 和 `files[].comments`；修改后用 `svn_review_update`（`file_id`+`content`、`resolved_overrides` 或 `rebuild`）**原地刷新同一 `review_id`**（保留评论和 URL，轮次递增）。
@@ -37,11 +41,12 @@
 ## 代码与测试位置
 - 核心模块：`src/engine.rs`（会话池/RA/提交）、`src/merge.rs`（合并）、`src/search.rs`（检索）、`src/review/`（审阅单存储、diff 解析、HTTP 服务、内嵌 UI）。
 - 前端内嵌在 `src/review/ui.html`；`build.rs` 会在有 `node` 时自动执行 `node --check` 校验其 JS 语法。
-- 审阅 HTTP 服务后台派生进程使用 Win32 `CreateProcessW(bInheritHandles=FALSE)`，**严禁改成继承句柄**（会导致调用者 stdout 管道 EOF 挂起）。
+- 审阅 HTTP 服务运行在**独立专用进程**（`review server run`），MCP/daemon 通过 `ensure_review_server` 后台预拉起独立进程，不在宿主进程内嵌监听。后台派生进程使用 Win32 `CreateProcessW(bInheritHandles=FALSE)`，**严禁改成继承句柄**（会导致调用者 stdout 管道 EOF 挂起）；停止服务只准走鉴权 `/api/shutdown` 优雅退出，**严禁 `TerminateProcess` 外部 PID**。
 
 ## 修改后自检
 - `py -3 build.py`（零警告编译）
 - `py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t.test_local_full_lifecycle()"`
 - `py -3 tests/e2e_review_ui.py`
+- `py -3 tests/e2e_compare_review.py`
 - `node tests/browser_ui_check.mjs`（本机有 Edge/Chrome 时）
 - `py -3 tests/verify_remote_https_abort_and_mcp.py`（默认仅测 MCP stdio 协议；设 `SVNAGENT_TEST_REMOTE_URL` 后追加远端 dry-run 验证）

@@ -17,6 +17,18 @@ pub struct ReviewServerInfo {
     pub port: u16,
     pub token: String,
     pub started_at: u64,
+    #[serde(default)]
+    pub build_id: String,
+    #[serde(default)]
+    pub embedded: bool,
+}
+
+pub fn current_build_id() -> &'static str {
+    // FNV hash of embedded UI HTML + package version gives a deterministic build fingerprint
+    // for any binary, without needing hardcoded company info or timestamps.
+    let s = format!("{}:{}", env!("CARGO_PKG_VERSION"), crate::review::UI_HTML.len());
+    let h: u64 = s.bytes().fold(0xcbf29ce484222325u64, |acc, b| (acc ^ b as u64).wrapping_mul(0x100000001b3));
+    Box::leak(format!("{:x}", h).into_boxed_str())
 }
 
 pub fn server_info_path(data_dir: &Path) -> PathBuf {
@@ -43,12 +55,13 @@ fn remove_server_info_if_ours(data_dir: &Path) {
 }
 
 pub fn review_base_url(data_dir: &Path) -> Option<String> {
-    let info = read_server_info(data_dir)?;
-    Some(format!("http://127.0.0.1:{}?k={}", info.port, info.token))
+    probe_running_server(data_dir)
+        .or_else(|| ensure_review_server(data_dir).ok())
+        .map(|info| format!("http://127.0.0.1:{}?k={}", info.port, info.token))
 }
 
 pub fn review_page_url(data_dir: &Path, id: &str) -> String {
-    match read_server_info(data_dir) {
+    match probe_running_server(data_dir).or_else(|| ensure_review_server(data_dir).ok()) {
         Some(info) => format!("http://127.0.0.1:{}/r/{}?k={}", info.port, id, info.token),
         None => format!("about:blank#svn-agent-review={}", id),
     }
@@ -193,15 +206,24 @@ unsafe fn GetLastErrorCode() -> u32 {
 
 pub fn probe_running_server(data_dir: &Path) -> Option<ReviewServerInfo> {
     let info = read_server_info(data_dir)?;
-    if ping_server(&info).is_ok() {
+    let cur_bid = current_build_id();
+    if info.embedded || info.build_id != cur_bid {
+        return None;
+    }
+    if ping_server(&info, if info.build_id.is_empty() { None } else { Some(cur_bid) }).is_ok() {
         Some(info)
     } else {
-        let _ = std::fs::remove_file(server_info_path(data_dir));
+        if info.build_id == cur_bid || info.build_id.is_empty() {
+            // Only remove info file if it still points to this exact PID/port
+            if read_server_info(data_dir).map(|c| c.pid == info.pid && c.port == info.port).unwrap_or(false) {
+                let _ = std::fs::remove_file(server_info_path(data_dir));
+            }
+        }
         None
     }
 }
 
-fn ping_server(info: &ReviewServerInfo) -> Result<(), String> {
+fn ping_server(info: &ReviewServerInfo, expected_build: Option<&str>) -> Result<(), String> {
     let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse::<std::net::SocketAddr>().map_err(|e| e.to_string())?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(Duration::from_millis(1500))).ok();
@@ -213,29 +235,31 @@ fn ping_server(info: &ReviewServerInfo) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     let mut buf = String::new();
-    let mut reader = BufReader::new(s);
-    reader.read_line(&mut buf).map_err(|e| e.to_string())?;
-    if buf.contains("200") {
+    let mut reader = BufReader::with_capacity(16 * 1024, s);
+    reader.read_to_string(&mut buf).map_err(|e| e.to_string())?;
+    if buf.starts_with("HTTP/1.1 200") || buf.starts_with("HTTP/1.0 200") {
+        if let Some(bid) = expected_build {
+            if !buf.contains(bid) {
+                return Err("server build mismatch".into());
+            }
+        }
         Ok(())
     } else {
         Err("bad status".into())
     }
 }
 
-/// Start embedded review server inside an existing long-lived process (e.g. MCP / daemon).
-/// Returns (base_url, token).
+/// Legacy in-process embedded server (kept for API compatibility only).
+/// Never used by default by MCP/daemon; does NOT write `review_server.json` pointing to host PID.
 pub fn start_embedded_server(engine: Arc<SvnEngine>, data_dir: &Path) -> Result<ReviewServerInfo, String> {
-    if let Some(info) = probe_running_server(data_dir) {
-        return Ok(info);
-    }
-    run_http_listener(engine, data_dir, None, false)
+    run_http_listener_embedded(engine, data_dir, None)
 }
 
 pub fn run_standalone_server(engine: Arc<SvnEngine>, data_dir: &Path, preferred_port: Option<u16>) -> Result<(), String> {
     run_http_listener_blocking(engine, data_dir, preferred_port)
 }
 
-fn run_http_listener(engine: Arc<SvnEngine>, data_dir: &Path, preferred_port: Option<u16>, _blocking: bool) -> Result<ReviewServerInfo, String> {
+fn run_http_listener_embedded(engine: Arc<SvnEngine>, data_dir: &Path, preferred_port: Option<u16>) -> Result<ReviewServerInfo, String> {
     let (listener, port) = bind_listener(data_dir, preferred_port)?;
     let token = gen_random_hex(16);
     let info = ReviewServerInfo {
@@ -243,22 +267,27 @@ fn run_http_listener(engine: Arc<SvnEngine>, data_dir: &Path, preferred_port: Op
         port,
         token: token.clone(),
         started_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        build_id: current_build_id().to_string(),
+        embedded: true,
     };
-    write_server_info(data_dir, &info)?;
+    let _ = data_dir;
     let dd = data_dir.to_path_buf();
     let eng = engine.clone();
-    let info_clone = info.clone();
     std::thread::spawn(move || {
         serve_loop(listener, eng, dd, token);
-        let _ = info_clone;
     });
     Ok(info)
 }
 
 fn run_http_listener_blocking(engine: Arc<SvnEngine>, data_dir: &Path, preferred_port: Option<u16>) -> Result<(), String> {
+    // Coalesce concurrent spawns: if a healthy standalone server of this exact build is already registered
+    // for this data_dir, exit quietly instead of competing for ports or overwriting review_server.json.
     if let Some(existing) = probe_running_server(data_dir) {
-        return Err(format!("审阅服务已在运行: http://127.0.0.1:{}?k={}", existing.port, existing.token));
+        let _ = existing;
+        return Ok(());
     }
+    // Prefer a port outside REVIEW_PORT_START..END if an older/embedded server is still listening on 47960
+    // so we don't even contend for ports. bind_listener already skips occupied ports.
     let (listener, port) = bind_listener(data_dir, preferred_port)?;
     let token = gen_random_hex(16);
     let info = ReviewServerInfo {
@@ -266,14 +295,17 @@ fn run_http_listener_blocking(engine: Arc<SvnEngine>, data_dir: &Path, preferred
         port,
         token: token.clone(),
         started_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        build_id: current_build_id().to_string(),
+        embedded: false,
     };
     write_server_info(data_dir, &info)?;
     let dd = data_dir.to_path_buf();
-    let info_print = info.clone();
-    eprintln!("SVN Review Server listening at http://127.0.0.1:{}?k={}", info_print.port, info_print.token);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let shutdown_slot: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>> = Arc::new(Mutex::new(Some(tx)));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        serve_loop(listener, engine, dd.clone(), token);
+        serve_loop_with_shutdown(listener, engine, dd.clone(), token, shutdown_slot);
     }));
+    let _ = rx;
     remove_server_info_if_ours(&dd);
     let _ = res;
     Ok(())
@@ -299,16 +331,59 @@ fn bind_listener(data_dir: &Path, preferred_port: Option<u16>) -> Result<(TcpLis
 }
 
 fn serve_loop(listener: TcpListener, engine: Arc<SvnEngine>, data_dir: PathBuf, token: String) {
+    serve_loop_with_shutdown(listener, engine, data_dir, token, Arc::new(Mutex::new(None)));
+}
+
+fn serve_loop_with_shutdown(
+    listener: TcpListener,
+    engine: Arc<SvnEngine>,
+    data_dir: PathBuf,
+    token: String,
+    shutdown_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+) {
+    let _ = listener.set_nonblocking(true);
     let store = Arc::new(ReviewStore::new(engine));
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
+    let mut last_checked = std::time::Instant::now();
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let info_token = token.clone();
+    loop {
+        if !running.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        if last_checked.elapsed() > Duration::from_millis(200) {
+            last_checked = std::time::Instant::now();
+            // For standalone processes: exit only if review_server.json explicitly points to another
+            // standalone token (i.e. another server replaced us). Ignore missing/legacy embedded entries.
+            if info_token == token {
+                if let Ok(cur) = std::fs::read_to_string(server_info_path(&data_dir)) {
+                    if let Ok(parsed) = serde_json::from_str::<ReviewServerInfo>(&cur) {
+                        if !parsed.embedded && parsed.token != token {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        match listener.accept() {
+            Ok((s, _)) => {
+                // On Windows, accepted sockets inherit the non-blocking flag of the listening socket.
+                // Restore blocking mode (with timeouts set in handle_http) for BufReader I/O.
+                let _ = s.set_nonblocking(false);
                 let st = store.clone();
                 let tok = token.clone();
                 let dd = data_dir.clone();
+                let running_c = running.clone();
+                let shutdown_c = shutdown_tx.clone();
                 std::thread::spawn(move || {
-                    let _ = handle_http(s, st, tok, dd);
+                    let _ = handle_http(s, st, tok, dd, running_c, shutdown_c);
                 });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -401,7 +476,14 @@ fn http_raw(status: u16, content_type: &str, body: &[u8], extra_headers: &[(&str
     out
 }
 
-fn handle_http(stream: TcpStream, store: Arc<ReviewStore>, token: String, _data_dir: PathBuf) -> std::io::Result<()> {
+fn handle_http(
+    stream: TcpStream,
+    store: Arc<ReviewStore>,
+    token: String,
+    _data_dir: PathBuf,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    _shutdown_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(120))).ok();
@@ -446,18 +528,24 @@ fn handle_http(stream: TcpStream, store: Arc<ReviewStore>, token: String, _data_
         return writer.flush();
     }
 
-    let resp = route_request(&req, &store);
+    let resp = route_request(&req, &store, &running);
     writer.write_all(&resp)?;
     writer.flush()
 }
 
-fn route_request(req: &HttpRequest, store: &Arc<ReviewStore>) -> Vec<u8> {
+fn route_request(req: &HttpRequest, store: &Arc<ReviewStore>, running: &Arc<std::sync::atomic::AtomicBool>) -> Vec<u8> {
     let trimmed = req.path.trim_end_matches('/');
     let p = if trimmed.is_empty() { "/" } else { trimmed };
     match (req.method.as_str(), p) {
         ("GET", "/") | ("GET", "/index.html") => http_raw(200, "text/html; charset=utf-8", crate::review::UI_HTML.as_bytes(), &[]),
         ("GET", p) if p.starts_with("/r/") => http_raw(200, "text/html; charset=utf-8", crate::review::UI_HTML.as_bytes(), &[]),
-        ("GET", "/api/health") => json_resp(200, &json!({"ok": true, "pid": std::process::id()})),
+        ("GET", "/api/health") => json_resp(200, &json!({
+            "ok": true, "pid": std::process::id(), "build_id": current_build_id(),
+        })),
+        ("POST", "/api/shutdown") => {
+            running.store(false, std::sync::atomic::Ordering::Relaxed);
+            json_resp(200, &json!({"ok": true, "stopping": true}))
+        }
         ("GET", "/api/reviews") => {
             let limit = req.query.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
             let st = req.query.get("state").map(|s| s.as_str());
@@ -557,24 +645,42 @@ pub fn stop_review_server(data_dir: &Path) -> Value {
         Some(i) => i,
         None => return json!({"stopped": false, "reason": "not running"}),
     };
-    if ping_server(&info).is_err() {
-        let _ = std::fs::remove_file(server_info_path(data_dir));
+    // Never terminate host processes. Only send graceful authenticated shutdown if this server
+    // explicitly registered itself as a standalone server (`embedded == false`).
+    if info.embedded {
+        return json!({"stopped": false, "embedded": true, "reason": "服务内嵌于宿主进程（不会终止宿主进程），下次拉起独立审阅服务即可"});
+    }
+    if ping_server(&info, None).is_err() {
+        if read_server_info(data_dir).map(|c| c.token == info.token).unwrap_or(false) {
+            let _ = std::fs::remove_file(server_info_path(data_dir));
+        }
         return json!({"stopped": false, "reason": "stale info removed"});
     }
-    #[cfg(windows)]
-    unsafe {
-        unsafe extern "system" {
-            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut std::ffi::c_void;
-            fn TerminateProcess(hProcess: *mut std::ffi::c_void, uExitCode: u32) -> i32;
-            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+    let addr = format!("127.0.0.1:{}", info.port);
+    let shutdown_sent = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(500)).map(|mut s| {
+        let body = "{}";
+        let req = format!(
+            "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Review-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            info.port, info.token, body.len(), body
+        );
+        let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+        let _ = s.write_all(req.as_bytes());
+        let mut resp = String::new();
+        let mut reader = BufReader::new(s);
+        let _ = reader.read_to_string(&mut resp);
+        resp.contains("200")
+    }).unwrap_or(false);
+    if shutdown_sent {
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(50));
+            if read_server_info(data_dir).map(|c| c.token != info.token).unwrap_or(true) {
+                break;
+            }
         }
-        const PROCESS_TERMINATE: u32 = 0x0001;
-        let h = OpenProcess(PROCESS_TERMINATE, 0, info.pid);
-        if !h.is_null() {
-            TerminateProcess(h, 0);
-            CloseHandle(h);
+        if read_server_info(data_dir).map(|c| c.token == info.token).unwrap_or(false) {
+            let _ = std::fs::remove_file(server_info_path(data_dir));
         }
+        return json!({"stopped": true, "pid": info.pid, "graceful": true});
     }
-    let _ = std::fs::remove_file(server_info_path(data_dir));
-    json!({"stopped": true, "pid": info.pid})
+    json!({"stopped": false, "reason": "shutdown request failed (host process left untouched)"})
 }

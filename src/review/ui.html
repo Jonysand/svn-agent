@@ -240,8 +240,13 @@ function changeTag(c, conflicted) {
 }
 
 function kindLabel(k) {
-  const m = { ops: '零Checkout批量提交', edit: '单文件修改', zero_wc_merge: '内存三方合并 (zero_wc)', sparse_wc_merge: '稀疏工作副本官方合并 (sparse_wc)', wc_local: '本地工作副本改动' };
+  const m = { ops: '零Checkout批量提交', edit: '单文件修改', zero_wc_merge: '内存三方合并 (zero_wc)', sparse_wc_merge: '稀疏工作副本官方合并 (sparse_wc)', wc_local: '本地工作副本改动', branch_compare: '跨分支只读对比' };
   return m[k] || k;
+}
+
+function isReadonlyReview(r) {
+  if (!r) return false;
+  return r.readonly === true || r.kind === 'branch_compare';
 }
 
 // ---------------- LIST PAGE ----------------
@@ -427,7 +432,19 @@ function renderDetail() {
 function renderBanners() {
   const r = state.review;
   let html = '';
-  if (r.state === 'committed') {
+  if (isReadonlyReview(r)) {
+    const u1 = (r.extra && r.extra.url1) || r.url1 || r.base_url || '';
+    const u2 = (r.extra && r.extra.url2) || r.url2 || '';
+    const r1 = (r.extra && r.extra.rev1) || r.url1_rev || '';
+    const r2 = (r.extra && r.extra.rev2) || r.url2_rev || '';
+    const tms = (r.extra && r.extra.timing_ms) ? (Math.round(r.extra.timing_ms * 10) / 10) + ' ms' : '';
+    html += `<div style="margin:10px 16px;padding:10px 14px;border-radius:8px;background:var(--accent-bg);border:1px solid var(--border);font-size:12.5px;line-height:1.7">
+      <div style="font-weight:700;color:var(--accent);margin-bottom:4px">🔍 远端只读对比（Zero-Checkout，不会提交到 SVN）${tms ? ` · 对比耗时 <span class="mono">${esc(tms)}</span>` : ''}</div>
+      <div style="word-break:break-all"><b>左 / 基准 (A)：</b><span class="mono">${esc(u1)}</span> ${r1 ? `<span style="color:var(--muted)">r${esc(r1)}</span>` : ''}</div>
+      <div style="word-break:break-all"><b>右 / 对比 (B)：</b><span class="mono">${esc(u2)}</span> ${r2 ? `<span style="color:var(--muted)">r${esc(r2)}</span>` : ''}</div>
+      <div style="color:var(--muted);margin-top:2px">可点击任意代码行添加评论、标记已阅，然后点右侧「复制对比结论给 Agent」。${(r.extra && r.extra.compare_note) ? ' ' + esc(r.extra.compare_note) : ''}</div>
+    </div>`;
+  } else if (r.state === 'committed') {
     const rev = (r.commit_result && (r.commit_result.revision || (r.commit_result.commit_result && r.commit_result.commit_result.revision))) || (r.commit_result && r.commit_result.revision);
     html += `<div class="commit-banner"><b>✅ 已提交到 SVN</b> ${rev ? `Revision <span class="mono" style="font-weight:700">r${esc(rev)}</span>` : ''} · 提交时间 ${fmtTime(r.committed_at)} · 提交人 ${esc((r.commit_result && r.commit_result.author) || r.approved_by || '')}
       ${r.commit_error ? '' : ''}</div>`;
@@ -446,7 +463,7 @@ function renderFileList() {
     const inc = f.included !== false;
     const nm = esc(f.path);
     return `<div class="file-item ${state.activeFileId === f.id ? 'active' : ''}" data-fid="${esc(f.id)}" onclick="scrollToFile('${esc(f.id)}')">
-      <input type="checkbox" ${inc ? 'checked' : ''} onclick="event.stopPropagation(); toggleInclude('${esc(f.id)}', this.checked)" title="勾选则包含在本次提交中">
+      ${isReadonlyReview(state.review) ? '' : `<input type="checkbox" ${inc ? 'checked' : ''} onclick="event.stopPropagation(); toggleInclude('${esc(f.id)}', this.checked)" title="勾选则包含在本次提交中">`}
       <div class="fi-body">
         <div class="fi-name">${changeTag(f.change, f.conflicted)} ${nm}</div>
         <div class="fi-meta">
@@ -635,7 +652,8 @@ function renderCommentsUnderLine(f, side, lineNo, colspan=6) {
 function renderFileCards() {
   const r = state.review;
   const files = visibleFiles();
-  const editable = r.state === 'pending' || r.state === 'rejected';
+  const readonly = isReadonlyReview(r);
+  const editable = (r.state === 'pending' || r.state === 'rejected') && !readonly;
   if (!files.length) {
     document.getElementById('fileCards').innerHTML = `<div class="empty-box">${r.files.length ? '当前筛选条件下没有文件' : '本次变更没有文本文件差异（可能是空变更或全部已提交）'}</div>`;
     return;
@@ -678,7 +696,7 @@ function renderFileCards() {
     return `<div class="file-card ${f.conflicted ? 'has-conflict' : ''}" id="card-${esc(f.id)}">
       <div class="fc-head ${collapsed ? 'collapsed' : ''}">
         <button class="btn btn-sm" style="padding:1px 6px;border:0;background:transparent" onclick="toggleCollapse('${esc(f.id)}')">${collapsed ? '▸' : '▾'}</button>
-        <input type="checkbox" ${f.included !== false ? 'checked' : ''} onchange="toggleInclude('${esc(f.id)}', this.checked)" title="包含在提交中">
+        ${readonly ? '' : `<input type="checkbox" ${f.included !== false ? 'checked' : ''} onchange="toggleInclude('${esc(f.id)}', this.checked)" title="包含在提交中">`}
         ${changeTag(f.change, f.conflicted)}
         <div><div class="fc-path">${esc(f.path)}</div><div class="fc-url">${esc(f.url || '')}</div></div>
         ${f.is_dir ? '' : `<span style="font-size:11px;color:var(--muted)">base r${f.base_rev || '-'}</span>`}
@@ -686,7 +704,7 @@ function renderFileCards() {
         ${f.conflicted ? '<span class="badge b-conflict">有冲突</span>' : (f.reviewed ? '<span class="badge b-committed" style="padding:1px 7px;font-size:11px">已阅 ✓</span>' : '')}
         <div class="fc-actions">
           ${editable ? `<button class="btn btn-sm ${editing !== undefined ? 'btn-accent' : ''}" onclick="startEdit('${esc(f.id)}')" ${f.is_dir ? 'disabled' : ''}>${editing !== undefined ? '编辑中…' : '修改代码'}</button>` : ''}
-          ${editable ? `<button class="btn btn-sm ${f.reviewed ? 'btn-outline-accent' : ''}" onclick="toggleReviewed('${esc(f.id)}')">${f.reviewed ? '✓ 已审阅' : '标记已阅'}</button>` : ''}
+          ${(editable || readonly) ? `<button class="btn btn-sm ${f.reviewed ? 'btn-outline-accent' : ''}" onclick="toggleReviewed('${esc(f.id)}')">${f.reviewed ? '✓ 已审阅' : '标记已阅'}</button>` : ''}
         </div>
       </div>
       ${f.conflicted && editable && !collapsed ? `<div class="conflict-banner">
@@ -832,6 +850,10 @@ function updateMsgHint(m, dirty=false) {
 
 function renderSidePanel() {
   const r = state.review;
+  if (isReadonlyReview(r)) {
+    renderReadonlySidePanel(r);
+    return;
+  }
   if (!r) return;
   const side = document.getElementById('sideRight');
   const checks = r.checks || {};
@@ -907,6 +929,76 @@ function renderSidePanel() {
   updateMsgHint(r.message || '');
   document.getElementById('commitMsgInput').addEventListener('input', () => { state.dirtyForm = true; updateMsgHint(document.getElementById('commitMsgInput').value, true); });
   document.getElementById('reviewNoteInput').addEventListener('input', () => { state.dirtyForm = true; });
+}
+
+function renderReadonlySidePanel(r) {
+  const side = document.getElementById('sideRight');
+  const files = r.files || [];
+  const reviewedCnt = files.filter(f => f.reviewed).length;
+  const commentsCnt = files.reduce((s, f) => s + ((f.comments && f.comments.length) || 0), 0);
+  side.innerHTML = `
+    <div class="side-section">
+      <div style="font-weight:700;font-size:14px;margin-bottom:6px">只读对比审阅</div>
+      <div class="kv"><b>单号</b><span class="mono">${esc(r.id)}</span></div>
+      <div class="kv"><b>类型</b>${esc(kindLabel(r.kind))}</div>
+      <div class="kv"><b>审阅进度</b>${reviewedCnt} / ${files.length} 已阅</div>
+      <div class="kv"><b>行内评论</b>${commentsCnt} 条</div>
+    </div>
+    <div class="side-section">
+      <div class="side-label">整体结论 / 备注（自动保存）</div>
+      <textarea id="reviewNoteInput" rows="4" placeholder="记录您对这批分支差异的结论，例如：以 online 为准，或某几处需反向合入…">${esc(r.review_note || '')}</textarea>
+      <div style="display:flex;gap:6px;margin-top:8px">
+        <button class="btn btn-sm" onclick="saveFormOnly(true)">保存备注</button>
+        <button class="btn btn-sm" onclick="refreshReviewNow()">刷新差异</button>
+      </div>
+    </div>
+    <div class="side-section">
+      <button class="btn btn-primary" style="width:100%;padding:9px 10px;font-weight:700" onclick="copyCompareSummaryForAgent()">📋 复制对比结论与评论给 Agent</button>
+      <div class="hint" style="margin-top:6px">只读审阅单不会向 SVN 提交任何内容。复制后可粘贴到对话里让 Agent 据此修改或合并。</div>
+    </div>
+  `;
+  const noteEl = document.getElementById('reviewNoteInput');
+  noteEl.addEventListener('input', () => { state.dirtyForm = true; });
+  noteEl.addEventListener('change', () => { saveFormOnly(true); });
+}
+
+async function refreshReviewNow() {
+  const fresh = (await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=1', 'GET')).review;
+  state.review = fresh;
+  state.dirtyForm = false;
+  renderDetail();
+  toast('已刷新为最新对比内容', 'ok');
+}
+
+async function copyCompareSummaryForAgent() {
+  const r0 = state.review;
+  await saveFormOnly(true);
+  const r = (await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=0', 'GET')).review;
+  const u1 = (r.extra && r.extra.url1) || r.url1 || '';
+  const u2 = (r.extra && r.extra.url2) || r.url2 || '';
+  const r1 = (r.extra && r.extra.rev1) || r.url1_rev || '';
+  const r2 = (r.extra && r.extra.rev2) || r.url2_rev || '';
+  const lines = [];
+  lines.push(`【SVN 跨分支对比审阅结论】审阅单 ${r.id}`);
+  lines.push(`对比基准 url1 (r${r1}): ${u1}`);
+  lines.push(`对比目标 url2 (r${r2}): ${u2}`);
+  lines.push(`变更文件数：${(r.files || []).length}（+${r.total_additions || 0} / -${r.total_deletions || 0}）`);
+  if (r.review_note) lines.push(`整体结论：${r.review_note}`);
+  lines.push('');
+  lines.push('文件变更清单：');
+  for (const f of (r.files || [])) {
+    const tag = f.change === 'added' ? 'A' : f.change === 'deleted' ? 'D' : 'M';
+    const revMark = f.reviewed ? ' [已阅]' : '';
+    lines.push(`- [${tag}] ${f.path} (+${f.additions || 0}/-${f.deletions || 0})${revMark}`);
+    for (const c of (f.comments || [])) {
+      lines.push(`    · 评论 (第 ${c.line} 行, ${c.side === 'old' ? 'url1' : 'url2'}): ${c.text}`);
+    }
+  }
+  const text = lines.join('\n');
+  try { await navigator.clipboard.writeText(text); toast('已复制对比结论到剪贴板，直接粘贴给 Agent 即可', 'ok'); }
+  catch (_) {
+    openModalHtml(`<h3>复制以下内容给 Agent</h3><textarea style="width:100%;height:320px" class="mono">${esc(text)}</textarea><div style="text-align:right;margin-top:8px"><button class="btn" onclick="closeModal()">关闭</button></div>`);
+  }
 }
 
 async function runDryRun() {

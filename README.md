@@ -94,7 +94,7 @@ args = ["mcp"]
   }
   ```
 
-重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_review_create` 等 27 个工具。
+重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 29 个工具。
 
 ---
 
@@ -127,7 +127,7 @@ args = ["mcp"]
 
 ---
 
-## 5. MCP 工具清单（27 个）
+## 5. MCP 工具清单（29 个）
 
 ### 5.1 远程代码阅读与检索（0 Checkout）
 
@@ -138,10 +138,12 @@ args = ["mcp"]
 | `svn_ls` | 列远程目录直接子项（非递归，~10ms） |
 | `svn_info` | 查询远程文件/目录存在性、大小、`created_rev`、最后修改人 |
 | `svn_log` | 查远程日志（可带 `with_paths=true` 拿变更文件列表） |
-| `svn_diff` | 版本间 diff、`change_rev` 单版本 diff、跨分支单文件 diff（`url1` vs `url2`） |
+| `svn_diff` | 版本间 diff、`change_rev` 单版本 diff、跨分支文件/目录 diff（跨 URL 自动 `ignore_ancestry` + 非 git 格式，避免 libsvn git 格式假删除/新增噪声） |
+| `svn_compare` | **跨分支目录/文件对比（推荐）**：`auto` 模式先用服务端 `diff_summarize` 筛出真实内容有差异的文件（自动忽略 cherry-pick 版本号不同但内容相同的文件），再用多槽并行 RA 池只拉这些文件做本地 diff；支持 `subpath` 传子模块名在两侧根目录间自动对齐相对路径；支持 `review: true` 生成只读对比审阅单 |
+| `svn_find_paths` | 按名称正则并行查找远程文件/目录路径（有覆盖本地 WC 时直接毫秒级查只读 `wc.db` 元数据；否则走多槽并行远端目录枚举，不下载文件内容） |
 | `svn_blame` | 远程逐行追责（revision / author / date / 行内容） |
 | `svn_proplist` | 查看远程目录/文件属性（`svn:mergeinfo` 等） |
-| `svn_grep` | 正则代码搜索（优先走本地 WC `wc.db` 元数据索引 + 并行 RA 回源） |
+| `svn_grep` | 正则代码内容搜索（支持 `path_pattern` 预筛候选文件路径，避免盲拉无关文件；读取错误不会被静默吞掉） |
 | `svn_find_issue_revs` | 按 issue 关键字（如工单号）在源分支查找关联提交 revision |
 | `svn_stats` | 查看缓存命中率、RA 请求计数、数据目录位置 |
 | `svn_local_wcs` | 列出本机已发现的 SVN 工作副本及 URL / BASE 版本 |
@@ -175,7 +177,15 @@ args = ["mcp"]
 
 ![深色主题解决冲突](docs/review_dark_resolved.png)
 
+![跨分支只读对比审阅（branch_compare）](docs/review_branch_compare.png)
+
 审阅单文件存放在 `%LOCALAPPDATA%\SvnCliForAgent\reviews\<review_id>\`（`review.json` + 新旧文件 `blobs/`）。
+
+### 6.1.1 跨分支差异只读对比（branch_compare）
+只想看两个分支/目录/文件的逻辑差异（而不是准备一次提交）时，使用 `svn_compare` 加 `review: true`（CLI `svn-agent compare <url1> <url2> --review`）：
+- 生成 `branch_compare` 只读审阅单并自动在浏览器打开，并排展示差异与字符级高亮；
+- **不会向 SVN 提交任何内容**，界面无提交/审批按钮，后端硬门禁拦截误提交；
+- 支持点行号写行内评论、写整体结论、标记已阅，然后点「复制对比结论与评论给 Agent」一键粘贴回对话。
 
 ### 6.2 界面能力
 - **Diff 视图**：并排对比 / 行内 Diff 切换、行内改动字符级高亮、属性变更单独展示、自动换行、只看未阅、深浅色主题。
@@ -190,13 +200,15 @@ args = ["mcp"]
 2. **批准指纹校验**：标记 `approved` 时会记录内容与提交说明的 SHA1 指纹，批准后再修改内容会导致指纹不匹配并拒绝提交，必须重新审阅。
 3. **提交说明与冲突门禁**：若配置了 `message_placeholder` / `message_regex`，占位或不符格式的提交说明会被拦截（可显式 `allow_placeholder_message` 覆盖）；未解决冲突一律拦截。
 4. **乐观锁 + 服务端预演双保险**：正式提交前先跑一遍事务 dry-run 回滚；文件 `base_rev` 乐观锁确保不覆盖并发修改，失败时审阅单保留为 `approved` 可重试。
-5. **本地 Web 服务安全**：仅绑定 `127.0.0.1`（端口 `47960..47995`），随机 token 校验（URL `?k=` 或 `X-Review-Token`），拒绝非 `127.0.0.1` 的 Host 头（防 DNS rebinding）与跨域 Origin POST。
+5. **只读对比审阅硬门禁**：`branch_compare` 审阅单专用于查看两个远端版本/分支的差异，界面不显示提交/审批按钮，后端 `commit` / `approve` / 事务预演一律拒绝写操作；支持行内评论、整体备注与一键复制对比结论给 Agent。
+6. **独立审阅服务 + 构建指纹**：审阅 HTTP 服务运行在独立的专用后台进程（不在 MCP/daemon 宿主进程内监听），带编译版本 `build_id` 指纹校验，二进制升级后自动切换到新版服务，不会把旧进程当新服务复用；停止操作走鉴权 HTTP 优雅退出，绝不 `TerminateProcess` 宿主进程。
+7. **本地 Web 服务安全**：仅绑定 `127.0.0.1`（端口 `47960..47995`），随机 token 校验（URL `?k=` 或 `X-Review-Token`），拒绝非 `127.0.0.1` 的 Host 头（防 DNS rebinding）与跨域 Origin POST。
 
 ### 6.4 审阅相关 MCP 工具
 
 | 工具名 | 作用 |
 |---|---|
-| `svn_review_create` | 通用创建审阅单：`kind` 支持 `edit`（单文件编辑）、`ops`（批量远程操作）、`merge`（跨分支合并预演，`mode` 可选 `zero_wc`/`sparse_wc`）、`wc_local`（审阅已有本地工作副本改动，只读不碰 WC） |
+| `svn_review_create` | 通用创建审阅单：`kind` 支持 `edit`（单文件编辑）、`ops`（批量远程操作）、`merge`（跨分支合并预演，`mode` 可选 `zero_wc`/`sparse_wc`）、`wc_local`（审阅已有本地工作副本改动）、`branch_compare`（**只读跨分支对比审阅**，禁止提交/批准） |
 | `svn_review_list` | 列出待审/已批准/已提交/已驳回审阅单 |
 | `svn_review_get` | Agent 读取审阅状态、`review_note`、`files[].comments`、文件 diff |
 | `svn_review_update` | 按意见修改（`file_id`+`content` 或 `resolved_overrides`），或传 `rebuild` 原地刷新 diff |
@@ -294,6 +306,7 @@ py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t
 
 # 2. 审阅单全生命周期 + HTTP 安全测试（token、Host 头、Origin 拦截）
 py -3 tests/e2e_review_ui.py
+py -3 tests/e2e_compare_review.py
 
 # 3. 真实浏览器无头点击回归 + 截图（需要本机安装 Edge 或 Chrome，Node.js 18+）
 node tests/browser_ui_check.mjs

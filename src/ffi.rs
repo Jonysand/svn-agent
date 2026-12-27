@@ -53,6 +53,18 @@ extern "C" {
         depth: c_int,
         git_format: c_int,
         ignore_props: c_int,
+        ignore_ancestry: c_int,
+        err_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn shim_diff_summarize(
+        ctx: *mut c_void,
+        url1: *const c_char,
+        rev1: i64,
+        url2: *const c_char,
+        rev2: i64,
+        depth: c_int,
+        ignore_ancestry: c_int,
+        timeout_ms: c_int,
         err_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn shim_diff_change(ctx: *mut c_void, url: *const c_char, rev: i64, depth: c_int, git_format: c_int, err_out: *mut *mut c_char) -> *mut c_char;
@@ -223,7 +235,7 @@ impl RawSession {
         Ok(unsafe { take_str(p) })
     }
 
-    pub fn reparent(&mut self, url: &str) -> Result<(), String> {
+    pub fn reparent(&self, url: &str) -> Result<(), String> {
         let cu = CString::new(url).map_err(|e| e.to_string())?;
         let mut err: *mut c_char = std::ptr::null_mut();
         let ok = unsafe { shim_session_reparent(self.ptr, cu.as_ptr(), &mut err) };
@@ -413,17 +425,45 @@ impl CommitOp {
     }
 }
 
-pub fn diff_urls(ctx: &SvnContext, url1: &str, rev1: i64, url2: &str, rev2: i64, depth: i32, git_format: bool, ignore_props: bool) -> Result<String, String> {
+pub fn diff_urls(ctx: &SvnContext, url1: &str, rev1: i64, url2: &str, rev2: i64, depth: i32, git_format: bool, ignore_props: bool, ignore_ancestry: Option<bool>) -> Result<String, String> {
     let c1 = CString::new(url1).map_err(|e| e.to_string())?;
     let c2 = CString::new(url2).map_err(|e| e.to_string())?;
+    let ia = match ignore_ancestry {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
     let mut err: *mut c_char = std::ptr::null_mut();
     let p = unsafe {
-        shim_diff_urls(ctx.ptr, c1.as_ptr(), rev1, c2.as_ptr(), rev2, depth, git_format as c_int, ignore_props as c_int, &mut err)
+        shim_diff_urls(ctx.ptr, c1.as_ptr(), rev1, c2.as_ptr(), rev2, depth, git_format as c_int, ignore_props as c_int, ia, &mut err)
     };
     if p.is_null() {
         return Err(unsafe { take_err(err) });
     }
     Ok(unsafe { take_str(p) })
+}
+
+pub fn diff_summarize(
+    ctx: &SvnContext,
+    url1: &str,
+    rev1: i64,
+    url2: &str,
+    rev2: i64,
+    depth: i32,
+    ignore_ancestry: bool,
+    timeout_ms: i32,
+) -> Result<serde_json::Value, String> {
+    let c1 = CString::new(url1).map_err(|e| e.to_string())?;
+    let c2 = CString::new(url2).map_err(|e| e.to_string())?;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let p = unsafe {
+        shim_diff_summarize(ctx.ptr, c1.as_ptr(), rev1, c2.as_ptr(), rev2, depth, ignore_ancestry as c_int, timeout_ms, &mut err)
+    };
+    if p.is_null() {
+        return Err(unsafe { take_err(err) });
+    }
+    let s = unsafe { take_str(p) };
+    serde_json::from_str(&s).map_err(|e| format!("parse diff_summarize json failed: {}", e))
 }
 
 pub fn diff_change(ctx: &SvnContext, url: &str, rev: i64, depth: i32, git_format: bool) -> Result<String, String> {

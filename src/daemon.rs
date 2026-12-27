@@ -250,10 +250,9 @@ pub fn run_daemon(repo_root: Option<String>, data_dir: PathBuf) -> Result<(), St
         });
     }
     {
-        let eng_r = engine.clone();
         let dd_r = data_dir.clone();
         thread::spawn(move || {
-            let _ = crate::review::server::start_embedded_server(eng_r, &dd_r);
+            let _ = crate::review::server::ensure_review_server(&dd_r);
         });
     }
 
@@ -262,7 +261,8 @@ pub fn run_daemon(repo_root: Option<String>, data_dir: PathBuf) -> Result<(), St
     let info = DaemonInfo { pid: std::process::id(), port, token: token.clone(), started_at: now };
     write_daemon_info(&data_dir, &info)?;
 
-    let _ = engine.head_rev(true);
+    // Do NOT block startup on head_rev(repo_root): repo root may be authz-restricted or unreachable on some branches.
+    let _ = &engine;
 
     let running = Arc::new(Mutex::new(true));
     for stream in listener.incoming() {

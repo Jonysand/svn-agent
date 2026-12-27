@@ -71,6 +71,8 @@ pub fn create_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
         .unwrap_or_else(|| {
             if args.get("wc_path").is_some() {
                 "wc_local".into()
+            } else if args.get("kind").and_then(|v| v.as_str()) == Some("branch_compare") {
+                "branch_compare".into()
             } else if args.get("dst_url").is_some() || args.get("dst").is_some() {
                 "merge".into()
             } else if args.get("ops").is_some() {
@@ -90,6 +92,7 @@ pub fn create_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
             builder::build_from_merge(&store, &a)?
         }
         "wc_local" | "local_wc" => builder::build_from_wc_local(&store, args)?,
+        "branch_compare" | "compare" => builder::build_from_branch_compare(&store, args)?,
         other => return Err(format!("不支持的 review kind '{}'", other)),
     };
     // Persist rebuild_spec for one-click/one-tool rebuild-in-place later
@@ -104,6 +107,83 @@ pub fn create_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
         }
     }
     post_process_review_created(&store, res, args)
+}
+
+pub fn is_readonly_kind(kind: &str) -> bool {
+    matches!(kind, "branch_compare" | "read_only_diff")
+}
+
+pub fn create_review_from_compare(
+    engine: &Arc<SvnEngine>,
+    mut cmp: crate::compare::CompareResult,
+    args: &Value,
+) -> Result<Value, String> {
+    let store = ReviewStore::new(engine.clone());
+    cmp.hydrate_bytes(engine);
+    let drafts = cmp.to_drafts();
+    let url1_short = cmp.url1.rsplit('/').next().unwrap_or(&cmp.url1).to_string();
+    let url2_short = cmp.url2.rsplit('/').next().unwrap_or(&cmp.url2).to_string();
+    let short_tag = |u: &str| -> String {
+        let parts: Vec<&str> = u.trim_end_matches('/').split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 {
+            format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+        } else {
+            u.to_string()
+        }
+    };
+    let title = args.get("title").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| {
+        let t1 = short_tag(&cmp.url1);
+        let t2 = short_tag(&cmp.url2);
+        if t1 != t2 {
+            format!("远端对比审阅：{} vs {}", t1, t2)
+        } else {
+            format!("跨分支对比审阅：{}（左） vs {}（右）", url1_short, url2_short)
+        }
+    });
+    let spec = json!({
+        "title": title,
+        "message": "只读对比审阅（不会提交到 SVN）",
+        "kind": "branch_compare",
+        "base_url": cmp.url2.clone(),
+    });
+    let extra = json!({
+        "readonly": true,
+        "url1": cmp.url1.clone(),
+        "url2": cmp.url2.clone(),
+        "rev1": cmp.rev1,
+        "rev2": cmp.rev2,
+        "depth": cmp.depth,
+        "mode_used": cmp.mode_used.clone(),
+        "props_only_dirs": cmp.props_only_dirs.clone(),
+        "timing_ms": (cmp.timing_ms * 10.0).round() / 10.0,
+        "compare_note": cmp.note.clone(),
+    });
+    let mut res = store.create_from_drafts(&spec, drafts, extra.clone())?;
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("readonly".into(), json!(true));
+        obj.insert("next_step".into(), json!(
+            "这是只读跨分支对比审阅单，不会提交到 SVN。打开 review_url 查看并排 diff、添加行内评论、标记已阅，然后点击「复制对比结论与评论给 Agent」。"
+        ));
+    }
+    if let Some(rid) = res.get("review_id").and_then(|v| v.as_str()) {
+        if let Ok(mut m) = store.get_meta(rid) {
+            m["url1"] = json!(cmp.url1);
+            m["url2"] = json!(cmp.url2);
+            m["url1_rev"] = json!(cmp.rev1);
+            m["url2_rev"] = json!(cmp.rev2);
+            m["readonly"] = json!(true);
+            m["extra"] = extra;
+            m["checks"]["server_dry_run_msg"] = json!("只读对比审阅单：无需也不允许执行写事务预演。");
+            m["rebuild_spec"] = {
+                let mut s = args.clone();
+                s["kind"] = json!("branch_compare");
+                s
+            };
+            let _ = store.save_meta(&m);
+        }
+    }
+    let _ = &store;
+    post_process_review_created(&store, res.take(), args)
 }
 
 pub fn list_reviews_tool(engine: &Arc<SvnEngine>, args: &Value) -> Value {
@@ -231,9 +311,15 @@ pub fn update_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
             }
             build_args["open"] = json!(false);
             let kind_b = build_args.get("kind").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| {
+                if meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return "branch_compare".into();
+                }
                 let k0 = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("edit");
                 if k0 == "zero_wc_merge" || k0 == "sparse_wc_merge" { "merge".into() } else if k0 == "edit" { "edit".into() } else { "ops".into() }
             });
+            if meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false) {
+                build_args["kind"] = json!("branch_compare");
+            }
             build_args["kind"] = json!(kind_b);
             let fresh = create_review_tool(engine, &build_args)?;
             let res = store.rebuild_in_place(id, fresh)?;

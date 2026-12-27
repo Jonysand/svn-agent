@@ -49,14 +49,14 @@ fn b_arg(args: &Value, key: &str, default: bool) -> bool {
 }
 
 pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Value, String> {
-    if matches!(name, "cat" | "cat_many" | "ls" | "grep") {
+    if matches!(name, "cat" | "cat_many" | "ls" | "grep" | "compare" | "find_paths") {
         let _ = engine.wc_index.ensure_loaded(&[]);
     }
     match name {
         "ping" | "status" => Ok(json!({
             "ok": true,
             "repo_root": engine.repo_root,
-            "head_rev": engine.head_rev(false)?,
+            "head_rev": engine.head_rev(false).ok(),
             "default_url": default_target(engine),
             "message_rule": crate::config::message_rule_json(&engine.config),
             "stats": engine.stats_snapshot(),
@@ -130,10 +130,151 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
                 i_arg(args, "rev2", -1)
             };
             let depth = i_arg(args, "depth", 3) as i32;
-            let git = b_arg(args, "git", true);
+            // git_format defaults to false for directory/cross-URL comparisons (libsvn git+ignore_ancestry produces false add/delete blocks)
+            let git = b_arg(args, "git", false);
             let ignore_props = b_arg(args, "ignore_props", false);
+            if b_arg(args, "review", false) {
+                let mut a = args.clone();
+                if url2.is_none() {
+                    return Err("diff review 需要 url2（或使用 svn_compare）".into());
+                }
+                a["url1"] = json!(url1);
+                a["url2"] = json!(url2.unwrap_or_default());
+                a["rev1"] = json!(rev1);
+                a["rev2"] = json!(rev2);
+                a["ignore_props"] = json!(ignore_props);
+                a["mode"] = json!("server");
+                return crate::review::create_review_tool(engine, &with_kind(&a, "branch_compare"));
+            }
             let d = engine.diff(&url1, rev1, url2, rev2, depth, git, ignore_props)?;
-            Ok(json!({"url1": url1, "url2": url2, "rev1": rev1, "rev2": rev2, "diff": d}))
+            Ok(json!({"url1": url1, "url2": url2, "rev1": rev1, "rev2": rev2, "depth": depth, "git": git, "diff": d}))
+        }
+        "compare" | "branch_compare" => {
+            let url1_raw = s_arg(args, "url1").or_else(|| s_arg(args, "src_url")).ok_or("compare 需要 'url1'")?;
+            let url2_raw = s_arg(args, "url2").or_else(|| s_arg(args, "dst_url"));
+            let subpath_opt = s_arg(args, "subpath").or_else(|| s_arg(args, "module_name"));
+            if url2_raw.is_none() {
+                return Err("compare 需要 'url2'（对比基准/右端 URL）。如果只想按名称找目录，请使用 svn_find_paths。".into());
+            }
+            let url1 = url1_raw;
+            let url2 = url2_raw.unwrap_or(url1_raw);
+            let depth = crate::compare::parse_depth(args.get("depth"), 3)?;
+            let mode = s_arg(args, "mode").unwrap_or("auto");
+            let ignore_props = b_arg(args, "ignore_props", false);
+            let max_fulltext_files = i_arg(args, "max_fulltext_files", 200).max(1) as usize;
+            let timeout_ms = i_arg(args, "timeout_ms", 30000).max(500) as i32;
+            let rev1 = i_arg(args, "rev1", -1);
+            let rev2 = i_arg(args, "rev2", -1);
+
+            if let Some(sub) = subpath_opt.filter(|s| !s.trim().is_empty()) {
+                let align = engine.align_subpath_dirs(url1, url2, sub, i_arg(args, "max_depth", 6).max(1) as usize)?;
+                let all_pairs = align.get("pairs").and_then(|p| p.as_array()).cloned().unwrap_or_default();
+                // Filter matched pairs that exist in both sides (or either side if no shared pair exists)
+                let both: Vec<Value> = all_pairs.iter().filter(|p| {
+                    p.get("in_url1").and_then(|b| b.as_bool()).unwrap_or(false)
+                        && p.get("in_url2").and_then(|b| b.as_bool()).unwrap_or(false)
+                }).cloned().collect();
+                let target_pairs = if !both.is_empty() { both } else { all_pairs.iter().filter(|p| p.get("in_url1").and_then(|b| b.as_bool()).unwrap_or(false) || p.get("in_url2").and_then(|b| b.as_bool()).unwrap_or(false)).cloned().collect() };
+                let mut cmps: Vec<(String, crate::compare::CompareResult)> = Vec::new();
+                for p in target_pairs.iter().take(10) {
+                    let pu1 = p.get("url1").and_then(|v| v.as_str()).unwrap_or(url1);
+                    let pu2 = p.get("url2").and_then(|v| v.as_str()).unwrap_or(url2);
+                    let rel = p.get("rel").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let cmp = engine.run_compare(pu1, pu2, rev1, rev2, depth, mode, ignore_props, max_fulltext_files, timeout_ms)?;
+                    cmps.push((rel, cmp));
+                }
+                if b_arg(args, "review", false) {
+                    if cmps.len() == 1 {
+                        let (_, cmp) = cmps.into_iter().next().unwrap();
+                        let mut a = args.clone();
+                        a["url1"] = json!(cmp.url1);
+                        a["url2"] = json!(cmp.url2);
+                        return crate::review::create_review_from_compare(engine, cmp, &a);
+                    }
+                    // Multiple matched directories: combine into ONE read-only review with rel-prefixed paths
+                    let store = crate::review::store::ReviewStore::new(engine.clone());
+                    let mut drafts = Vec::new();
+                    for (rel, cmp) in &cmps {
+                        for mut d in cmp.to_drafts() {
+                            d.path = format!("{}/{}", rel, d.path);
+                            d.url = format!("{}/{}", cmp.url2, d.path);
+                            drafts.push(d);
+                        }
+                    }
+                    let spec = json!({
+                        "title": format!("跨分支目录对比：{}", sub),
+                        "message": "只读对比审阅（不会提交到 SVN）",
+                        "kind": "branch_compare",
+                        "base_url": url2,
+                    });
+                    let extra = json!({
+                        "readonly": true,
+                        "url1": format!("{} 下匹配 {} 的 {} 个目录", url1, sub, cmps.len()),
+                        "url2": url2,
+                        "rev1": rev1, "rev2": rev2, "depth": depth,
+                        "mode_used": "subpath_multi_dir_compare",
+                        "matched_dirs": cmps.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
+                    });
+                    let res = store.create_from_drafts(&spec, drafts, extra.clone())?;
+                    if let Some(rid) = res.get("review_id").and_then(|v| v.as_str()) {
+                        if let Ok(mut m) = store.get_meta(rid) {
+                            m["readonly"] = json!(true);
+                            m["extra"] = extra;
+                            let mut rbs = args.clone();
+                            rbs["kind"] = json!("branch_compare");
+                            m["rebuild_spec"] = rbs;
+                            m["checks"]["server_dry_run_msg"] = json!("只读对比审阅单：无需也不允许执行写事务预演。");
+                            let _ = store.save_meta(&m);
+                        }
+                        if b_arg(args, "open", true) {
+                            let mut out = crate::review::open_review_in_browser(&store, rid, true)?;
+                            out["review_id"] = json!(rid);
+                            out["readonly"] = json!(true);
+                            out["next_step"] = json!("只读跨分支对比审阅单（多目录合并），不会提交到 SVN。");
+                            return Ok(out);
+                        }
+                        return Ok(json!({"ok": true, "review_id": rid, "readonly": true, "review_url": store.open_browser_url(rid)}));
+                    }
+                    return Ok(res);
+                }
+                let comps_json: Vec<Value> = cmps.iter().map(|(rel, c)| {
+                    json!({
+                        "rel_dir": rel,
+                        "comparison": c.to_summary_json(b_arg(args, "include_diffs", true), b_arg(args, "include_unchanged", false)),
+                    })
+                }).collect();
+                return Ok(json!({
+                    "subpath": sub,
+                    "method": align.get("method"),
+                    "align_elapsed_ms": align.get("elapsed_ms"),
+                    "matched_pair_count": cmps.len(),
+                    "comparisons": comps_json,
+                }));
+            }
+
+            let cmp = engine.run_compare(
+                url1, url2,
+                rev1, rev2,
+                depth, mode, ignore_props, max_fulltext_files, timeout_ms,
+            )?;
+            if b_arg(args, "review", false) {
+                let mut a = args.clone();
+                a["url1"] = json!(url1);
+                a["url2"] = json!(url2);
+                return crate::review::create_review_from_compare(engine, cmp, &a);
+            }
+            let include_diffs = b_arg(args, "include_diffs", true);
+            let include_unchanged = b_arg(args, "include_unchanged", false);
+            Ok(cmp.to_summary_json(include_diffs, include_unchanged))
+        }
+        "find_paths" | "find" => {
+            let base = target_or_default(engine, args, &["url", "base_url", "target"]);
+            let pat = s_arg(args, "pattern").or_else(|| s_arg(args, "name_pattern")).ok_or("find_paths 需要 'pattern'（正则匹配文件/目录名）")?;
+            let max_depth = i_arg(args, "max_depth", 6).max(0) as usize;
+            let max_results = i_arg(args, "max_results", 50).max(1) as usize;
+            let max_dirs = i_arg(args, "max_dirs_visited", 4000).max(16) as usize;
+            let exclude: Vec<String> = str_list_arg(args, "exclude_dirs");
+            engine.find_paths(&base, pat, max_depth, max_results, max_dirs, &exclude, s_arg(args, "ext"))
         }
         "diff_c" => {
             let url = target_or_default(engine, args, &["url", "target"]);
@@ -159,7 +300,9 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
             let max_hits = i_arg(args, "max_hits", 200).max(1) as usize;
             let ext = s_arg(args, "ext").or_else(|| s_arg(args, "extension"));
             let max_depth = i_arg(args, "max_depth_dirs", 4).max(0) as usize;
-            engine.grep(&target, pattern, max_files, max_hits, ext, max_depth)
+            let path_pat = s_arg(args, "path_pattern").or_else(|| s_arg(args, "glob_like"));
+            let ci = b_arg(args, "case_insensitive", false);
+            engine.grep(&target, pattern, max_files, max_hits, ext, max_depth, path_pat, ci)
         }
         "edit" | "edit_remote" => {
             if b_arg(args, "review", false) {
@@ -415,6 +558,10 @@ fn merge_kind_arg(args: &Value, kind: &str) -> Value {
     a
 }
 
+fn with_kind(args: &Value, kind: &str) -> Value {
+    merge_kind_arg(args, kind)
+}
+
 pub fn tool_specs() -> Value {
     json!([
         {
@@ -484,7 +631,7 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_diff",
-            "description": "Unified diff between two remote SVN revisions or URLs, or a single revision (-c). Runs natively via libsvn without checkout.",
+            "description": "Unified diff between two remote SVN revisions or URLs (cross-branch safe: uses ignore_ancestry + non-git format for directories to avoid false delete/add noise), or a single revision (-c). Pass review=true with url2 to generate a read-only branch_compare review sheet.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -494,8 +641,50 @@ pub fn tool_specs() -> Value {
                     "rev1": {"type": "integer"},
                     "rev2": {"type": "integer"},
                     "change_rev": {"type": "integer"},
-                    "depth": {"type": "integer", "default": 3}
+                    "depth": {"type": "integer", "default": 3, "description": "SVN depth: 0=empty, 1=files, 2=immediates, 3=infinity (default)"},
+                    "git": {"type": "boolean", "default": false},
+                    "ignore_props": {"type": "boolean", "default": false},
+                    "review": {"type": "boolean", "default": false, "description": "Produce a read-only branch_compare review artifact instead of raw diff text"}
                 }
+            }
+        },
+        {
+            "name": "svn_compare",
+            "description": "FAST cross-branch / cross-URL diff for files OR directories (zero checkout). 'auto' mode runs server-side diff_summarize (ignore_ancestry=true, so cherry-picked revisions with identical content are ignored) then fetches ONLY genuinely changed files in parallel via pooled RA sessions — avoids git-format false delete/add blocks. Pass review=true to also produce a branch_compare diff-review artifact and open the browser UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url1": {"type": "string", "description": "Base/left URL (file or directory, full URL or repo-relative)"},
+                    "url2": {"type": "string", "description": "Compare/right URL (file or directory)"},
+                    "subpath": {"type": "string", "description": "Optional subdirectory name (e.g. 'file_sync_manager') or relative path inside BOTH base URLs. Auto-aligns relative paths across branches via local wc.db index (if available) + remote stat instead of crawling thousands of remote directories."},
+                    "rev1": {"type": "integer", "default": -1},
+                    "rev2": {"type": "integer", "default": -1},
+                    "depth": {"type": ["string", "integer"], "default": "infinity", "description": "'infinity'|'immediates'|'files'|'empty' or svn depth int 0..3"},
+                    "mode": {"type": "string", "enum": ["auto", "server"], "default": "auto"},
+                    "ignore_props": {"type": "boolean", "default": false},
+                    "max_fulltext_files": {"type": "integer", "default": 200, "description": "Max changed files to fetch fulltext for in auto mode (falls back to server diff above this)"},
+                    "include_diffs": {"type": "boolean", "default": true},
+                    "include_unchanged": {"type": "boolean", "default": false},
+                    "review": {"type": "boolean", "default": false, "description": "Create a read-only branch_compare review sheet and return review_url"}
+                },
+                "required": ["url1", "url2"]
+            }
+        },
+        {
+            "name": "svn_find_paths",
+            "description": "Find files or directories by NAME (regex on entry name) using parallel remote directory listing without checkout — much faster and more accurate than content grep when locating a module/package directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Base URL to search under"},
+                    "pattern": {"type": "string", "description": "Regex matched against entry name (e.g. '^file_sync_manager$')"},
+                    "max_depth": {"type": "integer", "default": 6},
+                    "max_results": {"type": "integer", "default": 50},
+                    "max_dirs_visited": {"type": "integer", "default": 4000},
+                    "exclude_dirs": {"type": "array", "items": {"type": "string"}},
+                    "ext": {"type": "string", "description": "Optional file suffix filter, e.g. '.py'"}
+                },
+                "required": ["url", "pattern"]
             }
         },
         {
@@ -523,16 +712,18 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_grep",
-            "description": "Regex search across remote SVN code files without full checkout. Leverages local wc.db metadata index + parallel keep-alive RA fetching + CAS.",
+            "description": "Regex content search across remote SVN code files without full checkout. Use path_pattern (regex on file path) to narrow candidates BEFORE fetching file contents. For locating files/directories by name, prefer svn_find_paths.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
                     "pattern": {"type": "string"},
+                    "path_pattern": {"type": "string", "description": "Regex on file path/name to pre-filter candidates before reading content (e.g. 'file_sync_manager')"},
                     "ext": {"type": "string", "description": "file suffix filter e.g. '.py'"},
                     "max_files": {"type": "integer", "default": 2000},
                     "max_hits": {"type": "integer", "default": 200},
-                    "max_depth_dirs": {"type": "integer", "default": 4}
+                    "max_depth_dirs": {"type": "integer", "default": 4},
+                    "case_insensitive": {"type": "boolean", "default": false}
                 },
                 "required": ["url", "pattern"]
             }
@@ -813,6 +1004,8 @@ pub fn dispatch_tool_name<'a>(name: &'a str, _args: &Value) -> &'a str {
         "svn_info" => "info",
         "svn_log" => "log",
         "svn_diff" => "diff",
+        "svn_compare" => "compare",
+        "svn_find_paths" => "find_paths",
         "svn_blame" => "blame",
         "svn_proplist" => "proplist",
         "svn_grep" => "grep",
@@ -865,3 +1058,4 @@ fn regex_is_svn_rev_file(name: &str) -> bool {
     }
     false
 }
+

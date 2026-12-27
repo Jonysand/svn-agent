@@ -1,6 +1,6 @@
 use crate::cache::{default_data_dir, CacheManager};
 use crate::ffi::{
-    blame, diff_change, diff_strings, diff_urls,
+    blame, diff_change, diff_strings, diff_summarize, diff_urls,
     CommitOp, RawSession, SvnContext,
 };
 use crate::wcdb::{LocalWcIndex, WcInfo};
@@ -8,8 +8,11 @@ use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Instant;
+
+const POOL_SIZE_PER_ROOT: usize = 16;
+const MAX_POOL_ROOTS: usize = 8;
 
 pub struct SvnEngine {
     pub ctx: Arc<SvnContext>,
@@ -18,7 +21,7 @@ pub struct SvnEngine {
     pub config: crate::config::AgentConfig,
     pub repo_root: String,
     pub sparse_wc_root: PathBuf,
-    sessions: Mutex<HashMap<String, Arc<Mutex<RawSession>>>>,
+    sessions: Mutex<HashMap<String, Vec<Arc<Mutex<RawSession>>>>>,
     pub roots_cache: Mutex<Vec<(String, String)>>,
     head_cache: Mutex<HashMap<String, (i64, Instant)>>,
     wc_change_filters: Mutex<HashMap<String, WcChangeFilter>>,
@@ -80,17 +83,19 @@ impl SvnEngine {
     }
 
     pub fn head_rev_for(&self, target_url: &str, refresh: bool) -> Result<i64, String> {
-        let root = self.root_for_url(target_url);
+        let url = self.normalize_url(target_url);
+        let anchor = if url.contains("://") { url.clone() } else { self.root_for_url(target_url) };
+        let cache_key = self.root_for_url(&url);
         if !refresh {
             let hc = self.head_cache.lock().unwrap();
-            if let Some((rev, ts)) = hc.get(&root) {
+            if let Some((rev, ts)) = hc.get(&cache_key) {
                 if ts.elapsed().as_secs() < 3 {
                     return Ok(*rev);
                 }
             }
         }
-        let rev = self.with_session_at(&root, |s| s.latest_rev())?;
-        self.head_cache.lock().unwrap().insert(root, (rev, Instant::now()));
+        let rev = self.with_session_at(&anchor, |s| s.latest_rev())?;
+        self.head_cache.lock().unwrap().insert(cache_key, (rev, Instant::now()));
         Ok(rev)
     }
 
@@ -150,60 +155,128 @@ impl SvnEngine {
         s.to_string()
     }
 
-    /// Get a pooled session for `session_url` (keeps HTTPS keep-alive warm per directory/branch URL).
-    pub(crate) fn get_pooled_session(&self, session_url: &str) -> Result<Arc<Mutex<RawSession>>, String> {
-        let key = session_url.trim_end_matches('/').to_string();
-        {
-            let map = self.sessions.lock().unwrap();
-            if let Some(a) = map.get(&key) {
-                return Ok(a.clone());
-            }
-        }
-        let sess = self.ctx.open_session(&key)?;
-        let arc = Arc::new(Mutex::new(sess));
-        let mut map = self.sessions.lock().unwrap();
-        if map.len() > 64 {
-            if let Some(oldest_key) = map.keys().next().cloned() {
-                map.remove(&oldest_key);
-            }
-        }
-        map.insert(key, arc.clone());
-        Ok(arc)
-    }
-
-    /// Run closure with session opened at `session_url` (relative paths resolved relative to that session URL).
-    /// Pools one session per repository root URL (reparent within the same repo is purely local on serf).
+    /// Run closure with a pooled RA session (parallel multi-slot pool keyed by repository root).
+    /// Concurrent callers borrow distinct slots via `try_lock` so network round-trips overlap
+    /// instead of serializing on a single session mutex.
     pub(crate) fn with_session_at<T, F>(&self, session_url: &str, f: F) -> Result<T, String>
     where
         F: FnOnce(&RawSession) -> Result<T, String>,
     {
-        let root = self.root_for_url(session_url);
-        let key = if root.is_empty() { session_url.trim_end_matches('/').to_string() } else { root.clone() };
-        let arc = {
-            let map = self.sessions.lock().unwrap();
-            map.get(&key).cloned()
-        };
-        let arc = match arc {
-            Some(a) => a,
-            None => {
-                let s = Arc::new(Mutex::new(self.ctx.open_session(&key)?));
-                let mut map = self.sessions.lock().unwrap();
-                if map.len() > 32 {
-                    if let Some(k0) = map.keys().next().cloned() {
-                        map.remove(&k0);
-                    }
-                }
-                map.insert(key.clone(), s.clone());
-                s
-            }
-        };
-        let mut guard = arc.lock().unwrap();
-        let want = if root.is_empty() { session_url.trim_end_matches('/') } else { root.trim_end_matches('/') };
+        let full = self.normalize_url(session_url);
+        let root = self.root_for_url(&full);
+        let key = if root.is_empty() { full.clone() } else { root.clone() };
+        let arc = self.borrow_session_slot(&key)?;
+        let guard = arc.lock().unwrap();
+        let want = if root.is_empty() { full.trim_end_matches('/') } else { root.trim_end_matches('/') };
         let cur = guard.get_url()?;
         if cur.trim_end_matches('/') != want && !want.is_empty() {
             guard.reparent(want)?;
         }
         f(&guard)
+    }
+
+    /// Borrow a parallel pooled session reparented to `target_url` itself.
+    /// Useful for `log` (pass `""` path) on servers where repository root is authz-restricted,
+    /// while all sibling/descendant subtrees remain accessible relative to this anchor.
+    pub(crate) fn with_session_anchored<T, F>(&self, target_url: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&RawSession) -> Result<T, String>,
+    {
+        let full = self.normalize_url(target_url);
+        let root = self.root_for_url(&full);
+        let key = if root.is_empty() { full.clone() } else { format!("{}|anchor", root) };
+        let arc = self.borrow_session_slot(&key)?;
+        let guard = arc.lock().unwrap();
+        let want = full.trim_end_matches('/');
+        let cur = guard.get_url()?;
+        if cur.trim_end_matches('/') != want && !want.is_empty() {
+            guard.reparent(want)?;
+        }
+        f(&guard)
+    }
+
+    /// Borrow a parallel session slot exclusively (held by caller without locking again) and pass a fresh
+    /// working `RawSession` to closure. Best for high-throughput worker loops that issue many sequential calls.
+    pub(crate) fn with_pooled_raw_session<T, F>(&self, open_at: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&RawSession) -> Result<T, String>,
+    {
+        let key = format!("{}|stream", open_at.trim_end_matches('/'));
+        let arc = self.borrow_session_slot(&key)?;
+        let guard = arc.lock().unwrap();
+        f(&guard)
+    }
+
+    fn borrow_session_slot(&self, key: &str) -> Result<Arc<Mutex<RawSession>>, String> {
+        let key = key.to_string();
+        let mut picked: Option<Arc<Mutex<RawSession>>> = None;
+        let (slots_len, slots_snapshot) = {
+            let map = self.sessions.lock().unwrap();
+            match map.get(&key) {
+                Some(slots) => {
+                    for s in slots {
+                        if let Ok(g) = s.try_lock() {
+                            drop(g);
+                            picked = Some(s.clone());
+                            break;
+                        }
+                    }
+                    (slots.len(), slots.clone())
+                }
+                None => (0, Vec::new()),
+            }
+        };
+
+        let arc = if let Some(a) = picked {
+            a
+        } else if slots_len < POOL_SIZE_PER_ROOT {
+            let base_open_key = key.split('|').next().unwrap_or(&key);
+            let open_at = if !base_open_key.is_empty() { base_open_key.to_string() } else { key.clone() };
+            match self.ctx.open_session(&open_at) {
+                Ok(s) => {
+                    let arc = Arc::new(Mutex::new(s));
+                    let mut map = self.sessions.lock().unwrap();
+                    if map.len() > MAX_POOL_ROOTS && !map.contains_key(&key) {
+                        if let Some(k0) = map.keys().next().cloned() {
+                            map.remove(&k0);
+                        }
+                    }
+                    map.entry(key.clone()).or_default().push(arc.clone());
+                    arc
+                }
+                Err(e) => {
+                    if let Some(existing) = slots_snapshot.first() {
+                        existing.clone()
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        } else {
+            let mut got = None;
+            for _ in 0..400 {
+                for s in &slots_snapshot {
+                    match s.try_lock() {
+                        Ok(g) => {
+                            drop(g);
+                            got = Some(s.clone());
+                            break;
+                        }
+                        Err(TryLockError::WouldBlock) => continue,
+                        Err(TryLockError::Poisoned(_)) => break,
+                    }
+                }
+                if got.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            match got.or_else(|| slots_snapshot.first().cloned()) {
+                Some(s) => s,
+                None => return Err(format!("no available session for {}", key)),
+            }
+        };
+        Ok(arc)
     }
 
     fn with_read_session<T, F>(&self, target_url: &str, f: F) -> Result<T, String>
@@ -240,13 +313,11 @@ impl SvnEngine {
     }
 
     pub fn ls(&self, target: &str, rev: i64) -> Result<Value, String> {
-        let (url, rel) = self.rel_to_repo(target);
-        let eff_rev = if rev >= 0 { rev } else { self.head_rev_for(&url, false)? };
-        // Remote get_dir2 over pooled keep-alive session is ~15ms, which is faster and always exact than local delta-filter reconciliation.
+        let (url, _rel) = self.rel_to_repo(target);
+        // get_dir2 with rev=-1 (HEAD) returns fetched_rev directly in the same request — no separate HEAD RTT.
         self.stats.lock().unwrap().dir_network_fetches += 1;
-        let _ = rel;
-        let resp = self.with_session_at(&url, |s| s.get_dir(&url, eff_rev))?;
-        Ok(Self::format_dir_response(&url, eff_rev, &resp, "remote_ra"))
+        let resp = self.with_session_at(&url, |s| s.get_dir(&url, rev))?;
+        Ok(Self::format_dir_response(&url, rev, &resp, "remote_ra"))
     }
 
     fn format_dir_response(url: &str, rev: i64, resp: &Value, source: &str) -> Value {
@@ -417,7 +488,6 @@ impl SvnEngine {
         let _ = self.wc_index.ensure_loaded(&[]);
         let workers = concurrency.clamp(1, 32).min(targets.len());
         let mut pre_filled: Vec<Option<Value>> = (0..targets.len()).map(|_| None).collect();
-        let fetch_rev = if rev < 0 { self.head_rev(false).unwrap_or(-1) } else { rev };
         let mut network_tasks: Vec<(usize, &String)> = Vec::with_capacity(targets.len());
 
         for (i, t) in targets.iter().enumerate() {
@@ -465,30 +535,27 @@ impl SvnEngine {
                 for w in 0..workers {
                     let my_tasks: Vec<(usize, String)> = network_tasks
                         .iter()
-                        .filter(|(idx, _)| idx % workers == w)
-                        .map(|(idx, s)| (*idx, (*s).clone()))
+                        .enumerate()
+                        .filter(|(pos, _)| pos % workers == w)
+                        .map(|(_, (idx, s))| (*idx, (*s).clone()))
                         .collect();
                     handles.push(scope.spawn(move || {
                         let mut local = Vec::new();
-                        let worker_sess = self.ctx.open_session(&self.repo_root).ok();
                         for (idx, t) in my_tasks {
                             let t0 = Instant::now();
-                            let (_u, rel) = self.rel_to_repo(&t);
-                            let full_u = rel_to_url(&self.repo_root, &rel);
-                            let r_rev = if rev < 0 { fetch_rev } else { rev };
-                            let res: Result<(Vec<u8>, i64, Value, &str), String> = if let Some(ws) = &worker_sess {
-                                ws.get_file(&rel, r_rev).map(|(b, m)| (b, r_rev, m, "remote_ra"))
-                            } else {
-                                self.cat(&t, rev).map(|(b, r, m, s)| (b, r, m, s))
-                            };
+                            let full_u = self.normalize_url(&t);
+                            let res: Result<(Vec<u8>, i64, Value, &'static str), String> =
+                                self.with_session_at(&full_u, |s| s.get_file(&full_u, rev).map(|(b, m)| (b, rev, m, "remote_ra")));
                             match res {
                                 Ok((bytes, eff_rev, meta, source)) => {
-                                    let committed_rev = meta.get("committed_rev").and_then(|v| v.as_i64()).unwrap_or(eff_rev);
+                                    let meta_fetched_rev = meta.get("fetched_rev").and_then(|v| v.as_i64()).unwrap_or(eff_rev);
+                                    let committed_rev = meta.get("committed_rev").and_then(|v| v.as_i64()).unwrap_or(meta_fetched_rev);
                                     let bkey = self.cache.put_blob(&bytes);
-                                    self.cache.record_path_blob(&full_u, committed_rev, eff_rev, committed_rev, 2, bytes.len() as i64, &bkey);
+                                    self.cache.record_path_blob(&full_u, committed_rev, meta_fetched_rev, committed_rev, 2, bytes.len() as i64, &bkey);
+                                    self.cache.record_path_blob(&full_u, meta_fetched_rev, meta_fetched_rev, committed_rev, 2, bytes.len() as i64, &bkey);
                                     let text = String::from_utf8_lossy(&bytes).into_owned();
                                     local.push((idx, json!({
-                                        "target": t, "ok": true, "rev": eff_rev,
+                                        "target": t, "ok": true, "rev": meta_fetched_rev,
                                         "committed_rev": committed_rev, "size": bytes.len(),
                                         "source": source,
                                         "ms": (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0,
@@ -519,7 +586,8 @@ impl SvnEngine {
         let (url, _rel) = self.rel_to_repo(target);
         let start = if start_rev >= 0 { start_rev } else { self.head_rev_for(&url, false)? };
         let end = if end_rev >= 0 { end_rev } else { 1 };
-        self.with_session_at(&url, |s| s.log(&url, start, end, limit, with_paths))
+        // Anchor session at target URL and pass "" (session root) — avoids E175013 on authz-restricted repo roots.
+        self.with_session_anchored(&url, |s| s.log("", start, end, limit, with_paths))
     }
 
     pub fn proplist(&self, target: &str, rev: i64) -> Result<Value, String> {
@@ -531,13 +599,16 @@ impl SvnEngine {
         let u1 = self.normalize_url(url1);
         let u2 = url2.map(|u| self.normalize_url(u)).unwrap_or_else(|| u1.clone());
 
-        // Fast path: single-file diff (or cross-branch file diff where svn_client_diff7 cannot compare unrelated trees):
-        // check if u1 is a file via stat, or if depth==0.
         let is_file1 = self.is_file_url(&u1, rev1);
         let is_file2 = if url2.is_some() { self.is_file_url(&u2, rev2) } else { is_file1 };
-        let cross_branch = u1 != u2 && !u1.starts_with(&(u2.clone() + "/")) && !u2.starts_with(&(u1.clone() + "/"));
 
-        if (is_file1 && is_file2) || cross_branch {
+        if is_file1 || is_file2 {
+            if !(is_file1 && is_file2) {
+                return Err(format!(
+                    "diff 两端节点类型不一致（一端是文件、另一端是目录）：{} (is_file={}) vs {} (is_file={})",
+                    u1, is_file1, u2, is_file2
+                ));
+            }
             let b1 = if rev1 >= 0 { self.with_session_at(&u1, |s| s.get_file(&u1, rev1).map(|(b, _)| b)) } else { self.cat(&u1, -1).map(|(b, _, _, _)| b) }?;
             let b2 = if url2.is_some() {
                 if rev2 >= 0 { self.with_session_at(&u2, |s| s.get_file(&u2, rev2).map(|(b, _)| b)) } else { self.cat(&u2, -1).map(|(b, _, _, _)| b) }?
@@ -548,21 +619,34 @@ impl SvnEngine {
             };
             let la = format!("{}\t(revision {})", self.diff_label(&u1), if rev1 >= 0 { rev1.to_string() } else { "HEAD".into() });
             let lb = format!("{}\t(revision {})", self.diff_label(&u2), if rev2 >= 0 { rev2.to_string() } else { "HEAD".into() });
+            let _ = git;
             return diff_strings(&b1, &b2, &la, &lb);
         }
 
-        diff_urls(&self.ctx, &u1, rev1, &u2, rev2, depth, git, ignore_props)
+        // Directory diff:
+        // 1) libsvn `ignore_ancestry` MUST be TRUE when comparing two distinct URLs (different branches/dirs),
+        //    otherwise cross-branch diffs degenerate into full-tree delete+add noise.
+        // 2) libsvn `git_format=TRUE` combined with `ignore_ancestry=TRUE` has an upstream labeling/ancestry
+        //    quirk that produces delete+add blocks for unchanged files; unified format (git=false) is exact.
+        let ignore_anc = if u1 != u2 { Some(true) } else { Some(false) };
+        let use_git = git && u1 == u2;
+        diff_urls(&self.ctx, &u1, rev1, &u2, rev2, depth, use_git, ignore_props, ignore_anc)
     }
 
     pub(crate) fn is_file_url(&self, url: &str, rev: i64) -> bool {
-        let rel = self.rel_to_repo(url).1;
-        self.with_session_at(&self.repo_root, |s| s.stat(&rel, rev))
+        self.with_session_at(url, |s| s.stat(url, rev))
             .map(|v| v.get("kind").and_then(|k| k.as_i64()) == Some(1))
             .unwrap_or(false)
     }
 
     fn diff_label(&self, url: &str) -> String {
-        url.trim_start_matches(&(self.repo_root.clone() + "/")).to_string()
+        let root = self.root_for_url(url);
+        if !root.is_empty() {
+            if let Some(rel) = url.strip_prefix(&(root.trim_end_matches('/').to_string() + "/")) {
+                return rel.to_string();
+            }
+        }
+        url.to_string()
     }
 
     pub fn diff_c(&self, target: &str, rev: i64, depth: i32, git: bool) -> Result<String, String> {

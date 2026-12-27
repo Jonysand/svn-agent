@@ -675,6 +675,24 @@ pub fn build_from_merge(store: &ReviewStore, args: &Value) -> Result<Value, Stri
     store.create_from_drafts(&json!({"title": title, "message": message, "kind": "zero_wc_merge", "base_url": dst_url}), drafts, extra)
 }
 
+pub fn build_from_branch_compare(store: &ReviewStore, args: &Value) -> Result<Value, String> {
+    let engine = &store.engine;
+    let url1 = args.get("url1").or_else(|| args.get("src_url")).and_then(|v| v.as_str()).ok_or("branch_compare review 需要 url1")?;
+    let url2 = args.get("url2").or_else(|| args.get("dst_url")).and_then(|v| v.as_str()).ok_or("branch_compare review 需要 url2")?;
+    let depth = crate::compare::parse_depth(args.get("depth"), 3)?;
+    let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
+    let ignore_props = args.get("ignore_props").and_then(|v| v.as_bool()).unwrap_or(false);
+    let max_fulltext = args.get("max_fulltext_files").and_then(|v| v.as_i64()).unwrap_or(200).max(1) as usize;
+    let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_i64()).unwrap_or(30000) as i32;
+    let cmp = engine.run_compare(
+        url1, url2,
+        args.get("rev1").and_then(|v| v.as_i64()).unwrap_or(-1),
+        args.get("rev2").and_then(|v| v.as_i64()).unwrap_or(-1),
+        depth, mode, ignore_props, max_fulltext, timeout_ms,
+    )?;
+    crate::review::create_review_from_compare(engine, cmp, args)
+}
+
 pub fn build_from_wc_local(store: &ReviewStore, args: &Value) -> Result<Value, String> {
     let engine = &store.engine;
     let wc_raw = args.get("wc_path").and_then(|v| v.as_str()).ok_or("wc_local review 需要 wc_path")?;

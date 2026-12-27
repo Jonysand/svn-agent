@@ -689,6 +689,11 @@ impl ReviewStore {
         if let Some(action) = patch.get("action").and_then(|v| v.as_str()) {
             match action {
                 "approve" => {
+                    if meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || crate::review::is_readonly_kind(meta.get("kind").and_then(|v| v.as_str()).unwrap_or(""))
+                    {
+                        return Err("这是只读对比审阅单（branch_compare），不会提交到 SVN，无需「批准」；您可以直接添加行内评论、标记已阅，或点击「复制审阅结论给 Agent」。".into());
+                    }
                     if cur_state != "pending" && cur_state != "rejected" && cur_state != "approved" {
                         return Err(format!("当前状态 {} 不能批准", cur_state));
                     }
@@ -805,6 +810,7 @@ pub fn summary_of_meta(m: &Value) -> Value {
         "id": m.get("id"),
         "title": m.get("title"),
         "kind": m.get("kind"),
+        "readonly": m.get("readonly").and_then(|v| v.as_bool()).unwrap_or_else(|| crate::review::is_readonly_kind(m.get("kind").and_then(|v| v.as_str()).unwrap_or(""))),
         "state": m.get("state"),
         "message": m.get("message"),
         "base_url": m.get("base_url"),

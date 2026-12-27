@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 #![allow(dead_code, unused_imports, non_snake_case)]
 mod cache;
+mod compare;
 mod config;
 mod daemon;
 mod engine;
@@ -129,12 +130,58 @@ enum Commands {
         pattern: String,
         #[arg(long)]
         ext: Option<String>,
+        #[arg(long)]
+        path_pattern: Option<String>,
         #[arg(long, default_value = "2000")]
         max_files: usize,
         #[arg(long, default_value = "200")]
         max_hits: usize,
         #[arg(long, default_value = "4")]
         max_depth_dirs: usize,
+        #[arg(long, default_value = "false")]
+        case_insensitive: bool,
+    },
+    /// Fast cross-branch / cross-URL compare for files or directories (server-side summarize + parallel fetch)
+    Compare {
+        url1: String,
+        url2: Option<String>,
+        /// Subdirectory name or relative path to align and compare inside url1/url2 base dirs
+        #[arg(long)]
+        subpath: Option<String>,
+        #[arg(long)]
+        rev1: Option<i64>,
+        #[arg(long)]
+        rev2: Option<i64>,
+        #[arg(long, default_value = "infinity")]
+        depth: String,
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        #[arg(long)]
+        ignore_props: bool,
+        #[arg(long, default_value = "200")]
+        max_fulltext_files: usize,
+        /// Return diffs in JSON output
+        #[arg(long, default_value = "false")]
+        with_diff: bool,
+        /// Produce a read-only branch_compare review sheet and open browser UI
+        #[arg(long)]
+        review: bool,
+        /// Do not auto-open browser when --review is used
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Find files/directories by name regex via parallel remote ls (zero checkout)
+    FindPaths {
+        url: String,
+        pattern: String,
+        #[arg(long, default_value = "6")]
+        max_depth: usize,
+        #[arg(long, default_value = "50")]
+        max_results: usize,
+        #[arg(long)]
+        exclude_dirs: Vec<String>,
+        #[arg(long)]
+        ext: Option<String>,
     },
     /// Edit a remote file directly without checkout (dry_run defaults to true unless --commit)
     Edit {
@@ -452,7 +499,7 @@ fn run(cli: &Cli, data_dir: &PathBuf) -> Result<Value, String> {
 fn dispatch_via_best_route(cli: &Cli, data_dir: &PathBuf, tool_name: &str, args: &Value) -> Result<Value, String> {
     if cli.daemon {
         let timeout = match tool_name {
-            "grep" | "merge" | "commit" | "cat_many" => Duration::from_secs(300),
+            "grep" | "merge" | "commit" | "cat_many" | "compare" | "find_paths" | "review_create" => Duration::from_secs(300),
             _ => Duration::from_secs(60),
         };
         match daemon::try_daemon_tool(data_dir, tool_name, args, timeout) {
@@ -510,9 +557,22 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
         Commands::Blame { url, start_rev, end_rev } => {
             Ok(("blame", json!({"url": url, "start_rev": start_rev, "end_rev": end_rev})))
         }
-        Commands::Grep { url, pattern, ext, max_files, max_hits, max_depth_dirs } => Ok((
+        Commands::Grep { url, pattern, ext, path_pattern, max_files, max_hits, max_depth_dirs, case_insensitive } => Ok((
             "grep",
-            json!({"url": url, "pattern": pattern, "ext": ext, "max_files": max_files, "max_hits": max_hits, "max_depth_dirs": max_depth_dirs}),
+            json!({"url": url, "pattern": pattern, "ext": ext, "path_pattern": path_pattern, "max_files": max_files, "max_hits": max_hits, "max_depth_dirs": max_depth_dirs, "case_insensitive": case_insensitive}),
+        )),
+        Commands::Compare { url1, url2, subpath, rev1, rev2, depth, mode, ignore_props, max_fulltext_files, with_diff, review, no_open } => {
+            Ok(("compare", json!({
+                "url1": url1, "url2": url2, "subpath": subpath,
+                "rev1": rev1.unwrap_or(-1), "rev2": rev2.unwrap_or(-1),
+                "depth": depth, "mode": mode, "ignore_props": ignore_props,
+                "max_fulltext_files": max_fulltext_files, "include_diffs": *with_diff,
+                "review": review, "open": !no_open,
+            })))
+        }
+        Commands::FindPaths { url, pattern, max_depth, max_results, exclude_dirs, ext } => Ok((
+            "find_paths",
+            json!({"url": url, "pattern": pattern, "max_depth": max_depth, "max_results": max_results, "exclude_dirs": exclude_dirs, "ext": ext}),
         )),
         Commands::Edit { url, old, new, regex, from_file, expected_rev, commit, review, message } => {
             let cfg = crate::config::load_config(_data_dir);
@@ -597,6 +657,8 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 "blame" => "blame",
                 "proplist" => "proplist",
                 "grep" => "grep",
+                "compare" => "compare",
+                "find_paths" => "find_paths",
                 "edit" => "edit",
                 "commit" => "commit",
                 "merge" => "merge",

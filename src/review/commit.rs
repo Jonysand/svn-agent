@@ -28,6 +28,11 @@ impl ReviewStore {
     }
 
     pub fn build_commit_ops_for_review(&self, id: &str, meta: &Value) -> Result<(String, Vec<Value>), String> {
+        if meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
+            || crate::review::is_readonly_kind(meta.get("kind").and_then(|v| v.as_str()).unwrap_or(""))
+        {
+            return Err("只读对比审阅单（branch_compare）不生成任何 SVN 提交操作".into());
+        }
         let kind = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("ops");
         let mut base_url = meta.get("base_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if base_url.is_empty() {
@@ -107,6 +112,15 @@ impl ReviewStore {
             self.apply_client_patch(id, p)?;
         }
         let mut meta = self.get_meta(id)?;
+        if meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
+            || crate::review::is_readonly_kind(meta.get("kind").and_then(|v| v.as_str()).unwrap_or(""))
+        {
+            return Ok(json!({
+                "ok": true, "dry_run_ok": true,
+                "message": "只读对比审阅单（branch_compare）：未执行任何 SVN 写事务，0 写入。",
+                "readonly": true,
+            }));
+        }
         let kind = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("ops").to_string();
         let msg = meta.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let t0 = std::time::Instant::now();
@@ -152,6 +166,14 @@ impl ReviewStore {
     /// Submit a review after human approval.
     /// `channel`: "browser" (already human-approved in browser via CSRF token) or "agent" (MCP/CLI tool call; requires prior approval unless force_approve=true).
     pub fn commit_review(&self, id: &str, channel: &str, opts: &Value) -> Result<Value, String> {
+        {
+            let m0 = self.get_meta(id)?;
+            if m0.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
+                || crate::review::is_readonly_kind(m0.get("kind").and_then(|v| v.as_str()).unwrap_or(""))
+            {
+                return Err("拒绝提交：这是只读对比审阅单（branch_compare），用于展示两个远端版本之间的差异，不会向任何 SVN 分支写入。若您想把一侧内容同步到目标分支，请告诉 Agent 创建 merge/commit 审阅单。".into());
+            }
+        }
         let force_approve = opts.get("force_approve").and_then(|v| v.as_bool()).unwrap_or(false);
         let approve_first = opts.get("approve_first").and_then(|v| v.as_bool()).unwrap_or(false);
 

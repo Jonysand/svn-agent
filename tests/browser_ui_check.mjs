@@ -176,6 +176,8 @@ async function main() {
         if (state.review.extra) {
           state.review.extra.src_url = cleanStr(state.review.extra.src_url);
           state.review.extra.dst_url = cleanStr(state.review.extra.dst_url);
+          state.review.extra.url1 = cleanStr(state.review.extra.url1);
+          state.review.extra.url2 = cleanStr(state.review.extra.url2);
         }
         state.review.base_url = cleanStr(state.review.base_url);
         state.review.dst_url = cleanStr(state.review.dst_url);
@@ -310,6 +312,27 @@ async function main() {
 
     const leaked = await cdp.eval(`(() => { const t = document.documentElement.outerHTML; return t.indexOf(String.fromCharCode(102,105,108,101,58) + ':///') !== -1; })()`);
     if (leaked) throw new Error('screenshot DOM contains sensitive strings');
+
+    console.log('[6] Read-only cross-branch compare review (branch_compare) ...');
+    const r3 = runCli(dataDir, ['compare', trunkDir, releaseDir, '--review', '--no-open'], rootUrl);
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r3.review_id}?k=${info.token}` });
+    await sleep(1500);
+    const roCheck = await cdp.eval(`({
+      readonlyBannerPresent: document.getElementById('bannerArea').innerText.includes('不会提交到 SVN'),
+      hasApproveCommit: !!document.getElementById('btnApproveCommit'),
+      hasApproveOnly: !!document.getElementById('btnApproveOnly'),
+      hasDryRun: !!document.getElementById('btnDryRun'),
+      hasEditCode: Array.from(document.querySelectorAll('button')).some(b => b.textContent.includes('修改代码')),
+      hasCopySummary: typeof copyCompareSummaryForAgent === 'function',
+    })`);
+    if (!roCheck.readonlyBannerPresent || roCheck.hasApproveCommit || roCheck.hasApproveOnly || roCheck.hasDryRun || roCheck.hasEditCode || !roCheck.hasCopySummary) {
+      throw new Error('branch_compare UI gate check failed: ' + JSON.stringify(roCheck));
+    }
+    await cdp.eval(`document.documentElement.setAttribute('data-theme','dark'); state.dirtyForm = true; renderDetail();`);
+    await cleanDomForScreenshot();
+    await cdp.screenshot(path.join(shotsDir, '08_branch_compare_readonly.png'));
+    console.log('  branch_compare read-only UI gates OK');
+
     console.log('UI BROWSER E2E CHECK PASSED! Screenshots in:', shotsDir);
   } finally {
     try { if (ws) ws.close(); } catch {}

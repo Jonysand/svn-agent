@@ -14,10 +14,11 @@ pub fn run_mcp(repo_root: Option<String>, data_dir: Option<PathBuf>, use_daemon:
         });
     }
     {
-        let eng_r = engine.clone();
         let dd_r = data_dir.clone().unwrap_or_else(crate::cache::default_data_dir);
         std::thread::spawn(move || {
-            let _ = crate::review::server::start_embedded_server(eng_r, &dd_r);
+            // Spawn dedicated standalone review server process — never host HTTP inside MCP process
+            // (prevents stale UI/gates after binary upgrade and avoids TerminateProcess on host MCP).
+            let _ = crate::review::server::ensure_review_server(&dd_r);
         });
     }
 
