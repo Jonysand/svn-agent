@@ -146,9 +146,7 @@ async function main() {
     const exportInfo = await cdp.eval(`(async () => {
       // Programmatic API path for partial selection (UI itself is pure diff-only without checkboxes)
       state.review.files.forEach(f => { if (f.id !== 'f1') f.included = false; });
-      const msgInp = document.getElementById('bundleMsgInput');
-      msgInp.value = 'Approved subset: a.py only by browser user';
-      msgInp.dispatchEvent(new Event('input', { bubbles: true }));
+      state.review.message = 'Approved subset: a.py only by browser user';
       await new Promise(r => setTimeout(r, 80));
       const ok = exportConfirmedBundleHtml();
       return { ok, included: state.review.files.filter(f => f.included !== false).map(f => f.path), sha: state.review.commit_sha256 };

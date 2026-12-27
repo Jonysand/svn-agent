@@ -145,6 +145,7 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .toolbar { position: sticky; top: 0; z-index: 30; background: var(--glass); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); margin: 0 -20px 14px; padding: 9px 20px 8px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px; box-shadow: 0 4px 12px rgba(15,23,42,0.03); }
 .toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .toolbar-row.sub { font-size: 0.8rem; color: var(--muted); }
+.bundle-mode .toolbar-row.sub { display: none !important; }
 .toolbar label.chk { display: inline-flex; align-items: center; gap: 5px; font-size: 0.82rem; color: var(--fg-soft); user-select: none; cursor: pointer; padding: 2px 6px; border-radius: 5px; transition: background .12s; }
 .toolbar label.chk:hover { background: var(--panel2); }
 .toolbar input[type=checkbox] { accent-color: var(--accent); margin: 0; }
@@ -984,7 +985,6 @@ function renderFileList() {
         <div class="fi-meta">
           ${f.is_dir ? '<span class="badge b-muted" style="padding:0 5px;font-size:0.7rem">目录/属性</span>' : f.binary ? '<span class="badge b-muted" style="padding:0 5px;font-size:0.7rem">二进制</span>' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
           ${f.conflicted ? '<span class="badge b-conflict" style="padding:0 5px;font-size:0.7rem">冲突</span>' : ''}
-          ${(state.bundle && f.auto_excluded_conflict) ? `<span class="badge ${f.included !== false ? 'b-added' : 'b-muted'}" style="padding:0 5px;font-size:0.7rem">${f.included !== false ? '已选入' : '默认未纳入'}</span>` : ''}
           ${f.reviewed ? '<span class="reviewed-dot" title="已标记审阅通过"></span>' : ''}
           ${(f.comments && f.comments.length) ? `<span title="评论">💬${f.comments.length}</span>` : ''}
           <span>${f.change === 'added' && (!f.base_rev || f.base_rev < 0) ? '新增' : 'base r' + (f.base_rev || 0)}</span>
@@ -1472,12 +1472,9 @@ function renderFileCards() {
       }
       let contentHtml = '';
       if (f.binary) {
-        contentHtml = `<div class="empty-box" style="padding:24px;text-align:left;max-width:860px;margin:0 auto;line-height:1.7">
-          <div style="font-weight:700;font-size:14px;margin-bottom:8px">📦 二进制文件变更标记（不内嵌二进制字节）</div>
-          <div>文件大小：${Number(f.old_size || 0).toLocaleString()} 字节 → <b>${Number(f.new_size || 0).toLocaleString()}</b> 字节</div>
-          ${f.new_md5 ? `<div>新内容 MD5：<code style="user-select:all">${esc(f.new_md5)}</code></div>` : ''}
-          ${f.source_url ? `<div style="word-break:break-all">内容来源：<code style="user-select:all">${esc(f.source_url)}</code>${f.source_rev && f.source_rev > 0 ? ` @ <b>r${esc(f.source_rev)}</b>` : ''}</div>` : ''}
-          <div style="margin-top:8px;color:var(--muted);font-size:12.5px">提交时 Agent 将按上述精确源版本（SVN 已提交版本不可变）或本机 CAS 拉取二进制原始字节，并严格校验字节大小${f.new_md5 ? '与 MD5' : ''}与这里的审阅标记一致后写入 SVN；若你想改用本地其他二进制文件，直接把本地文件路径告诉 Agent 覆盖即可。</div>
+        contentHtml = `<div class="empty-box" style="padding:16px 20px;text-align:left;max-width:860px;margin:0 auto;line-height:1.6;font-size:13px">
+          <div>大小：${Number(f.old_size || 0).toLocaleString()} → <b>${Number(f.new_size || 0).toLocaleString()}</b> 字节${f.source_rev && f.source_rev > 0 ? ` · 来源版本 <b>r${esc(f.source_rev)}</b>` : ''}${f.new_md5 ? ` · MD5 <code style="user-select:all">${esc(f.new_md5)}</code>` : ''}</div>
+          ${f.source_url ? `<div style="color:var(--muted);font-size:12px;word-break:break-all"><code style="user-select:all">${esc(f.source_url)}</code></div>` : ''}
         </div>`;
       } else if (editing !== undefined) {
         contentHtml = `<div style="background:var(--accent-bg);padding:6px 12px;font-size:12px;color:var(--accent);display:flex;justify-content:space-between;align-items:center">
@@ -1505,20 +1502,18 @@ function renderFileCards() {
         <button class="btn btn-sm fc-collapse-btn" onclick="toggleCollapse('${esc(f.id)}')" title="${collapsed ? '展开文件' : '折叠文件'}">${collapsed ? '▸' : '▾'}</button>
         ${readonly ? '' : `<input type="checkbox" ${f.included !== false ? 'checked' : ''} onchange="toggleInclude('${esc(f.id)}', this.checked)" title="包含在提交中" style="accent-color:var(--accent)">`}
         ${changeTag(f.change, f.conflicted)}
-        <div style="min-width:0;flex:1"><div class="fc-path">${esc(f.path)}</div>${f.url ? `<div class="fc-url">${esc(f.url)}</div>` : ''}</div>
+        <div style="min-width:0;flex:1"><div class="fc-path" title="${esc(f.url || f.path)}">${esc(f.path)}</div></div>
         ${changeBlocks ? `<button class="diff-chip" onclick="jumpToFileDiff('${esc(f.id)}')" title="跳到本文件第 1 处 diff（共 ${changeBlocks} 处）">◈ ${changeBlocks} 处 diff</button>` : ''}
         <span class="h-scroll-hint" style="display:none;align-items:center;gap:4px;font-size:0.74rem;color:var(--muted);background:var(--panel3);padding:2px 8px;border-radius:999px;cursor:pointer;user-select:none;white-space:nowrap" onclick="scrollFileWrapStep('${esc(f.id)}')" title="存在超宽代码行：底部有横向滑块；点击向右翻一屏，Shift+点击向左翻">⇄ 可横滑</span>
         ${f.is_dir || f.change === 'props' ? '' : `<span style="font-size:0.76rem;color:var(--muted);white-space:nowrap">${f.change === 'added' && (f.base_rev === -1 || !f.base_rev) ? '新增' : 'base r' + (f.base_rev || '-')}</span>`}
         ${f.change === 'props' ? '' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
         ${f.conflicted ? '<span class="badge b-conflict">有冲突</span>' : ''}
-        ${(state.bundle && f.auto_excluded_conflict) ? `<button class="btn btn-sm ${f.included !== false ? 'btn-accent' : ''}" onclick="toggleBundleOptIn('${esc(f.id)}')" title="切换是否把这一项交给 Agent 一并提交（只影响复制给 Agent 的指令，不会修改本机文件）">${f.included !== false ? '✓ 已选入提交（点击取消）' : '＋ 选择一并提交此项'}</button>` : ''}
         <div class="fc-actions">
           ${editable && f.change !== 'props' && !f.is_dir ? `<button class="btn btn-sm ${editing !== undefined ? 'btn-accent' : ''}" onclick="startEdit('${esc(f.id)}')">${editing !== undefined ? '编辑中…' : '修改代码'}</button>` : ''}
           ${!state.bundle && (editable || readonly) ? `<button class="btn btn-sm ${f.reviewed ? 'btn-reviewed' : ''}" onclick="toggleReviewed('${esc(f.id)}')">${f.reviewed ? '✓ 已审阅' : '标记已阅'}</button>` : ''}
         </div>
       </div>
-      ${f.comment && f.comment.startsWith('【') && !collapsed ? `<div class="conflict-banner" style="${f.auto_excluded_conflict ? 'background:var(--yellow-bg, rgba(210,153,34,0.12));border-color:var(--yellow,#d29922);color:var(--text)' : ''}">${esc(f.comment)}</div>` : ''}
-      ${f.conflicted && state.bundle && !collapsed ? `<div class="conflict-banner">⚠ 此文件带有冲突标记（<<<<<<<），请让 Agent 先用 svn_review_update 解决冲突并重新导出审阅 HTML 后再提交。</div>` : ''}
+      ${f.conflicted && state.bundle && !collapsed ? `<div class="conflict-banner">⚠ 此文件存在未解决的合并冲突标记</div>` : ''}
       ${f.conflicted && editable && !collapsed ? `<div class="conflict-banner">
           <span>⚠ <b>此文件存在合并冲突</b>（带 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> 标记）。请编辑解决，或：</span>
           <button class="btn btn-sm" onclick="resolveConflictQuick('${esc(f.id)}', 'keep_both_manual')">手动编辑标记</button>

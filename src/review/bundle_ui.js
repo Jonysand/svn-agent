@@ -163,7 +163,6 @@ function renderBundleBanners() {
   document.getElementById('bannerArea').innerHTML = `
     <div class="bundle-context-bar">
       <div class="bundle-context-main">
-        <span class="bundle-ctx-label">${ro ? '对比 A → B' : '提交目标'}</span>
         ${ro
           ? `<span class="bundle-url">${esc(aUrl)} → ${esc(targetUrl)}</span>`
           : `<span class="bundle-url" title="${esc(targetUrl)}">${esc(targetUrl)}</span>`}
@@ -175,13 +174,6 @@ function renderBundleBanners() {
           <input type="file" accept=".html,text/html" id="bundleOpenFileInput" style="display:none">
         </div>
       </div>
-      ${!ro ? `
-      <div class="bundle-msg-row">
-        <span class="bundle-ctx-label">提交说明</span>
-        <input class="bundle-msg-input" type="text" id="bundleMsgInput" value="${esc(r.message || '')}" placeholder="SVN 提交说明">
-        <span class="hint" id="bundleMsgHint" style="margin-top:0;flex-shrink:0"></span>
-      </div>` : ''}
-      <div class="bundle-hash-mini">单文件离线审阅包 · 不依赖本地服务 · 可直接拖入另一份审阅 HTML 切换查看</div>
     </div>
   `;
 
@@ -195,20 +187,6 @@ function renderBundleBanners() {
     openOtherBtn.onclick = () => fInp.click();
     fInp.onchange = (e) => { const f = e.target.files && e.target.files[0]; if (f) loadBundleFromLocalFile(f); };
   }
-
-  if (!ro) {
-    const msgInp = document.getElementById('bundleMsgInput');
-    const syncMsg = () => {
-      state.review.message = msgInp.value;
-      const m = bundleMsgValid(msgInp.value);
-      const h = document.getElementById('bundleMsgHint');
-      if (h) h.innerHTML = m.ok ? '<span class="check-ok">✔ 格式通过</span>' : '<span class="check-fail">需检查</span>';
-      if (h) h.title = m.text;
-      if (copyPromptBtn) copyPromptBtn.disabled = !m.ok;
-    };
-    msgInp.addEventListener('input', syncMsg);
-    syncMsg();
-  }
 }
 
 function renderBundleSidePanel() {
@@ -220,16 +198,13 @@ function renderBundleSidePanel() {
     ? `<div class="kv" style="word-break:break-all"><b>基准 A</b><span class="mono" style="font-size:0.76rem">${esc((r.extra && r.extra.url1) || r.url1 || '')}</span></div>
        <div class="kv" style="word-break:break-all"><b>目标 B</b><span class="mono" style="font-size:0.76rem">${esc((r.extra && r.extra.url2) || r.url2 || '')}</span></div>`
     : `<div class="kv" style="word-break:break-all"><b>提交目标</b><span class="mono" style="font-size:0.78rem">${esc(r.dst_url || r.base_url || '')}</span></div>
-       <div class="kv" style="word-break:break-all"><b>提交说明</b><span>${esc(r.message || '')}</span></div>`;
+       <div class="kv" style="word-break:break-all"><span class="mono" style="font-size:0.76rem">${esc(r.message || '')}</span></div>`;
   side.innerHTML = `
     <div class="side-section">
       <div class="side-card-title">信息</div>
       ${info}
       <div class="kv"><b>文件数</b>${(r.files || []).length} 个</div>
       <div class="kv"><b>增删行</b><span class="stat-add">+${r.total_additions || 0}</span> <span class="stat-del">-${r.total_deletions || 0}</span></div>
-    </div>
-    <div class="side-section">
-      <div class="hint" style="margin-top:0">此文件为纯离线 HTML 快照，只需查看 diff。确认后点上方「复制提交指令给 Agent」即可在任何会话让 Agent 执行 SVN 操作。</div>
     </div>
   `;
 }
@@ -312,15 +287,6 @@ function copyBundlePath() {
     return;
   }
   copyTextFallback(p, '已复制 HTML 文件路径：' + p);
-}
-
-function toggleBundleOptIn(fid) {
-  const files = (state.review && state.review.files) || [];
-  const f = files.find(x => x.id === fid);
-  if (!f) return;
-  f.included = (f.included === false);
-  renderDetail();
-  toast(f.included ? '已把该项选入提交（复制给 Agent 时会带上）' : '已取消该项（提交时不会包含）', 'ok');
 }
 
 function copyBundleAgentPrompt() {
@@ -438,7 +404,9 @@ function initBundleMode(payload, originalHtmlText, filePathHint) {
   const refreshBtn = document.getElementById('btnRefresh');
   if (refreshBtn) refreshBtn.style.display = 'none';
   const tbHint = document.getElementById('tbHintRight');
-  if (tbHint) tbHint.textContent = '纯离线快照 · 审阅完点上方「复制提交指令给 Agent」即可交给任意会话提交';
+  if (tbHint) tbHint.textContent = '';
+  const subToolbarRow = document.querySelector('.toolbar-row.sub');
+  if (subToolbarRow) subToolbarRow.style.display = 'none';
 
   const computed = computeBundleHashes(state.review);
   state.bundle.selfVerified = (computed.contentSha256 === payload.content_sha256);

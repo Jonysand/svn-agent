@@ -128,7 +128,9 @@ async function main() {
         cardCheckboxesCount: document.querySelectorAll('#fileCards input[type="checkbox"]').length,
         listCheckboxesCount: document.querySelectorAll('#fileList input[type="checkbox"]').length,
         topStateText: (() => { const el = document.getElementById('topState'); return el && el.offsetParent !== null ? el.textContent : ''; })(),
-        hasMsgInput: !!document.getElementById('bundleMsgInput'),
+        noMsgInput: !document.getElementById('bundleMsgInput'),
+        noOptInButtons: !Array.from(document.querySelectorAll('button')).some(b => b.textContent.includes('选择一并提交') || b.textContent.includes('已选入提交')),
+        noKbdHintsVisible: (() => { const el = document.querySelector('.toolbar-row.sub'); return !el || el.offsetParent === null || getComputedStyle(el).display === 'none'; })(),
         hasCopyPromptBtn: !!document.getElementById('btnBundleCopyPrompt'),
         hasCopyPathBtn: !!document.getElementById('btnBundleCopyPath'),
         rightPanelHiddenByDefault: document.getElementById('layout').classList.contains('hide-right'),
@@ -137,7 +139,7 @@ async function main() {
       };
     })()`);
     console.log(' ', JSON.stringify(c1));
-    for (const k of ['noPendingBadge', 'noConfirmConcept', 'noCheckboxLabels', 'noReviewedLabels', 'noFilterUnreviewedVisible', 'hasMsgInput', 'hasCopyPromptBtn', 'hasCopyPathBtn', 'selfVerified', 'leftPanelOpenByDefault']) {
+    for (const k of ['noPendingBadge', 'noConfirmConcept', 'noCheckboxLabels', 'noReviewedLabels', 'noFilterUnreviewedVisible', 'noMsgInput', 'noOptInButtons', 'noKbdHintsVisible', 'hasCopyPromptBtn', 'hasCopyPathBtn', 'selfVerified', 'leftPanelOpenByDefault']) {
       if (c1[k] !== true) throw new Error('simplified bundle requirement failed at ' + k + ': ' + JSON.stringify(c1));
     }
     if (c1.cardCheckboxesCount !== 0 || c1.listCheckboxesCount !== 0) throw new Error('checkboxes still rendered in bundle');
@@ -311,9 +313,7 @@ async function main() {
     console.log('[6] Bundle handoff buttons (copy prompt / copy path / load another HTML)...');
     const handoffCheck = await cdp.eval(`(async () => {
       const sleep = ms => new Promise(r => setTimeout(r, ms));
-      const msg = document.getElementById('bundleMsgInput');
-      msg.value = 'User edited commit message via offline UI';
-      msg.dispatchEvent(new Event('input', { bubbles: true })); await sleep(30);
+      state.review.message = 'User edited commit message via offline UI';
       document.getElementById('btnBundleCopyPrompt').click(); await sleep(80);
       const modalOpen = document.getElementById('modalMask').classList.contains('show');
       const ta = document.querySelector('#modalBody textarea');
