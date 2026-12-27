@@ -101,10 +101,22 @@ async function main() {
     { action: 'mkdir', path: 'branches' },
     { action: 'mkdir', path: 'branches/release' },
   ];
+  const wideBaseLines = [
+    '# Wide resource manifest rules for horizontal scrolling verification',
+    'BASE_POLICIES = {}',
+    'def resolve_rule(name):',
+    '    return BASE_POLICIES.get(name)',
+    '',
+    'def build_resource_manifest(items, strict=True, follow_symlinks=False, skip_hidden=True, comment=""):',
+    '    return legacy_pipeline(items, policy="base_policy_mode", options={"strict": strict, "max_depth": 8, "note": "旧分支基准超宽配置行，包含足够长的公共参数用于测试左侧横向滚动条与行号吸左效果"})',
+    '',
+  ];
   for (const name of ['file_helper.py', 'batch_manager.py', 'manifest_cache.py']) {
     ops.push({ action: 'put', path: `trunk/${name}`, content: baseContent });
     ops.push({ action: 'put', path: `branches/release/${name}`, content: baseContent });
   }
+  ops.push({ action: 'put', path: 'trunk/wide_config_table.py', content: wideBaseLines.join('\n') });
+  ops.push({ action: 'put', path: 'branches/release/wide_config_table.py', content: wideBaseLines.join('\n') });
   runCli(dataDir, ['call', 'commit', JSON.stringify({ base_url: rootUrl, ops, message: 'init r1' })], rootUrl);
 
   const r1 = runCli(dataDir, ['call', 'review_create', JSON.stringify({
@@ -117,6 +129,17 @@ async function main() {
       { action: 'put', path: 'file_helper.py', content: baseContent.replace('return f.read()', 'data = f.read().strip()  # strip trailing newline\n        return data').replace('if item not in cache:', 'if item and item not in cache:  # skip empty resource path') },
       { action: 'put', path: 'batch_manager.py', content: baseContent.replace('return len(index) > 0', 'return bool(index) and "version" in index') },
       { action: 'put', path: 'new_tool.py', content: '# new batch helper\nVALUE = 42\n' },
+      { action: 'put', path: 'wide_config_table.py', content: [
+        '# Wide resource manifest rules for horizontal scrolling verification',
+        'BASE_POLICIES = {}',
+        'def resolve_rule(name):',
+        '    return BASE_POLICIES.get(name)',
+        '',
+        'def build_resource_manifest(items, strict=True, follow_symlinks=False, skip_hidden=True, comment=""):',
+        '    return [x for x in items if x is not None]',
+        '',
+      ].join('\n').replace('return [x for x in items if x is not None]',
+        'const_stable_common_prefix_for_testing_horizontal_jump = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" + call_target("OLD_VALUE_PLACEHOLDER") # tail_marker=__RESOURCE_MANIFEST_PIPELINE_END_MARKER__') },
     ],
   })], rootUrl);
 
@@ -427,7 +450,7 @@ async function main() {
       if (state.diffIndex !== 0) return 'first n did not land on index 0: ' + state.diffIndex;
       const firstFid = state.diffTargets[0].fid;
       if (document.getElementById('diffNavCounter').textContent.trim() !== '1 / ' + total) return 'counter wrong after first n: ' + document.getElementById('diffNavCounter').textContent;
-      const curRows = document.querySelectorAll('#fileCards tr.diff-current').length;
+      const curRows = document.querySelectorAll('#fileCards .diff-row.diff-current').length;
       if (curRows !== getTargetRows(state.diffTargets[0]).length) return 'current highlight rows mismatch: ' + curRows + ' vs ' + state.diffTargets[0].rows.length;
 
       // Button next
@@ -460,7 +483,7 @@ async function main() {
       await sleep(80);
       if (state.diffIndex !== 0) return 'next wrap from last failed: ' + state.diffIndex;
       if (state.collapsed.has(firstFid)) return 'collapsed target file was not auto-expanded';
-      if (!document.querySelector('#card-' + firstFid + ' tr.diff-current')) return 'no diff-current inside first card after expand';
+      if (!document.querySelector('#card-' + firstFid + ' .diff-row.diff-current')) return 'no diff-current inside first card after expand';
 
       // Jump to a diff belonging to another file (verify cross-file continuity)
       const otherIdx = state.diffTargets.findIndex(t => t.fid !== firstFid);
@@ -492,7 +515,7 @@ async function main() {
       renderDetail();
       const inlineCount = collectDiffTargets().length;
       goToDiffTarget(1, { scroll: false });
-      const inlineHighlighted = document.querySelectorAll('tr.diff-current').length;
+      const inlineHighlighted = document.querySelectorAll('.diff-row.diff-current').length;
       state.view = 'split';
       goToDiffTarget(0, { scroll: false });
       document.getElementById('mainPane').scrollTop = 0;
@@ -521,7 +544,216 @@ async function main() {
     await cdp.eval(`closeFontPopover();`);
     console.log('  diff navigation + font persistence checks OK');
 
+    console.log('[2.7] Horizontal scrolling (independent left/right split sliders + linked sync + auto jump + inline)...');
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}` });
+    await sleep(1200);
+    const hsCheck = await cdp.eval(`(async () => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      state.filter = 'all'; state.search = ''; state.onlyUnreviewed = false; state.wrap = false;
+      state.view = 'split';
+      state.syncHScroll = true;
+      renderDetail();
+      await sleep(120);
+
+      const findCard = (name) => Array.from(document.querySelectorAll('.file-card')).find(c => c.querySelector('.fc-path') && c.querySelector('.fc-path').textContent.includes(name));
+      const wideCard = findCard('wide_config_table.py');
+      if (!wideCard) return 'wide_config_table.py card missing';
+      const paneA = wideCard.querySelector('.split-pane.pane-a');
+      const paneB = wideCard.querySelector('.split-pane.pane-b');
+      if (!paneA || !paneB) return 'split panes A/B missing';
+      if (getComputedStyle(paneA).overflowX !== 'auto' || getComputedStyle(paneB).overflowX !== 'auto') return 'split panes overflowX must be auto';
+
+      // Scroll main pane to wide card
+      const main = document.getElementById('mainPane');
+      const tb = main.querySelector('.toolbar');
+      main.scrollTop = Math.max(0, wideCard.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop - (tb ? tb.offsetHeight : 80) - 12);
+      paneA.scrollLeft = 0; paneB.scrollLeft = 0;
+      await sleep(80);
+
+      const overA = paneA.scrollWidth - paneA.clientWidth;
+      const overB = paneB.scrollWidth - paneB.clientWidth;
+      if (overA < 100 || overB < 100) return 'expected horizontal overflow on both panes: overA=' + overA + ' overB=' + overB;
+      if (getComputedStyle(wideCard.querySelector('.h-scroll-hint')).display === 'none') return 'wide card h-scroll hint not shown';
+
+      // Short file must NOT overflow on either pane
+      const shortCard = findCard('new_tool.py');
+      if (!shortCard) return 'short card missing';
+      // Structural layout check: hunk header above code rows, left/right rows vertically aligned
+      for (const fc of document.querySelectorAll('#fileCards .file-card')) {
+        const tA = fc.querySelector('.diff-pane-table[data-side="a"]');
+        const tB = fc.querySelector('.diff-pane-table[data-side="b"]');
+        if (!tA || !tB) continue;
+        const firstRowA = tA.querySelector('.diff-row');
+        const hdrA = tA.querySelector('.hunk-hdr');
+        if (hdrA && firstRowA) {
+          if (hdrA.getBoundingClientRect().height < 20) return 'hunk header collapsed height: ' + hdrA.getBoundingClientRect().height;
+          if (hdrA.getBoundingClientRect().top > firstRowA.getBoundingClientRect().top + 1) return 'hunk header rendered below first code row!';
+        }
+        for (const ra of tA.querySelectorAll('.diff-row')) {
+          const seq = ra.getAttribute('data-seq');
+          const rb = tB.querySelector('.diff-row[data-seq="' + seq + '"]');
+          if (!rb) return 'missing paired row seq=' + seq;
+          if (Math.abs(ra.getBoundingClientRect().top - rb.getBoundingClientRect().top) > 2) {
+            return 'left/right row vertical misalignment at seq=' + seq + ': ' + ra.getBoundingClientRect().top + ' vs ' + rb.getBoundingClientRect().top;
+          }
+        }
+      }
+      for (const p of shortCard.querySelectorAll('.split-pane')) {
+        if (p.scrollWidth > p.clientWidth + 2) return 'short file pane overflows horizontally: ' + p.scrollWidth + ' > ' + p.clientWidth;
+      }
+      if (getComputedStyle(shortCard.querySelector('.h-scroll-hint')).display !== 'none') return 'short file should not show h-scroll-hint';
+
+      // CRITICAL UX: at scrollLeft=0, BOTH left (A) and right (B) code starts must be visible on screen simultaneously
+      const firstCodeA = paneA.querySelector('.diff-row[data-g] .code-flex').getBoundingClientRect();
+      const firstCodeB = paneB.querySelector('.diff-row[data-g] .code-flex').getBoundingClientRect();
+      const rectA = paneA.getBoundingClientRect(), rectB = paneB.getBoundingClientRect();
+      if (firstCodeA.left < rectA.left + 70 || firstCodeB.left < rectB.left + 70 || firstCodeA.left > rectA.right - 30 || firstCodeB.left > rectB.right - 30) {
+        return 'both code columns must start visible at scrollLeft=0: ' + JSON.stringify({ aL: firstCodeA.left, aR: rectA.right, bL: firstCodeB.left, bR: rectB.right });
+      }
+
+      // Linked proportional horizontal scrolling: scroll left pane -> right pane follows ratio
+      paneA.scrollLeft = Math.floor(overA * 0.5);
+      paneA.dispatchEvent(new Event('scroll'));
+      await sleep(60);
+      const ratioA = paneA.scrollLeft / overA;
+      const ratioB = paneB.scrollLeft / overB;
+      if (Math.abs(ratioA - ratioB) > 0.05) return 'linked horizontal scroll ratio mismatch: ' + ratioA + ' vs ' + ratioB;
+
+      // Sticky gutter stays at left edge on each pane after scrolling
+      const gA = paneA.querySelector('.split-gut-sticky').getBoundingClientRect();
+      const gB = paneB.querySelector('.split-gut-sticky').getBoundingClientRect();
+      if (Math.abs(gA.left - rectA.left) > 2 || Math.abs(gB.left - rectB.left) > 2) return 'sticky gutters drifted: ' + (gA.left - rectA.left) + ', ' + (gB.left - rectB.left);
+
+      // Uncheck linked scroll -> independent horizontal scrolling
+      state.syncHScroll = false;
+      const prevB = paneB.scrollLeft;
+      paneA.scrollLeft = 50;
+      paneA.dispatchEvent(new Event('scroll'));
+      await sleep(50);
+      if (Math.abs(paneB.scrollLeft - prevB) > 2) return 'independent mode: right pane still moved when linked=false';
+      state.syncHScroll = true;
+      document.getElementById('chkSyncHScroll').checked = true;
+
+      // renderFileCards preserves horizontal scrollLeft on both panes
+      const savedA = paneA.scrollLeft, savedB = paneB.scrollLeft;
+      renderFileCards();
+      await sleep(50);
+      const card2 = document.getElementById(wideCard.id);
+      const pA2 = card2.querySelector('.split-pane.pane-a'), pB2 = card2.querySelector('.split-pane.pane-b');
+      if (Math.abs(pA2.scrollLeft - savedA) > 3 || Math.abs(pB2.scrollLeft - savedB) > 3) return 'horizontal scroll positions lost on re-render: ' + pA2.scrollLeft + '/' + pB2.scrollLeft;
+
+      // Auto-wrap: no horizontal overflow on either pane, and rows aligned in height
+      document.getElementById('chkWrap').click();
+      await sleep(150);
+      const cardWrap = document.getElementById(wideCard.id);
+      for (const p of cardWrap.querySelectorAll('.split-pane')) {
+        if (p.scrollWidth > p.clientWidth + 3) return 'wrap-on pane still overflows: ' + p.scrollWidth + ' > ' + p.clientWidth;
+      }
+      const tWA = cardWrap.querySelector('.diff-pane-table[data-side="a"]');
+      const tWB = cardWrap.querySelector('.diff-pane-table[data-side="b"]');
+      let maxRowMismatch = 0;
+      for (let i = 0; i < Math.min(tWA.children.length, tWB.children.length); i++) {
+        if (tWA.children[i].style.display === 'none' && tWB.children[i].style.display === 'none') continue;
+        const d = Math.abs(tWA.children[i].getBoundingClientRect().height - tWB.children[i].getBoundingClientRect().height);
+        if (d > maxRowMismatch) maxRowMismatch = d;
+      }
+      if (maxRowMismatch > 2) return 'wrap-on left/right row heights misaligned: max diff=' + maxRowMismatch;
+      document.getElementById('chkWrap').click();
+      await sleep(100);
+
+      // Jump to diff with long common prefix on left and right: both sides must scroll horizontally to show their change word
+      const wideF = state.review.files.find(f => f.path.includes('wide_config_table.py'));
+      wideF.hunks = [
+        {
+          header: '@@ -5,1 +5,1 @@',
+          lines: [
+            { t: 'del', s: 'OLD_CFG = "' + 'a'.repeat(100) + '" + value("OLD_SIDE_TOKEN")', old: 5, spans: [[120, 133]] },
+            { t: 'add', s: 'NEW_CFG = "' + 'a'.repeat(100) + '" + value("NEW_SIDE_LONGER_TOKEN")', new: 5, spans: [[120, 141]] },
+          ]
+        }
+      ];
+      renderDetail();
+      await sleep(80);
+      const cardJ = document.getElementById('card-' + wideF.id);
+      const jA = cardJ.querySelector('.split-pane.pane-a'), jB = cardJ.querySelector('.split-pane.pane-b');
+      jA.scrollLeft = 0; jB.scrollLeft = 0;
+      state.diffTargets = collectDiffTargets();
+      const tIdx = state.diffTargets.findIndex(t => t.fid === wideF.id);
+      goToDiffTarget(tIdx, { notifyWrap: false });
+      await sleep(600);
+      const wordA = cardJ.querySelector('.split-pane.pane-a span.word-del').getBoundingClientRect();
+      const wordB = cardJ.querySelector('.split-pane.pane-b span.word-add').getBoundingClientRect();
+      const jRA = jA.getBoundingClientRect(), jRB = jB.getBoundingClientRect();
+      const visA = wordA.left >= jRA.left + 60 && wordA.right <= jRA.right + 2;
+      const visB = wordB.left >= jRB.left + 60 && wordB.right <= jRB.right + 2;
+      if (!visA || !visB) return 'jump did not reveal change words on both sides: ' + JSON.stringify({ visA, visB, aL: wordA.left, aR: wordA.right, bL: wordB.left, bR: wordB.right, jAR: jRA.right, jBR: jRB.right });
+      // Restore clean state from server forcibly so wideF.hunks stub does not linger in DOM
+      const freshR = (await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=1', 'GET')).review;
+      state.review = freshR;
+      state.lastDiffKey = null;
+      renderDetail();
+      await sleep(80);
+
+      return { ok: true, overA, overB, linkedRatioA: ratioA, linkedRatioB: ratioB, wrapMaxMismatch: maxRowMismatch, jumpA: wordA.left - jRA.left, jumpB: wordB.left - jRB.left };
+    })()`);
+    if (!hsCheck || !hsCheck.ok) throw new Error('horizontal scrolling checks failed: ' + JSON.stringify(hsCheck));
+
+    // Position scroll nicely on wide card for screenshot showing both panes with horizontal sliders
+    await cdp.eval(`(async () => {
+      await new Promise(r => setTimeout(r, 200));
+      const card = Array.from(document.querySelectorAll('.file-card')).find(c => c.querySelector('.fc-path') && c.querySelector('.fc-path').textContent.includes('wide_config_table.py'));
+      if (card) {
+        state.lastDiffKey = null;
+        const sp = card.querySelector('.split-panes');
+        if (sp) {
+          const a = sp.querySelector('.pane-a'), b = sp.querySelector('.pane-b');
+          a.scrollLeft = Math.floor((a.scrollWidth - a.clientWidth) * 0.16);
+          b.scrollLeft = Math.floor((b.scrollWidth - b.clientWidth) * 0.16);
+          state.lastDiffKey = null;
+          renderDiffNavigation();
+          goToDiffTarget(collectDiffTargets().findIndex(t => t.fid === (card.getAttribute('data-fid'))), { scroll: false, flash: false, notifyWrap: false });
+          a.scrollLeft = Math.floor((a.scrollWidth - a.clientWidth) * 0.16);
+          b.scrollLeft = Math.floor((b.scrollWidth - b.clientWidth) * 0.16);
+          syncSplitRowHeights(sp);
+        }
+        const main = document.getElementById('mainPane');
+        const tb = main.querySelector('.toolbar');
+        // Account for any other file above it by scrolling so wide card header is near top of main pane
+        const prevCard = card.previousElementSibling && card.previousElementSibling.classList.contains('file-card') ? card.previousElementSibling : null;
+        const targetTopEl = prevCard || card;
+        main.scrollTop = Math.max(0, targetTopEl.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop - (tb ? tb.offsetHeight : 80) - 4);
+      }
+      await new Promise(r => setTimeout(r, 200));
+    })()`);
+    await cleanDomForScreenshot();
+    await cdp.screenshot(path.join(shotsDir, '10_horizontal_scrolled_split.png'));
+    fs.copyFileSync(path.join(shotsDir, '10_horizontal_scrolled_split.png'), path.join(PROJ, 'docs', 'review_horizontal_scroll.png'));
+
+    // Inline horizontal scroll check on fresh page
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}` });
+    await sleep(1000);
+    const inlineHs = await cdp.eval(`(async () => {
+      state.view = 'inline'; renderDetail();
+      await new Promise(r => setTimeout(r, 80));
+      const card = Array.from(document.querySelectorAll('.file-card')).find(c => c.querySelector('.fc-path') && c.querySelector('.fc-path').textContent.includes('wide_config_table.py'));
+      const w = card.querySelector('.diff-wrap.inline-wrap');
+      w.scrollLeft = 320;
+      await new Promise(r => setTimeout(r, 60));
+      const wr = w.getBoundingClientRect();
+      const deltas = Array.from(w.querySelectorAll('.gut-sticky-1')).map(g => Math.abs(g.getBoundingClientRect().left - wr.left));
+      const maxDelta = Math.max(...deltas);
+      const res = { scrollLeft: w.scrollLeft, overflow: w.scrollWidth - w.clientWidth, gutDelta: maxDelta };
+      state.view = 'split'; renderDetail();
+      return res;
+    })()`);
+    if (inlineHs.scrollLeft < 200 || inlineHs.overflow < 200 || inlineHs.gutDelta > 2) {
+      throw new Error('inline horizontal scroll failed: ' + JSON.stringify(inlineHs));
+    }
+    console.log('  horizontal scrolling OK:', JSON.stringify(hsCheck), 'inline:', JSON.stringify(inlineHs));
+
     console.log('[3] Server dry-run via real button click...');
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}&fresh=${Date.now()}` });
+    await sleep(1200);
     const dryOk = await cdp.eval(`(async () => {
       document.getElementById('btnDryRun').click();
       for (let i=0; i<50; i++) {
@@ -529,9 +761,9 @@ async function main() {
         const el = document.querySelector('.check-ok');
         if (el && el.textContent.includes('预演通过')) return el.textContent;
       }
-      return null;
+      return 'NOT_PASSED: toasts=' + Array.from(document.querySelectorAll('.toast')).map(t => t.textContent).join(' | ') + ' checks=' + JSON.stringify(state.review && state.review.checks);
     })()`);
-    if (!dryOk) throw new Error('server dry-run did not pass in UI');
+    if (typeof dryOk !== 'string' || !dryOk.includes('预演通过')) throw new Error('server dry-run did not pass in UI: ' + dryOk);
     console.log('  dry-run OK:', dryOk);
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '04_after_dry_run.png'));

@@ -94,7 +94,7 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .layout.hide-left .sidebar-left, .layout.hide-right .sidebar-right { display: none; }
 .sidebar-left { background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 12px 10px 20px; }
 .sidebar-right { background: var(--panel); border-left: 1px solid var(--border); overflow-y: auto; padding: 16px 15px 28px; }
-.main { overflow-y: auto; padding: 0 20px 96px; scroll-behavior: smooth; position: relative; }
+.main { overflow-y: auto; overflow-x: hidden; padding: 0 20px 96px; scroll-behavior: smooth; position: relative; }
 .side-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; font-weight: 700; font-size: 0.88rem; color: var(--fg); }
 .side-head .count-pill { font-size: 0.76rem; font-weight: 600; color: var(--accent); background: var(--accent-bg); padding: 0 7px; border-radius: 999px; margin-left: 4px; }
 .side-sticky { position: sticky; top: -12px; z-index: 8; background: var(--panel); padding: 10px 0 8px; margin-top: -10px; border-bottom: 1px solid var(--border-light); margin-bottom: 8px; }
@@ -155,40 +155,65 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .prop-row { margin-bottom: 8px; padding: 6px 8px; border-radius: 6px; background: var(--panel); }
 .prop-old { color: var(--red); white-space: pre-wrap; word-break: break-all; }
 .prop-new { color: var(--green); white-space: pre-wrap; word-break: break-all; }
-.hunk-sep td { height: 6px; padding: 0 !important; background: var(--panel3); border-top: 1px solid var(--border-light); border-bottom: 1px solid var(--border-light); }
-.hunk-hdr { background: var(--hunk-bg); color: var(--hunk-fg); font-family: var(--font-family); font-size: calc(var(--font-size) * 0.86); padding: 4px 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-variant-numeric: tabular-nums; font-weight: 600; letter-spacing: 0.01em; }
-.hunk-hdr .hunk-label { opacity: 0.78; font-weight: 400; font-size: calc(var(--font-size) * 0.82); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.diff-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--font-family); font-size: var(--font-size); line-height: 1.62; font-variant-ligatures: none; font-variant-numeric: tabular-nums; }
-.diff-table col.c-gut { width: 52px; }
-.diff-table col.c-sign { width: 22px; }
-.diff-table td { padding: 0 10px; vertical-align: top; white-space: pre; overflow: hidden; text-overflow: clip; }
-.wrap-on .diff-table td { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
-.gut { color: var(--muted); text-align: right; user-select: none; background: var(--gut-bg); border-right: 1px solid var(--border-light); position: relative; font-size: calc(var(--font-size) * 0.88); padding: 0 7px !important; opacity: 0.85; }
+.hunk-sep { background: transparent; height: auto; min-height: 0 !important; border: 0; padding: 0; overflow: visible; margin: 0; }
+.hunk-sep + .diff-row { border-top: 1px solid var(--border-light); }
+.diff-row:not(.diff-start) { box-shadow: none; }
+.hunk-hdr { position: sticky; left: 0; width: 960px; box-sizing: border-box; background: var(--hunk-bg); color: var(--hunk-fg); font-family: var(--font-family); font-size: calc(var(--font-size) * 0.86); padding: 4px 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-variant-numeric: tabular-nums; font-weight: 600; letter-spacing: 0.01em; }
+.hunk-hdr .hunk-label { opacity: 0.78; font-weight: 400; font-size: calc(var(--font-size) * 0.82); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.diff-wrap { overflow-x: auto; overflow-y: hidden; position: relative; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }
+.diff-wrap:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent-border); }
+.wrap-on .diff-wrap { overflow-x: hidden; }
+.diff-wrap.is-scrollable-x:not(:hover) { scrollbar-color: rgba(128,138,155,0.42) var(--panel2); }
+.diff-table { font-family: var(--font-family); font-size: var(--font-size); line-height: 1.62; font-variant-ligatures: none; font-variant-numeric: tabular-nums; width: 100%; display: flex; flex-direction: column; }
+.drow { display: flex; align-items: stretch; flex: none; min-height: calc(var(--font-size) * 1.62); width: 100%; }
+.drow.hunk-sep { min-height: 0; display: block; }
+.dcell { flex: none; padding: 0 10px; white-space: pre; overflow: hidden; box-sizing: border-box; position: relative; min-width: 0; }
+.wrap-on .drow:not(.hunk-sep):not(.full-span-row) { width: 100% !important; }
+.wrap-on .dcell.code-flex { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; flex: 1 1 0 !important; width: 0 !important; }
+.wrap-on .dcell.code-flex-1 { flex: 1 1 0 !important; width: 0 !important; }
+.wrap-on .dcell.code-flex-2 { flex: 1.0001 1 0 !important; width: 0 !important; }
+.gut { color: var(--muted); text-align: right; user-select: none; background: var(--gut-bg); border-right: 1px solid var(--border-light); font-size: calc(var(--font-size) * 0.88); padding: 0 7px !important; }
+.gut-sticky { position: sticky; z-index: 5; background: var(--gut-bg); }
+.gut-sticky-1 { left: 0; }
+.gut-sticky-2 { left: 52px; }
+.sign-sticky { position: sticky; left: 104px; z-index: 4; box-shadow: 3px 0 6px rgba(15,23,42,0.06); border-right: 1px solid var(--border-light); }
+.split-gut-sticky { position: sticky; left: 0; z-index: 4; }
+.split-sign-sticky { position: sticky; left: 52px; z-index: 4; box-shadow: 3px 0 6px rgba(15,23,42,0.06); }
+.split-panes { display: flex; align-items: stretch; width: 100%; }
+.split-pane { flex: 1 1 50%; width: 50%; min-width: 0; }
+.split-pane.pane-a { border-right: 1px solid var(--border); }
+.split-panes .diff-table { width: 100%; }
+.split-panes .hunk-hdr { padding: 4px 10px; }
+.split-panes .hunk-hdr .hunk-label { display: none; }
+.pane-tag { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 5px; font-size: 0.74rem; font-weight: 700; font-family: var(--font-ui); }
+.pane-tag-a { background: var(--red-bg); color: var(--red); }
+.pane-tag-b { background: var(--green-bg); color: var(--green); }
+.code-cell-l { border-right: 1px solid var(--border); }
+.full-span-row { display: block; width: 100%; }
+.full-span-td { padding: 0 !important; overflow: visible; width: 100%; }
+.full-span-box { position: sticky; left: 0; width: 960px; margin: 5px 8px; box-sizing: border-box; }
+.comment-box-inline.full-span-box { width: 960px; margin: 0; border-left: none; box-shadow: inset 3px 0 0 var(--accent); padding: 10px 20px; }
 .gut:hover { opacity: 1; }
 .gut:hover .add-comment-btn { display: inline-flex; }
 .add-comment-btn { display: none; position: absolute; left: 3px; top: 3px; background: var(--accent); color: #fff; border: 0; border-radius: 4px; font-size: 12px; font-weight: 700; width: 16px; height: 17px; align-items: center; justify-content: center; line-height: 1; padding: 0; box-shadow: 0 1px 3px rgba(37,99,235,0.35); z-index: 2; }
-.sign { text-align: center; user-select: none; padding: 0 !important; width: 22px; color: var(--muted); font-weight: 600; }
-.diff-wrap { overflow-x: auto; }
-.diff-table td { min-width: 0; }
-td.ln-del { background: var(--red-bg); }
-td.ln-add { background: var(--green-bg); }
-td.sign-del { background: var(--red-bg) !important; color: var(--red); }
-td.sign-add { background: var(--green-bg) !important; color: var(--green); }
+.sign { text-align: center; user-select: none; padding: 0 !important; color: var(--muted); font-weight: 600; background: var(--gut-bg); }
+.ln-del { background: var(--red-bg); }
+.ln-add { background: var(--green-bg); }
+.sign-del { background: var(--red-bg) !important; color: var(--red); }
+.sign-add { background: var(--green-bg) !important; color: var(--green); }
 span.word-del { background: var(--red-word); border-radius: 3px; padding: 0 1px; margin: 0 -1px; box-shadow: inset 0 -1px 0 rgba(220,38,38,0.35); }
 span.word-add { background: var(--green-word); border-radius: 3px; padding: 0 1px; margin: 0 -1px; box-shadow: inset 0 -1px 0 rgba(21,128,61,0.32); }
 
 /* Active diff target highlight (frame around the change group) */
-tr.diff-current > td.gut:first-child { box-shadow: inset 3px 0 0 var(--accent); }
-tr.diff-current.diff-start > td { box-shadow: inset 0 2px 0 var(--accent); }
-tr.diff-current.diff-end > td { box-shadow: inset 0 -2px 0 var(--accent); }
-tr.diff-current.diff-start.diff-end > td { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
-tr.diff-current > td.gut:first-child { position: relative; }
-tr.diff-current.diff-start > td.gut:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 2px 0 var(--accent); }
-tr.diff-current.diff-end > td.gut:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 -2px 0 var(--accent); }
-tr.diff-current.diff-start.diff-end > td.gut:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
-tr.diff-flash > td:not(.gut) { animation: diffFlash 1.1s ease-out; }
+.diff-row.diff-current.diff-start > .dcell { box-shadow: inset 0 2px 0 var(--accent); }
+.diff-row.diff-current.diff-end > .dcell { box-shadow: inset 0 -2px 0 var(--accent); }
+.diff-row.diff-current.diff-start.diff-end > .dcell { box-shadow: inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
+.diff-row.diff-current.diff-start > .dcell.gut-sticky-1, .diff-row.diff-current.diff-start > .dcell.split-gut-sticky { box-shadow: inset 3px 0 0 var(--accent), inset 0 2px 0 var(--accent); }
+.diff-row.diff-current.diff-end > .dcell.gut-sticky-1, .diff-row.diff-current.diff-end > .dcell.split-gut-sticky { box-shadow: inset 3px 0 0 var(--accent), inset 0 -2px 0 var(--accent); }
+.diff-row.diff-current.diff-start.diff-end > .dcell.gut-sticky-1, .diff-row.diff-current.diff-start.diff-end > .dcell.split-gut-sticky { box-shadow: inset 3px 0 0 var(--accent), inset 0 2px 0 var(--accent), inset 0 -2px 0 var(--accent); }
+.diff-row.diff-flash > .dcell:not(.gut) { animation: diffFlash 1.1s ease-out; }
 @keyframes diffFlash { 0% { filter: brightness(0.94) saturate(1.5); } 100% { filter: none; } }
-[data-theme="dark"] tr.diff-flash > td:not(.gut) { animation-name: diffFlashDark; }
+[data-theme="dark"] .diff-row.diff-flash > .dcell:not(.gut) { animation-name: diffFlashDark; }
 @keyframes diffFlashDark { 0% { filter: brightness(1.55); } 100% { filter: none; } }
 
 .comment-box-inline { background: var(--panel2); padding: 10px 14px; border-left: 3px solid var(--accent); font-family: var(--font-ui); font-size: 0.9rem; }
@@ -279,6 +304,11 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
 ::-webkit-scrollbar-thumb { background: rgba(128,138,155,0.32); border-radius: 999px; border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(128,138,155,0.55); border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-track { background: transparent; }
+.diff-wrap::-webkit-scrollbar { height: 12px; width: 10px; }
+.diff-wrap::-webkit-scrollbar-thumb { background: rgba(110,125,150,0.45); border: 2px solid var(--panel); background-clip: padding-box; border-radius: 999px; }
+.diff-wrap::-webkit-scrollbar-thumb:hover { background: var(--accent); border: 2px solid var(--panel); background-clip: padding-box; }
+.diff-wrap::-webkit-scrollbar-track { background: var(--panel2); border-top: 1px solid var(--border-light); }
+.diff-wrap::-webkit-scrollbar-corner { background: var(--panel2); }
 
 @media (max-width: 1280px) {
   .layout { grid-template-columns: 236px minmax(0, 1fr) 280px; }
@@ -388,6 +418,7 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
         </div>
         <label class="chk"><input type="checkbox" id="chkWrap"> 自动换行</label>
         <label class="chk"><input type="checkbox" id="chkOnlyUnreviewed"> 只看未阅</label>
+        <label class="chk" id="lblSyncHScroll" title="并排视图下拖动任意一侧横向滑块，另一侧按比例同步滚动" style="display:none"><input type="checkbox" id="chkSyncHScroll" checked> 联动横滑</label>
         <span class="spacer"></span>
         <div class="diff-nav" role="group" aria-label="Diff 快速跳转">
           <button id="btnPrevDiff" title="上一处 diff (p、Shift+N 或 Alt+↑)" disabled>↑ 上一处 diff</button>
@@ -404,9 +435,10 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
           <span><kbd>j</kbd><kbd>k</kbd> 切文件</span>
           <span><kbd>s</kbd> 切视图</span>
           <span><kbd>t</kbd> 字体</span>
+          <span><kbd>←</kbd><kbd>→</kbd> 横滑代码</span>
         </div>
         <span style="flex:1"></span>
-        <span style="font-size:0.76rem">点行号左侧 <b>+</b> 写行内意见 · 也支持 <kbd>Alt+↑</kbd> / <kbd>Alt+↓</kbd> 跳转</span>
+        <span style="font-size:0.76rem">长行直接左右拖底部滑块（或 Shift+滚轮）· 点行号左侧 <b>+</b> 写意见</span>
       </div>
     </div>
     <div id="fileCards"><div class="empty-box">正在加载审阅内容…</div></div>
@@ -420,7 +452,7 @@ const state = {
   id: null, review: null, view: 'split', wrap: false, onlyUnreviewed: false,
   search: '', filter: 'all', collapsed: new Set(), editing: new Map(), dirtyEditor: new Set(),
   activeFileId: null, openCommentAt: null, dirtyForm: false, listFilter: '',
-  diffTargets: [], diffIndex: -1,
+  diffTargets: [], diffIndex: -1, syncHScroll: true,
 };
 const TOKEN = new URLSearchParams(location.search).get('k') || '';
 const isListPage = location.pathname === '/' || location.pathname === '/index.html';
@@ -537,6 +569,7 @@ function applyFontPrefs(save=true, syncInputValue=true) {
   root.style.fontSize = fontPrefs.size + 'px';
   root.style.fontFamily = currentFontStack();
   if (save) saveFontPrefs();
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { if (typeof syncDiffTableWidths === 'function') syncDiffTableWidths(); });
 
   const sizeInput = document.getElementById('fontSizeInput');
   const sizeRange = document.getElementById('fontSizeRange');
@@ -852,6 +885,8 @@ function renderDetail() {
   renderFileCards();
   renderSidePanel();
   syncExpandAllButton();
+  syncDiffTableWidths();
+  scheduleRowHeightSync();
 }
 
 function renderBanners() {
@@ -1004,14 +1039,279 @@ function pairSplitRows(flat) {
   return pairs;
 }
 
-function renderHunkHeader(h) {
-  const label = h.header.replace(/^@@.*?@@\s*/, '');
-  return `<tr class="hunk-sep"><td colspan="4"><div class="hunk-hdr" title="${esc(h.header)}"><span>${esc(h.header)}</span><span class="hunk-label">${esc(label)}</span></div></td></tr>`;
+// Pixel-accurate measurement via an offscreen DOM span styled with the exact table CSS font.
+// Avoids canvas ctx.font shorthand parsing quirks with quoted CJK font stacks.
+let _measureState = null;
+function getMeasureSpan() {
+  const key = (fontPrefs.size || 14) + '|' + currentFontStack();
+  if (!_measureState || _measureState.key !== key) {
+    const span = document.createElement('span');
+    span.style.cssText = 'position:absolute;left:-99999px;top:-99999px;visibility:hidden;pointer-events:none;white-space:pre;height:0;overflow:hidden;line-height:1;';
+    span.style.fontFamily = currentFontStack();
+    span.style.fontSize = (fontPrefs.size || 14) + 'px';
+    span.style.fontWeight = '400';
+    span.style.letterSpacing = 'normal';
+    span.style.fontVariantLigatures = 'none';
+    (document.body || document.documentElement).appendChild(span);
+    if (_measureState && _measureState.span && _measureState.span.parentNode) {
+      _measureState.span.parentNode.removeChild(_measureState.span);
+    }
+    _measureState = { key, span, cache: new Map() };
+  }
+  return _measureState;
+}
+function measureCodeLinePx(text) {
+  const ms = getMeasureSpan();
+  const s = String(text == null ? '' : text);
+  if (!s) return 0;
+  if (ms.cache.has(s)) return ms.cache.get(s);
+  ms.span.textContent = s;
+  const w = ms.span.getBoundingClientRect().width;
+  if (ms.cache.size > 4000) ms.cache.clear();
+  ms.cache.set(s, w);
+  return w;
 }
 
-function renderInlineDiff(f) {
+function computeDiffTableMetrics(f, availablePx) {
+  let maxAll = 0, maxL = 0, maxR = 0;
+  for (const h of (f.hunks || [])) {
+    for (const ln of (h.lines || [])) {
+      const w = measureCodeLinePx(ln.s) + (ln.no_eol ? 28 : 0);
+      if (w > maxAll) maxAll = w;
+      if (ln.t === 'del') { if (w > maxL) maxL = w; }
+      else if (ln.t === 'add') { if (w > maxR) maxR = w; }
+      else { if (w > maxL) maxL = w; if (w > maxR) maxR = w; }
+    }
+  }
+  const maxPx = 120000;
+  const pad = 28;
+  const avail = (availablePx && availablePx > 300) ? availablePx
+    : (document.getElementById('fileCards') ? document.getElementById('fileCards').clientWidth || 1000 : 1000);
+  const halfPanePx = Math.max(220, Math.floor(avail / 2) - 2);
+  const halfCodeW = Math.max(120, halfPanePx - 74);
+  const leftCodePx = Math.max(halfCodeW, Math.ceil(Math.min(maxL, maxPx)) + pad);
+  const rightCodePx = Math.max(halfCodeW, Math.ceil(Math.min(maxR, maxPx)) + pad);
+  const inlineCodePx = Math.max(Math.max(200, avail - 126), Math.ceil(Math.min(maxAll, maxPx)) + pad);
+  return {
+    inlineCodeWidth: inlineCodePx + 'px',
+    inlineTotalWidth: (126 + inlineCodePx) + 'px',
+    halfPanePx,
+    leftCodeWidth: leftCodePx + 'px',
+    rightCodeWidth: rightCodePx + 'px',
+    leftTotalWidth: (74 + leftCodePx) + 'px',
+    rightTotalWidth: (74 + rightCodePx) + 'px',
+  };
+}
+
+function syncDiffTableWidths() {
+  if (!state.review) return;
+  const avail = document.getElementById('fileCards') ? document.getElementById('fileCards').clientWidth || 1000 : 1000;
+  for (const card of document.querySelectorAll('#fileCards .file-card[data-fid]')) {
+    const fid = card.getAttribute('data-fid');
+    const f = state.review.files.find(x => String(x.id) === String(fid));
+    if (!f || !(f.hunks && f.hunks.length)) continue;
+    const m = computeDiffTableMetrics(f, avail);
+    if (state.view === 'split') {
+      const paneA = card.querySelector('.split-pane.pane-a');
+      const paneB = card.querySelector('.split-pane.pane-b');
+      if (!paneA || !paneB) continue;
+      const tA = paneA.querySelector('.diff-pane-table');
+      const tB = paneB.querySelector('.diff-pane-table');
+      tA.style.width = state.wrap ? '100%' : m.leftTotalWidth;
+      tB.style.width = state.wrap ? '100%' : m.rightTotalWidth;
+      const rowW_A = state.wrap ? '100%' : m.leftTotalWidth;
+      const rowW_B = state.wrap ? '100%' : m.rightTotalWidth;
+      const codeW_A = state.wrap ? '0px' : m.leftCodeWidth;
+      const codeW_B = state.wrap ? '0px' : m.rightCodeWidth;
+      tA.querySelectorAll('.drow.diff-row').forEach(r => { r.style.width = rowW_A; const c = r.querySelector('.code-flex'); if (c) c.style.width = codeW_A; });
+      tB.querySelectorAll('.drow.diff-row').forEach(r => { r.style.width = rowW_B; const c = r.querySelector('.code-flex'); if (c) c.style.width = codeW_B; });
+    } else {
+      const wrap = card.querySelector('.diff-wrap.inline-wrap');
+      if (!wrap) continue;
+      const table = wrap.querySelector('.diff-table');
+      if (!table) continue;
+      table.style.width = state.wrap ? '100%' : m.inlineTotalWidth;
+      table.querySelectorAll('.drow.diff-row').forEach(r => {
+        r.style.width = state.wrap ? '100%' : m.inlineTotalWidth;
+        const c = r.querySelector('.code-flex');
+        if (c) c.style.width = state.wrap ? '0px' : m.inlineCodeWidth;
+      });
+    }
+  }
+  document.querySelectorAll('#fileCards .split-panes').forEach(syncSplitRowHeights);
+  syncScrollableHints();
+}
+
+function openInlineCommentRow() {
+  const fid = state.openCommentAt.fid;
+  return `<div class="drow comment-input-tr full-span-row"><div class="full-span-td"><div class="comment-box-inline full-span-box"><div style="margin-bottom:4px;color:var(--muted);font-size:0.86rem">对 ${state.openCommentAt.side === 'new' ? '新版' : '旧版'} 第 ${esc(state.openCommentAt.line)} 行写意见：</div>
+    <textarea id="cmInput" placeholder="写下问题、建议或需要 Agent 修改的地方…（Ctrl+Enter 发表）" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();submitInlineComment('${esc(fid)}');}else if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeInlineComment();}"></textarea><div style="margin-top:6px;display:flex;gap:6px;justify-content:flex-end"><button class="btn btn-sm" onclick="closeInlineComment()">取消 (Esc)</button><button class="btn btn-sm btn-accent" onclick="submitInlineComment('${esc(fid)}')">发表评论 (Ctrl+Enter)</button></div></div></div></div>`;
+}
+
+function renderHunkHeader(h) {
+  const label = h.header.replace(/^@@.*?@@\s*/, '');
+  return `<div class="drow hunk-sep full-span-row"><div class="hunk-hdr" title="${esc(h.header)}"><span>${esc(h.header)}</span><span class="hunk-label">${esc(label)}</span></div></div>`;
+}
+
+function renderSplitDiff(f, metrics) {
+  if (!metrics) metrics = computeDiffTableMetrics(f);
+  const pairs = pairSplitRows(flattenDiff(f));
+  const wA = state.wrap ? '100%' : metrics.leftTotalWidth;
+  const wB = state.wrap ? '100%' : metrics.rightTotalWidth;
+  const cwA = state.wrap ? '0px' : metrics.leftCodeWidth;
+  const cwB = state.wrap ? '0px' : metrics.rightCodeWidth;
+
+  let lHtml = '', rHtml = '';
+  let grp = -1, inGrp = false, seq = 0;
+  for (const p of pairs) {
+    if (p.kind === 'hunk') {
+      const hSeq = seq++;
+      lHtml += '<div class="drow hunk-sep full-span-row" data-seq="' + hSeq + '">' + hunkHdrInner(p.h, 'a') + '</div>';
+      rHtml += '<div class="drow hunk-sep full-span-row" data-seq="' + hSeq + '">' + hunkHdrInner(p.h, 'b') + '</div>';
+      inGrp = false;
+      continue;
+    }
+    const { l, r } = p;
+    let lCls = '', lSCls = '', lSign = '', rCls = '', rSCls = '', rSign = '';
+    let lBody = '', rBody = '';
+    if (l) {
+      if (l.type === 'del') { lCls = 'ln-del'; lSCls = 'sign-del'; lSign = '-'; lBody = renderWordSpans(l.s, l.spans, 'word-del'); }
+      else { lBody = esc(l.s); }
+    }
+    if (r) {
+      if (r.type === 'add') { rCls = 'ln-add'; rSCls = 'sign-add'; rSign = '+'; rBody = renderWordSpans(r.s, r.spans, 'word-add'); }
+      else { rBody = esc(r.s); }
+    }
+    const lBtn = l && l.old ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','old',${l.old})" title="对这行写审阅意见">+</button>` : '';
+    const rBtn = r && r.new ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','new',${r.new})" title="对这行写审阅意见">+</button>` : '';
+    const isChange = (l && l.type === 'del') || (r && r.type === 'add');
+    if (isChange) { if (!inGrp) { grp++; inGrp = true; } } else inGrp = false;
+    const gAttr = isChange ? ' data-g="' + grp + '"' : '';
+    const clsRow = 'drow diff-row diff-tr ' + (isChange ? 'is-change' : '');
+    const rowSeq = seq++;
+    lHtml += '<div class="' + clsRow + '" data-side="a" data-seq="' + rowSeq + '"' + gAttr + ' style="width:' + wA + '">' +
+      '<div class="dcell gut split-gut-sticky" style="width:52px">' + (l && l.old ? l.old : '') + lBtn + '</div>' +
+      '<div class="dcell sign split-sign-sticky ' + lSCls + '" style="width:22px">' + lSign + '</div>' +
+      '<div class="dcell code-flex ' + lCls + '" style="width:' + cwA + '">' + lBody + (l && l.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
+    '</div>';
+    rHtml += '<div class="' + clsRow + '" data-side="b" data-seq="' + rowSeq + '"' + gAttr + ' style="width:' + wB + '">' +
+      '<div class="dcell gut split-gut-sticky" style="width:52px">' + (r && r.new ? r.new : '') + rBtn + '</div>' +
+      '<div class="dcell sign split-sign-sticky ' + rSCls + '" style="width:22px">' + rSign + '</div>' +
+      '<div class="dcell code-flex ' + rCls + '" style="width:' + cwB + '">' + rBody + (r && r.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
+    '</div>';
+
+    // Inline comment boxes + line comments anchored right under the row, paired by data-seq so lines never drift apart
+    const extraSeq = seq++;
+    lHtml += renderSplitExtraUnderRow(f, l, 'old', extraSeq);
+    rHtml += renderSplitExtraUnderRow(f, r, 'new', extraSeq);
+  }
+  const orphanA = renderOrphanSplitComments(f, 'old');
+  const orphanB = renderOrphanSplitComments(f, 'new');
+  lHtml += orphanA + '<div class="drow extra-pair-row" data-empty="1" data-seq="o"></div>'.repeat(orphanCount(f, 'old') < orphanCount(f, 'new') ? orphanCount(f, 'new') - orphanCount(f, 'old') : 0);
+  rHtml += orphanB + '<div class="drow extra-pair-row" data-empty="1" data-seq="o"></div>'.repeat(orphanCount(f, 'new') < orphanCount(f, 'old') ? orphanCount(f, 'old') - orphanCount(f, 'new') : 0);
+
+  return '<div class="split-panes diff-split">' +
+    '<div class="diff-wrap split-pane pane-a" data-fid="' + esc(f.id) + '" data-side="a" tabindex="0" title="左侧 A（基准）：拖动底部滑块横向滚动（默认两侧联动）；Shift+滚轮 或 悬停按 ←/→">' +
+      '<div class="diff-table diff-pane-table" data-side="a" style="width:' + wA + '">' + lHtml + '</div>' +
+    '</div>' +
+    '<div class="diff-wrap split-pane pane-b" data-fid="' + esc(f.id) + '" data-side="b" tabindex="0" title="右侧 B（对比）：拖动底部滑块横向滚动（默认两侧联动）；Shift+滚轮 或 悬停按 ←/→">' +
+      '<div class="diff-table diff-pane-table" data-side="b" style="width:' + wB + '">' + rHtml + '</div>' +
+    '</div>' +
+  '</div>';
+}
+
+function orphanCount(f, side) {
+  const lineSet = new Set();
+  (f.hunks || []).forEach(h => (h.lines || []).forEach(l => {
+    if (side === 'old' && l.old) lineSet.add(String(l.old));
+    if (side === 'new' && l.new) lineSet.add(String(l.new));
+  }));
+  return (f.comments || []).filter(c => (c.side || 'new') === side && !lineSet.has(String(c.line))).length;
+}
+
+function hunkHdrInner(h, sideKey) {
+  const tag = sideKey === 'a' ? 'A' : 'B';
+  const cls = sideKey === 'a' ? 'pane-tag-a' : 'pane-tag-b';
+  return '<div class="hunk-hdr" title="' + esc(h.header) + '"><span>' + esc(h.header) + '</span><span class="pane-tag ' + cls + '">' + tag + '</span></div>';
+}
+
+function renderSplitExtraUnderRow(f, ln, side, seq) {
+  if (!ln) return '<div class="drow extra-pair-row" data-seq="' + seq + '" data-empty="1" style="display:none"></div>';
+  const lineNo = side === 'new' ? ln.new : ln.old;
+  const cms = (f.comments || []).filter(c => (c.side || 'new') === side && lineNo && String(c.line) === String(lineNo));
+  const oc = state.openCommentAt;
+  const openHere = oc && oc.fid === f.id && oc.side === side && lineNo && String(oc.line) === String(lineNo);
+  if (!cms.length && !openHere) return '<div class="drow extra-pair-row" data-seq="' + seq + '" data-empty="1" style="display:none"></div>';
+  let inner = '';
+  for (const c of cms) {
+    const realIdx = (f.comments || []).indexOf(c);
+    inner += '<div class="cm-item full-span-box" style="margin-top:4px;margin-bottom:4px">' +
+      '<div style="min-width:0;word-break:break-word"><span class="cm-loc">💬 ' + (side === 'new' ? '新版' : '旧版') + ' L' + lineNo + '</span>' + esc(c.text) + ' <span style="color:var(--muted);font-size:0.8rem">— ' + esc(c.author || 'reviewer') + '</span></div>' +
+      '<button class="btn btn-sm btn-danger" style="flex-shrink:0" onclick="deleteComment(\'' + esc(f.id) + '\',' + realIdx + ')">删除</button></div>';
+  }
+  if (openHere) {
+    inner += '<div class="comment-box-inline full-span-box" style="margin-top:2px"><div style="margin-bottom:4px;color:var(--muted);font-size:0.86rem">对 ' + (side === 'new' ? '新版' : '旧版') + ' 第 ' + esc(lineNo) + ' 行写意见：</div>' +
+      '<textarea id="cmInput" placeholder="写下问题、建议或需要 Agent 修改的地方…（Ctrl+Enter 发表）" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key===\'Enter\'){event.preventDefault();submitInlineComment(\'' + esc(f.id) + '\');}else if(event.key===\'Escape\'){event.preventDefault();event.stopPropagation();closeInlineComment();}"></textarea>' +
+      '<div style="margin-top:6px;display:flex;gap:6px;justify-content:flex-end"><button class="btn btn-sm" onclick="closeInlineComment()">取消 (Esc)</button><button class="btn btn-sm btn-accent" onclick="submitInlineComment(\'' + esc(f.id) + '\')">发表评论 (Ctrl+Enter)</button></div></div>';
+  }
+  return '<div class="drow extra-pair-row" data-seq="' + seq + '" data-empty="0"><div class="full-span-td">' + inner + '</div></div>';
+}
+
+function renderOrphanSplitComments(f, side) {
+  const lineSet = new Set();
+  (f.hunks || []).forEach(h => (h.lines || []).forEach(l => {
+    if (side === 'old' && l.old) lineSet.add(String(l.old));
+    if (side === 'new' && l.new) lineSet.add(String(l.new));
+  }));
+  const orphans = (f.comments || []).map((c, idx) => ({ c, idx })).filter(({ c }) => (c.side || 'new') === side && !lineSet.has(String(c.line)));
+  if (!orphans.length) return '';
+  return orphans.map(({ c, idx }) => '<div class="drow extra-pair-row"><div class="full-span-td"><div class="cm-item full-span-box">' +
+    '<div style="min-width:0;word-break:break-word"><span class="cm-loc">💬 L' + esc(c.line) + '</span>' + esc(c.text) + '</div>' +
+    '<button class="btn btn-sm btn-danger" onclick="deleteComment(\'' + esc(f.id) + '\',' + idx + ')">删除</button></div></div></div>').join('');
+}
+
+function syncSplitRowHeights(container) {
+  const pairs = container ? [container] : Array.from(document.querySelectorAll('#fileCards .split-panes'));
+  for (const sp of pairs) {
+    const tA = sp.querySelector('.diff-pane-table[data-side="a"]');
+    const tB = sp.querySelector('.diff-pane-table[data-side="b"]');
+    if (!tA || !tB) continue;
+    const aRows = tA.children, bRows = tB.children;
+    const n = Math.min(aRows.length, bRows.length);
+    for (let i = 0; i < n; i++) {
+      const a = aRows[i], b = bRows[i];
+      const ea = a.getAttribute('data-empty') === '1';
+      const eb = b.getAttribute('data-empty') === '1';
+      a.style.height = ''; b.style.height = '';
+      a.style.minHeight = ''; b.style.minHeight = '';
+      if (ea && eb) { a.style.display = 'none'; b.style.display = 'none'; }
+      else if (ea) { a.style.display = 'block'; a.style.height = '0px'; a.style.overflow = 'hidden'; b.style.display = ''; }
+      else if (eb) { b.style.display = 'block'; b.style.height = '0px'; b.style.overflow = 'hidden'; a.style.display = ''; }
+      else { a.style.display = ''; b.style.display = ''; }
+    }
+    for (let i = 0; i < n; i++) {
+      const a = aRows[i], b = bRows[i];
+      const ea = a.getAttribute('data-empty') === '1';
+      const eb = b.getAttribute('data-empty') === '1';
+      if (ea && eb) continue;
+      const hA = ea ? 0 : a.scrollHeight || a.getBoundingClientRect().height;
+      const hB = eb ? 0 : b.scrollHeight || b.getBoundingClientRect().height;
+      const h = Math.ceil(Math.max(hA, hB));
+      if (h <= 0) continue;
+      if (ea) { a.style.minHeight = h + 'px'; a.style.height = h + 'px'; }
+      else a.style.minHeight = h + 'px';
+      if (eb) { b.style.minHeight = h + 'px'; b.style.height = h + 'px'; }
+      else b.style.minHeight = h + 'px';
+    }
+  }
+}
+
+function renderInlineDiff(f, metrics) {
+  if (!metrics) metrics = computeDiffTableMetrics(f);
   const flat = flattenDiff(f);
-  let html = '<table class="diff-table"><colgroup><col class="c-gut"><col class="c-gut"><col class="c-sign"><col style="width:auto"></colgroup>';
+  const w = state.wrap ? '100%' : metrics.inlineTotalWidth;
+  const cw = state.wrap ? '0px' : metrics.inlineCodeWidth;
+  let html = '<div class="diff-table diff-inline" style="width:' + w + '">';
   let grp = -1, inGrp = false;
   for (const row of flat) {
     if (row.type === 'hunk') { html += renderHunkHeader(row); inGrp = false; continue; }
@@ -1021,91 +1321,67 @@ function renderInlineDiff(f) {
     const sign = row.t === 'add' ? '+' : (row.t === 'del' ? '-' : ' ');
     const cls = row.t === 'add' ? 'ln-add' : (row.t === 'del' ? 'ln-del' : '');
     const scls = row.t === 'add' ? 'sign-add' : (row.t === 'del' ? 'sign-del' : '');
-    const spans = row.spans;
-    const wordCls = row.t === 'add' ? 'word-add' : 'word-del';
-    const body = row.t === 'ctx' ? esc(row.s) : renderWordSpans(row.s, spans, wordCls);
-    const key = `new:${row.new || 0}`;
-    const lineRef = row.new || row.old || 0;
-    const isChange = row.t !== 'ctx';
-    html += `<tr class="diff-tr ${isChange ? 'is-change' : ''}"${isChange ? ' data-g="' + grp + '"' : ''}>
-      <td class="gut">${o}${o ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','old',${row.old})" title="对这行写审阅意见">+</button>` : ''}</td>
-      <td class="gut">${n}${n ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','new',${row.new})" title="对这行写审阅意见">+</button>` : ''}</td>
-      <td class="sign ${scls}">${sign}</td>
-      <td class="${cls}">${body}${row.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : ''}</td>
-    </tr>`;
-    html += renderCommentsUnderLine(f, 'old', row.old, 4) + renderCommentsUnderLine(f, 'new', row.new, 4);
-    if (state.openCommentAt && state.openCommentAt.fid === f.id && ((state.openCommentAt.side === 'new' && String(row.new) === String(state.openCommentAt.line)) || (state.openCommentAt.side === 'old' && String(row.old) === String(state.openCommentAt.line)))) {
-      html += `<tr><td colspan="4" style="padding:0"><div class="comment-box-inline"><div style="margin-bottom:4px;color:var(--muted);font-size:12px">对 ${state.openCommentAt.side === 'new' ? '新版' : '旧版'} 第 ${esc(state.openCommentAt.line)} 行写意见：</div>
-        <textarea id="cmInput"></textarea><div style="margin-top:6px;display:flex;gap:6px;justify-content:flex-end"><button class="btn btn-sm" onclick="closeInlineComment()">取消</button><button class="btn btn-sm btn-accent" onclick="submitInlineComment('${esc(f.id)}')">发表评论</button></div></div></td></tr>`;
-    }
+    const body = row.t === 'ctx' ? esc(row.s) : renderWordSpans(row.s, row.spans, row.t === 'add' ? 'word-add' : 'word-del');
+    html += '<div class="drow diff-row diff-tr ' + (isChg ? 'is-change' : '') + '"' + (isChg ? ' data-g="' + grp + '"' : '') + ' style="width:' + w + '">' +
+      '<div class="dcell gut gut-sticky gut-sticky-1" style="width:52px">' + o + (o ? '<button class="add-comment-btn" onclick="openInlineComment(\'' + esc(f.id) + '\',\'old\',' + row.old + ')" title="对这行写审阅意见">+</button>' : '') + '</div>' +
+      '<div class="dcell gut gut-sticky gut-sticky-2" style="width:52px">' + n + (n ? '<button class="add-comment-btn" onclick="openInlineComment(\'' + esc(f.id) + '\',\'new\',' + row.new + ')" title="对这行写审阅意见">+</button>' : '') + '</div>' +
+      '<div class="dcell sign sign-sticky ' + scls + '" style="width:22px">' + sign + '</div>' +
+      '<div class="dcell code-flex ' + cls + '" style="width:' + cw + '">' + body + (row.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
+    '</div>';
+    html += renderInlineExtraRows(f, row);
   }
-  html += '</table>';
+  html += '</div>';
   return html;
 }
 
-function renderSplitDiff(f) {
-  const pairs = pairSplitRows(flattenDiff(f));
-  let html = '<table class="diff-table"><colgroup><col style="width:46px"><col style="width:16px"><col style="width:calc(50% - 62px)"><col style="width:46px"><col style="width:16px"><col style="width:calc(50% - 62px)"></colgroup>';
-  let grp = -1, inGrp = false;
-  for (const p of pairs) {
-    if (p.kind === 'hunk') {
-      html += `<tr class="hunk-sep"><td colspan="6"><div class="hunk-hdr" title="${esc(p.h.header)}"><span>${esc(p.h.header)}</span><span class="hunk-label">${esc(p.h.header.replace(/^@@.*?@@\s*/, ''))}</span></div></td></tr>`;
-      inGrp = false;
-      continue;
+function renderInlineExtraRows(f, row) {
+  const o = row.old || 0, n = row.new || 0;
+  let out = '';
+  for (const [side, lineNo] of [['old', o], ['new', n]]) {
+    if (!lineNo) continue;
+    const cms = (f.comments || []).filter(c => (c.side || 'new') === side && String(c.line) === String(lineNo));
+    for (const c of cms) {
+      const realIdx = (f.comments || []).indexOf(c);
+      out += '<div class="drow comment-item-tr full-span-row"><div class="full-span-td"><div class="cm-item full-span-box">' +
+        '<div style="min-width:0;word-break:break-word"><span class="cm-loc">💬 ' + (side === 'new' ? '新版' : '旧版') + ' L' + lineNo + '</span>' + esc(c.text) + ' <span style="color:var(--muted);font-size:0.8rem">— ' + esc(c.author || 'reviewer') + ' · ' + fmtTime(c.created_at) + '</span></div>' +
+        '<button class="btn btn-sm btn-danger" style="flex-shrink:0" onclick="deleteComment(\'' + esc(f.id) + '\',' + realIdx + ')">删除</button></div></div></div>';
     }
-    const { l, r } = p;
-    let lCls = '', lSCls = '', lSign = '', rCls = '', rSCls = '', rSign = '';
-    let lHtml = '', rHtml = '';
-    if (l) {
-      if (l.type === 'del') { lCls = 'ln-del'; lSCls = 'sign-del'; lSign = '-'; lHtml = renderWordSpans(l.s, l.spans, 'word-del'); }
-      else { lHtml = esc(l.s); lSign = ''; }
-    }
-    if (r) {
-      if (r.type === 'add') { rCls = 'ln-add'; rSCls = 'sign-add'; rSign = '+'; rHtml = renderWordSpans(r.s, r.spans, 'word-add'); }
-      else { rHtml = esc(r.s); rSign = ''; }
-    }
-    const lBtn = l && l.old ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','old',${l.old})">+</button>` : '';
-    const rBtn = r && r.new ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','new',${r.new})">+</button>` : '';
-    const isChange = (l && l.type === 'del') || (r && r.type === 'add');
-    if (isChange) { if (!inGrp) { grp++; inGrp = true; } } else inGrp = false;
-    html += `<tr class="diff-tr ${isChange ? 'is-change' : ''}"${isChange ? ' data-g="' + grp + '"' : ''}>
-      <td class="gut">${l && l.old ? l.old : ''}${lBtn}</td>
-      <td class="sign ${lSCls}">${lSign}</td>
-      <td class="${lCls}" style="border-right:1px solid var(--border)">${lHtml}</td>
-      <td class="gut">${r && r.new ? r.new : ''}${rBtn}</td>
-      <td class="sign ${rSCls}">${rSign}</td>
-      <td class="${rCls}">${rHtml}</td>
-    </tr>`;
-    if (l) html += renderCommentsUnderLine(f, 'old', l.old, 6);
-    if (r) html += renderCommentsUnderLine(f, 'new', r.new, 6);
-    if (state.openCommentAt && state.openCommentAt.fid === f.id) {
-      const oc = state.openCommentAt;
-      const matchL = l && ((oc.side === 'old' && String(l.old) === String(oc.line)) || (oc.side === 'new' && String(l.new || '') === String(oc.line) && !r));
-      const matchR = r && oc.side === 'new' && String(r.new) === String(oc.line);
-      if (matchL || matchR) {
-        html += `<tr><td colspan="6" style="padding:0"><div class="comment-box-inline"><div style="margin-bottom:4px;color:var(--muted);font-size:12px">对 ${oc.side === 'new' ? '新版' : '旧版'} 第 ${esc(oc.line)} 行写意见：</div>
-          <textarea id="cmInput" placeholder="写下问题、建议或需要 Agent 修改的地方…"></textarea><div style="margin-top:6px;display:flex;gap:6px;justify-content:flex-end"><button class="btn btn-sm" onclick="closeInlineComment()">取消</button><button class="btn btn-sm btn-accent" onclick="submitInlineComment('${esc(f.id)}')">发表评论</button></div></div></td></tr>`;
-      }
+    if (state.openCommentAt && state.openCommentAt.fid === f.id && state.openCommentAt.side === side && String(state.openCommentAt.line) === String(lineNo)) {
+      out += openInlineCommentRow();
     }
   }
-  html += '</table>';
-  return html;
+  return out;
 }
 
-function renderCommentsUnderLine(f, side, lineNo, colspan=6) {
-  if (!lineNo) return '';
-  const cms = (f.comments || []).filter(c => (c.side || 'new') === side && String(c.line) === String(lineNo));
-  if (!cms.length) return '';
-  return cms.map((c, idx) => {
-    const realIdx = (f.comments || []).indexOf(c);
-    return `<tr><td colspan="${colspan}" style="padding:0"><div class="cm-item">
-      <div><span class="cm-loc">💬 ${side === 'new' ? '新版' : '旧版'} L${lineNo}</span>${esc(c.text)} <span style="color:var(--muted);font-size:11px">— ${esc(c.author || 'reviewer')} · ${fmtTime(c.created_at)}</span></div>
-      <button class="btn btn-sm btn-danger" onclick="deleteComment('${esc(f.id)}',${realIdx})">删除</button>
-    </div></td></tr>`;
-  }).join('');
+function snapshotHorizontalScroll() {
+  const map = new Map();
+  document.querySelectorAll('#fileCards .file-card[data-fid]').forEach(card => {
+    const fid = card.getAttribute('data-fid');
+    card.querySelectorAll('.diff-wrap').forEach((w, idx) => {
+      const key = fid + ':' + (w.dataset.side || ('idx' + idx));
+      if (w.scrollLeft) map.set(key, w.scrollLeft);
+    });
+  });
+  return map;
+}
+function restoreHorizontalScroll(map) {
+  if (!map || !map.size) return;
+  state._hScrollGuardUntil = performance.now() + 150;
+  document.querySelectorAll('#fileCards .file-card[data-fid]').forEach(card => {
+    const fid = card.getAttribute('data-fid');
+    card.querySelectorAll('.diff-wrap').forEach((w, idx) => {
+      const key = fid + ':' + (w.dataset.side || ('idx' + idx));
+      const v = map.get(key);
+      if (v) { w._expectedScrollLeft = v; w.scrollLeft = v; }
+    });
+  });
+  setTimeout(() => {
+    document.querySelectorAll('#fileCards .diff-wrap').forEach(w => { w._expectedScrollLeft = null; });
+  }, 160);
 }
 
 function renderFileCards() {
+  const prevHScroll = snapshotHorizontalScroll();
   const r = state.review;
   const files = visibleFiles();
   const readonly = isReadonlyReview(r);
@@ -1143,9 +1419,15 @@ function renderFileCards() {
           </div>
           <textarea class="editor-area" id="editor-${esc(f.id)}" spellcheck="false" oninput="onEditorInput('${esc(f.id)}')">${esc(editing)}</textarea>`;
       } else {
-        contentHtml = (f.hunks && f.hunks.length)
-          ? (state.view === 'split' ? renderSplitDiff(f) : renderInlineDiff(f))
-          : (f.prop_changes && f.prop_changes.length ? (f.comment ? `<div style="padding:8px 14px;color:var(--muted);font-size:12px">${esc(f.comment)}</div>` : '') : `<div class="empty-box" style="padding:20px">文本内容未变化</div>`);
+        if (f.hunks && f.hunks.length) {
+          const metrics = computeDiffTableMetrics(f);
+          const inner = state.view === 'split' ? renderSplitDiff(f, metrics) : renderInlineDiff(f, metrics);
+          contentHtml = (state.view === 'split')
+            ? inner
+            : `<div class="diff-wrap inline-wrap" data-fid="${esc(f.id)}" tabindex="0" title="左右拖动底部横向滑块查看长行（也支持 Shift+滚轮、鼠标悬停后按 ←/→）">${inner}</div>`;
+        } else {
+          contentHtml = (f.prop_changes && f.prop_changes.length) ? (f.comment ? `<div style="padding:8px 14px;color:var(--muted);font-size:12px">${esc(f.comment)}</div>` : '') : `<div class="empty-box" style="padding:20px">文本内容未变化</div>`;
+        }
       }
       const orphanHtml = orphanCms.length ? `<div style="padding:8px 14px;border-top:1px solid var(--border-light);background:var(--panel2)">${orphanCms.map(({c, idx}) => `<div class="cm-item"><div><span class="cm-loc">💬 ${c.side === 'old' ? '旧版' : '新版'} L${c.line}</span>${esc(c.text)}</div><button class="btn btn-sm btn-danger" onclick="deleteComment('${esc(f.id)}',${idx})">删除</button></div>`).join('')}</div>` : '';
       body = propsHtml + `<div class="${state.wrap ? 'wrap-on' : ''}">${contentHtml}${orphanHtml}</div>`;
@@ -1158,6 +1440,7 @@ function renderFileCards() {
         ${changeTag(f.change, f.conflicted)}
         <div style="min-width:0;flex:1"><div class="fc-path">${esc(f.path)}</div>${f.url ? `<div class="fc-url">${esc(f.url)}</div>` : ''}</div>
         ${changeBlocks ? `<button class="diff-chip" onclick="jumpToFileDiff('${esc(f.id)}')" title="跳到本文件第 1 处 diff（共 ${changeBlocks} 处）">◈ ${changeBlocks} 处 diff</button>` : ''}
+        <span class="h-scroll-hint" style="display:none;align-items:center;gap:4px;font-size:0.74rem;color:var(--muted);background:var(--panel3);padding:2px 8px;border-radius:999px;cursor:pointer;user-select:none;white-space:nowrap" onclick="scrollFileWrapStep('${esc(f.id)}')" title="存在超宽代码行：底部有横向滑块；点击向右翻一屏，Shift+点击向左翻">⇄ 可横滑</span>
         ${f.is_dir || f.change === 'props' ? '' : `<span style="font-size:0.76rem;color:var(--muted);white-space:nowrap">base r${f.base_rev || '-'}</span>`}
         ${f.change === 'props' ? '' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
         ${f.conflicted ? '<span class="badge b-conflict">有冲突</span>' : ''}
@@ -1177,7 +1460,145 @@ function renderFileCards() {
     </div>`;
   }).join('');
   document.getElementById('fileCards').innerHTML = html;
+  restoreHorizontalScroll(prevHScroll);
+  syncScrollableHints();
   renderDiffNavigation();
+  scheduleRowHeightSync();
+}
+
+let _rowHeightSyncRaf = null;
+function scheduleRowHeightSync() {
+  if (_rowHeightSyncRaf) cancelAnimationFrame(_rowHeightSyncRaf);
+  _rowHeightSyncRaf = requestAnimationFrame(() => {
+    _rowHeightSyncRaf = null;
+    if (state.view === 'split') syncSplitRowHeights(null);
+  });
+}
+
+function syncScrollableHints() {
+  document.querySelectorAll('#fileCards .file-card[data-fid]').forEach(card => {
+    let anyScrollable = false;
+    card.querySelectorAll('.diff-wrap').forEach(w => {
+      const scrollable = w.scrollWidth > w.clientWidth + 2 && !state.wrap;
+      w.classList.toggle('is-scrollable-x', scrollable);
+      if (scrollable) anyScrollable = true;
+      const cw = w.clientWidth || 960;
+      w.querySelectorAll('.hunk-hdr').forEach(h => { h.style.width = cw + 'px'; });
+      w.querySelectorAll('.full-span-box').forEach(box => {
+        if (box.classList.contains('comment-box-inline')) box.style.width = cw + 'px';
+        else box.style.width = Math.max(120, cw - 16) + 'px';
+      });
+    });
+    const badge = card.querySelector('.h-scroll-hint');
+    if (badge) badge.style.display = anyScrollable ? 'inline-flex' : 'none';
+  });
+  updateSyncHScrollLabel();
+}
+
+function updateSyncHScrollLabel() {
+  const lbl = document.getElementById('lblSyncHScroll');
+  const chk = document.getElementById('chkSyncHScroll');
+  if (!lbl || !chk) return;
+  const isSplit = state.view === 'split' && !isListPage;
+  lbl.style.display = isSplit ? 'inline-flex' : 'none';
+  chk.checked = state.syncHScroll !== false;
+}
+
+function scrollFileWrapStep(fid) {
+  const card = document.getElementById('card-' + fid);
+  if (!card) return;
+  const wraps = Array.from(card.querySelectorAll('.diff-wrap'));
+  const w = wraps.find(x => x.scrollWidth > x.clientWidth + 2) || wraps[0];
+  if (!w) return;
+  const step = Math.max(200, Math.floor(w.clientWidth * 0.8));
+  const nearEnd = w.scrollLeft + w.clientWidth >= w.scrollWidth - 8;
+  animateHorizontalScroll(w, nearEnd ? 0 : Math.min(w.scrollWidth, w.scrollLeft + step), 180);
+}
+
+function animateHorizontalScroll(wrap, targetLeft, duration=200) {
+  if (!wrap) return;
+  if (wrap._hAnimId) cancelAnimationFrame(wrap._hAnimId);
+  const maxLeft = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+  const goal = Math.max(0, Math.min(maxLeft, targetLeft));
+  const start = wrap.scrollLeft;
+  const dist = goal - start;
+  if (Math.abs(dist) < 1 || duration <= 0) { wrap.scrollLeft = goal; wrap._hAnimId = null; return; }
+  const t0 = performance.now();
+  const stepFn = (now) => {
+    const p = Math.min(1, (now - t0) / duration);
+    const ease = 1 - Math.pow(1 - p, 3);
+    wrap.scrollLeft = start + dist * ease;
+    if (p < 1) wrap._hAnimId = requestAnimationFrame(stepFn);
+    else { wrap._hAnimId = null; wrap.scrollLeft = goal; }
+  };
+  wrap._hAnimId = requestAnimationFrame(stepFn);
+}
+
+function ensureVisibleHorizontally(tr) {
+  if (!tr || state.wrap) return;
+  if (state.view === 'split') {
+    // Handle all split rows belonging to same diff group (left and right panes separately)
+    const groupIdx = tr.getAttribute('data-g');
+    const card = tr.closest('.file-card');
+    const scope = card || document;
+    const allGroupRows = groupIdx !== null ? scope.querySelectorAll('.diff-row[data-g="' + groupIdx + '"]') : [tr];
+    const byPane = new Map();
+    allGroupRows.forEach(r => {
+      const pane = r.closest('.split-pane');
+      if (!pane) return;
+      if (!byPane.has(pane)) byPane.set(pane, []);
+      byPane.get(pane).push(r);
+    });
+    for (const [pane, rows] of byPane.entries()) ensurePaneRowsVisibleHorizontally(pane, rows, 74);
+    return;
+  }
+  const pane = tr.closest('.diff-wrap');
+  if (pane) ensurePaneRowsVisibleHorizontally(pane, [tr], 126);
+}
+
+function ensurePaneRowsVisibleHorizontally(pane, rows, stickyW) {
+  if (!pane || pane.scrollWidth <= pane.clientWidth + 2 || state.wrap) return;
+  const wrapRect = pane.getBoundingClientRect();
+  const curSl = pane.scrollLeft;
+  const toContentX = (el) => {
+    const r = el.getBoundingClientRect();
+    return { left: r.left - wrapRect.left + curSl, right: r.right - wrapRect.left + curSl };
+  };
+  const leftBound = stickyW + 24;
+  const rightBound = pane.clientWidth - 24;
+  let allRefs = [], wordRefs = [];
+  for (const r of rows) {
+    const words = Array.from(r.querySelectorAll('span.word-del, span.word-add'));
+    const codeCells = Array.from(r.querySelectorAll('.code-flex'));
+    allRefs.push(...codeCells.map(toContentX));
+    if (words.length) wordRefs.push(...words.map(toContentX));
+  }
+  const refs = wordRefs.length ? wordRefs : allRefs;
+  if (!refs.length) return;
+  const visibleNow = refs.some(p => p.right > leftBound + 4 && p.left < rightBound - 4);
+  if (visibleNow) return; // Already visible: do not disturb user's horizontal position!
+  const p0 = refs[0];
+  animateHorizontalScroll(pane, Math.max(0, p0.left - leftBound), 200);
+}
+
+function scrollActiveDiffWrapBy(deltaPx) {
+  if (!state.review || state.wrap) return false;
+  let wrap = state._hoverWrap && document.contains(state._hoverWrap) ? state._hoverWrap : null;
+  if (!wrap) {
+    const tr = document.querySelector('#fileCards .diff-row.diff-current');
+    if (tr) wrap = tr.closest('.diff-wrap');
+  }
+  if (!wrap) {
+    const pane = document.getElementById('mainPane');
+    const pr = pane.getBoundingClientRect();
+    for (const w of document.querySelectorAll('#fileCards .diff-wrap')) {
+      const r = w.getBoundingClientRect();
+      if (r.bottom > pr.top + 120 && r.top < pr.bottom - 40) { wrap = w; break; }
+    }
+  }
+  if (!wrap || wrap.scrollWidth <= wrap.clientWidth + 2) return false;
+  animateHorizontalScroll(wrap, wrap.scrollLeft + deltaPx, 160);
+  return true;
 }
 
 function toggleCollapse(fid) {
@@ -1222,11 +1643,11 @@ function collectDiffTargets() {
 function getTargetRows(t) {
   const card = document.getElementById('card-' + t.fid);
   if (!card) return [];
-  return Array.from(card.querySelectorAll('tr[data-g="' + t.groupIdx + '"]'));
+  return Array.from(card.querySelectorAll('.diff-row[data-g="' + t.groupIdx + '"]'));
 }
 
 function clearDiffHighlight() {
-  document.querySelectorAll('#fileCards tr.diff-current').forEach(tr => {
+  document.querySelectorAll('#fileCards .diff-row.diff-current').forEach(tr => {
     tr.classList.remove('diff-current', 'diff-start', 'diff-end', 'diff-flash');
   });
 }
@@ -1235,15 +1656,23 @@ function paintDiffTarget(t, flash=false) {
   clearDiffHighlight();
   if (!t) return;
   const rows = getTargetRows(t);
-  rows.forEach((tr, i) => {
-    tr.classList.add('diff-current');
-    if (i === 0) tr.classList.add('diff-start');
-    if (i === rows.length - 1) tr.classList.add('diff-end');
-  });
-  if (flash && rows.length) {
-    void rows[0].offsetWidth;
-    rows.forEach(tr => tr.classList.add('diff-flash'));
-    setTimeout(() => { rows.forEach(tr => tr.classList.remove('diff-flash')); }, 1200);
+  const groupsByContainer = new Map();
+  for (const r of rows) {
+    const box = r.closest('.split-pane') || r.parentElement || document;
+    if (!groupsByContainer.has(box)) groupsByContainer.set(box, []);
+    groupsByContainer.get(box).push(r);
+  }
+  for (const grpRows of groupsByContainer.values()) {
+    grpRows.forEach((tr, i) => {
+      tr.classList.add('diff-current');
+      if (i === 0) tr.classList.add('diff-start');
+      if (i === grpRows.length - 1) tr.classList.add('diff-end');
+    });
+    if (flash) {
+      void grpRows[0].offsetWidth;
+      grpRows.forEach(tr => tr.classList.add('diff-flash'));
+      setTimeout(() => { grpRows.forEach(tr => tr.classList.remove('diff-flash')); }, 1200);
+    }
   }
 }
 
@@ -1341,6 +1770,14 @@ function goToDiffTarget(index, opts={}) {
   if (scroll) {
     const rows = getTargetRows(target);
     scrollMainToElement(rows[0] || document.getElementById('card-' + target.fid));
+    const expectedKey = target.key;
+    if (window._hJumpTimer) clearTimeout(window._hJumpTimer);
+    window._hJumpTimer = setTimeout(() => {
+      window._hJumpTimer = null;
+      if (state.lastDiffKey !== expectedKey) return;
+      const nowRows = getTargetRows(target);
+      if (nowRows.length) ensureVisibleHorizontally(nowRows[0]);
+    }, 40);
   }
   updateDiffNavUI();
 
@@ -1838,6 +2275,7 @@ document.getElementById('btnTheme').onclick = () => {
   try { t = localStorage.getItem('svnAgentTheme') || 'light'; } catch (_) {}
   document.documentElement.setAttribute('data-theme', t);
   try { state.wrap = localStorage.getItem('svnAgentWrap') === '1'; } catch (_) {}
+  try { state.syncHScroll = localStorage.getItem('svnAgentSyncHScroll') !== '0'; } catch (_) {}
 })();
 initFontControls();
 
@@ -1848,6 +2286,13 @@ document.getElementById('viewSeg').onclick = (e) => {
   if (b) { state.view = b.dataset.v; try { localStorage.setItem('svnAgentView', state.view); } catch (_) {} renderDetail(); }
 };
 try { state.view = localStorage.getItem('svnAgentView') || 'split'; } catch (_) {}
+const chkSyncEl = document.getElementById('chkSyncHScroll');
+if (chkSyncEl) chkSyncEl.onchange = (e) => {
+  state.syncHScroll = e.target.checked;
+  state._hScrollGuardUntil = performance.now() + 120;
+  try { localStorage.setItem('svnAgentSyncHScroll', state.syncHScroll ? '1' : '0'); } catch (_) {}
+  if (state.syncHScroll && state.view === 'split') alignSplitPanesOnce();
+};
 document.getElementById('chkWrap').onchange = (e) => {
   state.wrap = e.target.checked;
   try { localStorage.setItem('svnAgentWrap', state.wrap ? '1' : '0'); } catch (_) {}
@@ -1924,6 +2369,70 @@ document.addEventListener('keydown', (e) => {
   else if (key === 's' || key === 'S') { e.preventDefault(); state.view = state.view === 'split' ? 'inline' : 'split'; renderDetail(); }
   else if (key === 't' || key === 'T') { e.preventDefault(); toggleFontPopover(); }
   else if (key === '/') { e.preventDefault(); const inp = document.getElementById('fileSearch'); if (inp) inp.focus(); }
+  else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const step = (e.shiftKey ? 480 : 160) * (key === 'ArrowLeft' ? -1 : 1);
+    if (scrollActiveDiffWrapBy(step)) e.preventDefault();
+  }
+});
+document.getElementById('fileCards').addEventListener('mouseover', (e) => {
+  const w = e.target && e.target.closest ? e.target.closest('.diff-wrap') : null;
+  if (w) state._hoverWrap = w;
+});
+document.getElementById('fileCards').addEventListener('wheel', (e) => {
+  if (!e.shiftKey || !e.deltaY) return;
+  const w = e.target && e.target.closest ? e.target.closest('.diff-wrap') : null;
+  if (!w || w.scrollWidth <= w.clientWidth + 2 || state.wrap) return;
+  e.preventDefault();
+  w.scrollLeft += e.deltaY;
+}, { passive: false });
+
+// Linked horizontal scroll between left and right split panes (proportional, echo-safe)
+document.getElementById('fileCards').addEventListener('scroll', (e) => {
+  const pane = e.target;
+  if (!pane || !pane.classList || !pane.classList.contains('split-pane')) return;
+  if (performance.now() < (state._hScrollGuardUntil || 0)) return;
+  if (pane._expectedScrollLeft !== undefined && pane._expectedScrollLeft !== null) {
+    if (Math.abs(pane.scrollLeft - pane._expectedScrollLeft) <= 2.5) { pane._expectedScrollLeft = null; return; }
+    pane._expectedScrollLeft = null;
+  }
+  if (state.syncHScroll === false || state.wrap || state.view !== 'split') return;
+  const sp = pane.parentElement;
+  if (!sp || !sp.classList.contains('split-panes')) return;
+  const other = pane.classList.contains('pane-a') ? sp.querySelector('.split-pane.pane-b') : sp.querySelector('.split-pane.pane-a');
+  if (!other) return;
+  const maxSrc = Math.max(1, pane.scrollWidth - pane.clientWidth);
+  const maxDst = Math.max(0, other.scrollWidth - other.clientWidth);
+  const ratio = pane.scrollLeft / maxSrc;
+  const targetLeft = maxDst * ratio;
+  if (Math.abs(other.scrollLeft - targetLeft) < 1.5) return;
+  other._expectedScrollLeft = targetLeft;
+  other.scrollLeft = targetLeft;
+  clearTimeout(other._suppressTimer);
+  other._suppressTimer = setTimeout(() => { other._expectedScrollLeft = null; }, 80);
+}, { passive: true, capture: true });
+
+function alignSplitPanesOnce() {
+  document.querySelectorAll('#fileCards .split-panes').forEach(sp => {
+    const a = sp.querySelector('.split-pane.pane-a');
+    const b = sp.querySelector('.split-pane.pane-b');
+    if (!a || !b) return;
+    const maxA = Math.max(0, a.scrollWidth - a.clientWidth);
+    const maxB = Math.max(0, b.scrollWidth - b.clientWidth);
+    const ratio = maxB > 2 ? b.scrollLeft / maxB : 0;
+    a._expectedScrollLeft = maxA * ratio;
+    a.scrollLeft = maxA * ratio;
+  });
+}
+
+// Wrap split diff row sync on scroll for perf-safe scrollbar width read
+document.addEventListener('mouseover', (e) => {
+  const pane = e.target && e.target.closest ? e.target.closest('.diff-wrap') : null;
+  if (pane) state._hoverWrap = pane;
+});
+let _resizeTimer = null;
+window.addEventListener('resize', () => {
+  if (_resizeTimer) clearTimeout(_resizeTimer);
+  _resizeTimer = setTimeout(() => { syncDiffTableWidths(); }, 120);
 });
 document.getElementById('modalMask').addEventListener('click', (e) => { if (e.target.id === 'modalMask') closeModal(); });
 
@@ -1939,7 +2448,7 @@ function syncFromViewportNow() {
   const ys = [];
   for (let i = 0; i < targets.length; i++) {
     const card = document.getElementById('card-' + targets[i].fid);
-    const row = card && card.querySelector('tr[data-g="' + targets[i].groupIdx + '"]');
+    const row = card && card.querySelector('.diff-row[data-g="' + targets[i].groupIdx + '"]');
     if (!row) { ys.push(null); continue; }
     ys.push(row.getBoundingClientRect().top);
   }
