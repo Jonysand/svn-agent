@@ -28,10 +28,17 @@ fn resolve_op_url(repo_root: &str, base_url: &str, raw: &str) -> String {
 }
 
 fn get_remote_file(engine: &SvnEngine, url: &str) -> Option<(Vec<u8>, i64)> {
-    let repo_rel = engine.rel_to_repo(url).1;
-    match engine.with_read_session_pub("", |s| s.get_file(&repo_rel, -1)) {
+    let full_url = engine.normalize_url(url);
+    let remote_crev = engine
+        .with_read_session_pub(&full_url, |s| s.stat(&full_url, -1))
+        .ok()
+        .filter(|v| v.get("exists").and_then(|b| b.as_bool()).unwrap_or(false))
+        .and_then(|v| v.get("created_rev").and_then(|x| x.as_i64()));
+    match engine.with_read_session_pub(&full_url, |s| s.get_file(&full_url, -1)) {
         Ok((bytes, meta)) => {
-            let crev = meta.get("committed_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let crev = remote_crev
+                .or_else(|| meta.get("committed_rev").and_then(|v| v.as_i64()))
+                .unwrap_or(-1);
             Some((bytes, crev))
         }
         Err(_) => None,
@@ -39,8 +46,8 @@ fn get_remote_file(engine: &SvnEngine, url: &str) -> Option<(Vec<u8>, i64)> {
 }
 
 fn get_remote_info(engine: &SvnEngine, url: &str) -> Option<Value> {
-    let repo_rel = engine.rel_to_repo(url).1;
-    let st = engine.with_read_session_pub("", |s| s.stat(&repo_rel, -1)).ok()?;
+    let full_url = engine.normalize_url(url);
+    let st = engine.with_read_session_pub(&full_url, |s| s.stat(&full_url, -1)).ok()?;
     if st.get("exists").and_then(|v| v.as_bool()).unwrap_or(false) {
         Some(st)
     } else {
@@ -513,13 +520,57 @@ pub fn build_from_merge(store: &ReviewStore, args: &Value) -> Result<Value, Stri
     }
 
     let mut files_map: BTreeMap<String, FileDraft> = BTreeMap::new();
+    // Collect all items that need a remote base fetch (including conflict items) and fetch them in parallel.
+    let mut base_fetch_urls: Vec<String> = Vec::new();
+    if let Some(arr) = res.get("changed_files").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(u) = item.get("url").and_then(|v| v.as_str()) {
+                if !base_fetch_urls.contains(&u.to_string()) {
+                    base_fetch_urls.push(u.to_string());
+                }
+            }
+        }
+    }
+    if let Some(arr) = res.get("conflict_details").and_then(|v| v.as_array()) {
+        for c in arr {
+            if let Some(rel) = c.get("path").and_then(|v| v.as_str()) {
+                let u = format!("{}/{}", dst_url, rel);
+                if !base_fetch_urls.contains(&u) {
+                    base_fetch_urls.push(u);
+                }
+            }
+        }
+    }
+    let mut base_map: HashMap<String, Option<(Vec<u8>, i64)>> = HashMap::new();
+    for chunk in base_fetch_urls.chunks(16) {
+        let got: Vec<(String, Option<(Vec<u8>, i64)>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|u| {
+                    let uu = u.clone();
+                    scope.spawn(move || {
+                        let st = get_remote_info(engine, &uu);
+                        let crev = st.as_ref().and_then(|s| s.get("created_rev")).and_then(|x| x.as_i64()).unwrap_or(-1);
+                        let b = get_remote_file(engine, &uu).map(|x| x.0);
+                        let exists = st.and_then(|s| s.get("exists").and_then(|x| x.as_bool())).unwrap_or(false);
+                        (uu, if exists { Some((b.unwrap_or_default(), crev)) } else { None })
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (u, v) in got {
+            base_map.insert(u, v);
+        }
+    }
+
     if let Some(arr) = res.get("changed_files").and_then(|v| v.as_array()) {
         for item in arr {
             let rel = item.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let change = item.get("change").and_then(|v| v.as_str()).unwrap_or("modified_or_added");
-            let old_bytes = get_remote_file(engine, &url).map(|(b, _)| b);
-            let repo_rel = engine.rel_to_repo(&url).1;
+            let change = item.get("change").and_then(|v| v.as_str()).unwrap_or("modified");
+            let base_pair = base_map.get(&url).cloned().flatten();
+            let old_bytes = base_pair.as_ref().map(|x| x.0.clone());
             let new_bytes = if change == "deleted" {
                 None
             } else if let Some(ov) = overrides.get(&rel) {
@@ -527,11 +578,18 @@ pub fn build_from_merge(store: &ReviewStore, args: &Value) -> Result<Value, Stri
             } else if let Some(b64) = item.get("new_content_base64").and_then(|v| v.as_str()) {
                 use base64::Engine;
                 base64::engine::general_purpose::STANDARD.decode(b64).ok()
+            } else if let Some(ckey) = item.get("cache_blob_key").and_then(|v| v.as_str()) {
+                engine.cache.get_blob(ckey)
             } else {
-                let diff_s = item.get("diff").and_then(|v| v.as_str()).unwrap_or("");
-                Some(apply_unified_diff(old_bytes.as_deref().unwrap_or(&[]), diff_s))
+                None
             };
-            let _ = repo_rel;
+            let base_rev = item.get("base_rev").and_then(|v| v.as_i64()).unwrap_or_else(|| base_pair.as_ref().map(|x| x.1).unwrap_or(-1));
+            let last_rev = item.get("meta").and_then(|m| m.get("last_rev")).and_then(|v| v.as_i64()).unwrap_or(-1);
+            let comment = if change == "added" {
+                format!("源 r{} 新增，合并到目标分支（目标当前不存在此文件）", last_rev)
+            } else {
+                format!("源 r{} 合并（目标 base_rev r{}）", last_rev, base_rev)
+            };
             files_map.insert(
                 rel.clone(),
                 FileDraft {
@@ -539,111 +597,137 @@ pub fn build_from_merge(store: &ReviewStore, args: &Value) -> Result<Value, Stri
                     url,
                     local_path: String::new(),
                     is_dir: false,
-                    change_hint: if change == "deleted" { "deleted".to_string() } else { "modified".to_string() },
+                    change_hint: change.to_string(),
                     old_bytes,
                     new_bytes,
-                    base_rev: -1,
-                    remote_changed_rev: -1,
+                    base_rev,
+                    remote_changed_rev: base_rev,
                     conflicted: false,
-                    src_path: String::new(),
-                    src_rev: -1,
+                    src_path: src_url.clone(),
+                    src_rev: last_rev,
                     prop_changes: Vec::new(),
-                    comment: String::new(),
+                    comment,
                 },
             );
         }
     }
-    // Fallback only for entries without base64/new_bytes
-    if let Some(arr) = res.get("changed_files").and_then(|v| v.as_array()) {
-        for item in arr {
-            let rel = item.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if let Some(d) = files_map.get_mut(&rel) {
-                if d.new_bytes.is_none() && d.change_hint != "deleted" {
-                    let diff_s = item.get("diff").and_then(|v| v.as_str()).unwrap_or("");
-                    let base = d.old_bytes.clone().unwrap_or_default();
-                    d.new_bytes = Some(apply_unified_diff(&base, diff_s));
-                }
-            }
-        }
-    }
     for (rel, bytes) in &overrides {
         let url = format!("{}/{}", dst_url, rel);
-        files_map.entry(rel.clone()).or_insert_with(|| FileDraft {
+        let base_pair = base_map.get(&url).cloned().flatten();
+        let base_rev = base_pair.as_ref().map(|x| x.1).unwrap_or(-1);
+        let old_b = base_pair.as_ref().map(|x| x.0.clone());
+        let entry = files_map.entry(rel.clone()).or_insert_with(|| FileDraft {
             path: rel.clone(),
             url: url.clone(),
             local_path: String::new(),
             is_dir: false,
             change_hint: "modified".to_string(),
-            old_bytes: get_remote_file(engine, &url).map(|(b, _)| b),
+            old_bytes: old_b,
             new_bytes: Some(bytes.clone()),
-            base_rev: -1,
-            remote_changed_rev: -1,
+            base_rev,
+            remote_changed_rev: base_rev,
             conflicted: false,
             src_path: String::new(),
             src_rev: -1,
             prop_changes: Vec::new(),
-            comment: String::new(),
-        }).new_bytes = Some(bytes.clone());
+            comment: "手动解决的冲突内容".to_string(),
+        });
+        entry.new_bytes = Some(bytes.clone());
+        entry.conflicted = false;
+        entry.base_rev = base_rev;
     }
 
-    // Conflict details: files with conflict markers that were NOT in changed_files or need markers preserved
-    let mut conflict_rels = HashSet::new();
+    // Conflict details: never silently auto-commit conflicted items (builder marks them conflicted + included=false
+    // for missing-target/binary conflicts so explicit opt-in is required after review).
+    let mut sibling_binary_conflict_dirs: HashSet<String> = HashSet::new();
+    if let Some(arr) = res.get("conflict_details").and_then(|v| v.as_array()) {
+        for c in arr {
+            if c.get("is_binary").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Some(p) = c.get("path").and_then(|v| v.as_str()) {
+                    sibling_binary_conflict_dirs.insert(p.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string());
+                }
+            }
+        }
+    }
     if let Some(arr) = res.get("conflict_details").and_then(|v| v.as_array()) {
         for c in arr {
             let rel = c.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if overrides.contains_key(&rel) {
                 continue;
             }
-            conflict_rels.insert(rel.clone());
-            let content = c.get("content_with_markers").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = c.get("kind").and_then(|v| v.as_str()).unwrap_or("text_conflict_markers");
+            let is_binary = c.get("is_binary").and_then(|v| v.as_bool()).unwrap_or(false);
+            let missing_target = c.get("missing_target").and_then(|v| v.as_bool()).unwrap_or(false);
+            let note = c.get("note").and_then(|v| v.as_str()).unwrap_or("合并冲突，请先解决再提交").to_string();
             let url = format!("{}/{}", dst_url, rel);
-            let old_bytes = get_remote_file(engine, &url).map(|(b, _)| b);
-            files_map.entry(rel.clone()).or_insert_with(|| FileDraft {
+            let base_pair = base_map.get(&url).cloned().flatten();
+            let old_bytes = base_pair.as_ref().map(|x| x.0.clone());
+            let base_rev = base_pair.as_ref().map(|x| x.1).unwrap_or(-1);
+
+            let opt_in_item = is_binary || missing_target;
+            let engine_version_companion = !opt_in_item && !is_binary
+                && !rel.ends_with(".py")
+                && sibling_binary_conflict_dirs.contains(
+                    &rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string(),
+                );
+            let opt_in_final = opt_in_item || engine_version_companion;
+            let (new_bytes, change_hint) = if engine_version_companion {
+                let src_txt = c.get("source_text").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec();
+                (if src_txt.is_empty() { old_bytes.clone() } else { Some(src_txt) }, "modified".to_string())
+            } else if is_binary {
+                let src_b = c
+                    .get("source_cache_key")
+                    .and_then(|v| v.as_str())
+                    .and_then(|k| engine.cache.get_blob(k));
+                (src_b.or_else(|| old_bytes.clone()), if old_bytes.is_none() { "added".to_string() } else { "modified".to_string() })
+            } else if missing_target {
+                let src_txt = c.get("source_text").and_then(|v| v.as_str()).unwrap_or("").as_bytes().to_vec();
+                (Some(src_txt), "added".to_string())
+            } else {
+                let content = c.get("content_with_markers").and_then(|v| v.as_str()).unwrap_or("");
+                (Some(content.as_bytes().to_vec()), "modified".to_string())
+            };
+            files_map.insert(rel.clone(), FileDraft {
                 path: rel.clone(),
                 url: url.clone(),
                 local_path: String::new(),
                 is_dir: false,
-                change_hint: "modified".to_string(),
+                change_hint,
                 old_bytes: old_bytes.clone(),
-                new_bytes: Some(content.as_bytes().to_vec()),
-                base_rev: -1,
-                remote_changed_rev: -1,
-                conflicted: true,
+                new_bytes,
+                base_rev: if missing_target { -1 } else { base_rev },
+                remote_changed_rev: base_rev,
+                conflicted: !opt_in_final,
                 src_path: String::new(),
-                src_rev: -1,
+                src_rev: c.get("last_rev").and_then(|v| v.as_i64()).unwrap_or(-1),
                 prop_changes: Vec::new(),
-                comment: "合并产生冲突，已附标准冲突标记（<<<<<<< TARGET / >>>>>>> SOURCE），请编辑解决后审阅".to_string(),
+                comment: if engine_version_companion {
+                    format!("【待选择·默认未勾选·与同目录二进制配套】同目录二进制文件存在冲突默认未纳入，本配置/版本文件右侧暂显示目标当前内容以保持与目标现有二进制一致。若确认一并切换二进制，请在审阅后告诉 Agent 同时勾选本项与对应二进制文件。")
+                } else if opt_in_item {
+                    format!("【待选择·默认未勾选】{}（右侧为源 r 对应版本内容，可直接对比；审阅后告诉 Agent 用 included_files 勾选此项即可一并提交）", note)
+                } else {
+                    format!("【冲突·{}】{}", kind, note)
+                },
             });
-            if let Some(f) = files_map.get_mut(&rel) {
-                if f.new_bytes.is_none() {
-                    f.new_bytes = Some(content.as_bytes().to_vec());
-                    f.conflicted = true;
-                }
-            }
         }
     }
 
-    // Fill base_rev (optimistic lock) from remote current created_rev for each file
-    for d in files_map.values_mut() {
-        if let Some((_, crev)) = get_remote_file(engine, &d.url) {
-            d.base_rev = crev;
-            d.remote_changed_rev = crev;
-        } else {
-            d.base_rev = -1;
-        }
-    }
-
-    // Directory svn:mergeinfo entry so diff & commit stay consistent
     let mut prop_drafts = Vec::new();
     if let Some(mi_new) = res.get("new_mergeinfo").and_then(|v| v.as_str()) {
-        let mut old_p = HashMap::new();
-        let existing_mi = get_existing_mi_string(engine, &dst_url);
-        if !existing_mi.is_empty() {
-            old_p.insert("svn:mergeinfo".to_string(), existing_mi);
-        }
-        let mut new_p = old_p.clone();
-        new_p.insert("svn:mergeinfo".to_string(), mi_new.to_string());
-        let (pitems, _) = props_diff_from_maps(&old_p, &new_p);
+        let pitems = res
+            .get("mergeinfo_prop_changes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut old_p = HashMap::new();
+                let existing_mi = get_existing_mi_string(engine, &dst_url);
+                if !existing_mi.is_empty() {
+                    old_p.insert("svn:mergeinfo".to_string(), existing_mi);
+                }
+                let mut new_p = old_p.clone();
+                new_p.insert("svn:mergeinfo".to_string(), mi_new.to_string());
+                props_diff_from_maps(&old_p, &new_p).0
+            });
         prop_drafts.push(FileDraft {
             path: ".".to_string(),
             url: dst_url.clone(),
@@ -658,21 +742,86 @@ pub fn build_from_merge(store: &ReviewStore, args: &Value) -> Result<Value, Stri
             src_path: String::new(),
             src_rev: -1,
             prop_changes: pitems,
-            comment: format!("记录 svn:mergeinfo（已合入版本：{}）", res.get("applied_revs").map(|v| v.to_string()).unwrap_or_default()),
+            comment: format!("记录 svn:mergeinfo（已合入版本：{}）", format_revs_short(&revs)),
         });
     }
+    if let Some(arr) = res.get("extra_dir_props").and_then(|v| v.as_array()) {
+        for dp in arr {
+            prop_drafts.push(FileDraft {
+                path: dp.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                url: dp.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                local_path: String::new(),
+                is_dir: true,
+                change_hint: "props".to_string(),
+                old_bytes: None,
+                new_bytes: None,
+                base_rev: -1,
+                remote_changed_rev: -1,
+                conflicted: false,
+                src_path: String::new(),
+                src_rev: -1,
+                prop_changes: dp.get("prop_changes").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
+                comment: dp.get("comment").and_then(|v| v.as_str()).unwrap_or("目录属性变更").to_string(),
+            });
+        }
+    }
 
-    let mut drafts: Vec<FileDraft> = files_map.into_values().filter(|d| d.old_bytes != d.new_bytes || d.conflicted).collect();
+    let mut drafts: Vec<FileDraft> = files_map.into_values().filter(|d| d.old_bytes != d.new_bytes || d.conflicted || d.comment.starts_with("【待选择")).collect();
     drafts.extend(prop_drafts);
+    let merge_summary = res.get("merge_summary").cloned().unwrap_or_else(|| json!({
+        "applied_revs": res.get("applied_revs"),
+        "skipped_revs": res.get("skipped_revs"),
+        "conflicts": res.get("conflicts"),
+        "has_conflicts": res.get("has_conflicts"),
+    }));
     let extra = json!({
         "src_url": src_url,
         "dst_url": dst_url,
         "revs": revs,
         "mode": "zero_wc",
-        "merge_backend": res,
+        "merge_backend": merge_summary,
         "sparse_wc_commit": false,
     });
-    store.create_from_drafts(&json!({"title": title, "message": message, "kind": "zero_wc_merge", "base_url": dst_url}), drafts, extra)
+    let mut created = store.create_from_drafts(&json!({"title": title, "message": message, "kind": "zero_wc_merge", "base_url": dst_url}), drafts, extra)?;
+    // Mark non-text-marker conflicts (binary / missing target) as included=false by default so accidental
+    // approval can never silently create missing target files or alter binaries without explicit opt-in.
+    let created_id = created.get("review_id").and_then(|v| v.as_str()).unwrap_or("");
+    if !created_id.is_empty() {
+        if let Ok(mut meta) = store.get_meta(created_id) {
+            let mut changed = false;
+            if let Some(files) = meta.get_mut("files").and_then(|v| v.as_array_mut()) {
+                for f in files.iter_mut() {
+                    let comment = f.get("comment").and_then(|v| v.as_str()).unwrap_or("");
+                    let binary = f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if comment.starts_with("【待选择") {
+                        f["included"] = json!(false);
+                        f["auto_excluded_conflict"] = json!(true);
+                        f["conflicted"] = json!(false);
+                        if f.get("new_blob").and_then(|v| v.as_str()).unwrap_or("").is_empty() && f.get("old_blob").and_then(|v| v.as_str()).unwrap_or("").len() > 0 {
+                            // Preserving target bytes: keep old_blob so reviewer can still opt-in meaningfully if edited later,
+                            // and set new_size=old_size so blob presence is consistent.
+                            let ob_key = f.get("old_blob").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            if let Some(ob) = store.load_blob(created_id, &ob_key) {
+                                let nb_key = store.save_blob(created_id, &ob);
+                                f["new_blob"] = json!(nb_key);
+                                f["new_size"] = json!(ob.len());
+                            }
+                        }
+                        let _ = binary;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                crate::review::store::recompute_flags(&mut meta);
+                let _ = store.save_meta(&meta);
+            }
+        }
+    }
+    if let Some(obj) = created.as_object_mut() {
+        obj.insert("merge_backend".into(), merge_summary);
+    }
+    Ok(created)
 }
 
 pub fn build_from_branch_compare(store: &ReviewStore, args: &Value) -> Result<Value, String> {

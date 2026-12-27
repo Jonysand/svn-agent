@@ -513,13 +513,22 @@ fn run(cli: &Cli, data_dir: &PathBuf) -> Result<Value, String> {
         _ => {}
     }
 
-    // For Cat --raw, bypass daemon JSON layer? daemon returns content string which is fine, decode and write raw bytes.
+    // For Cat --raw, write exact file bytes directly (no UTF-8 lossy conversion so binary files stay byte-exact).
     if let Commands::Cat { url, rev, line_start, line_count, raw: true } = &cli.cmd {
-        let args = json!({"url": url, "rev": rev, "line_start": line_start, "line_count": line_count});
-        let v = dispatch_via_best_route(cli, data_dir, "cat", &args)?;
-        let text = v.get("content").and_then(|c| c.as_str()).unwrap_or("");
+        let engine = engine::SvnEngine::new(cli.repo_root.clone(), Some(data_dir.clone()))?;
+        let (bytes, _eff_rev, _meta, _src) = engine.cat(url, *rev)?;
+        let out_bytes = if *line_count > 0 || *line_start > 1 {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.split('\n').collect();
+            let ls = (*line_start).max(1) as usize - 1;
+            let ls = ls.min(lines.len());
+            let le = if *line_count > 0 { (ls + *line_count as usize).min(lines.len()) } else { lines.len() };
+            lines[ls..le].join("\n").into_bytes()
+        } else {
+            bytes
+        };
         use std::io::Write;
-        std::io::stdout().write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        std::io::stdout().write_all(&out_bytes).map_err(|e| e.to_string())?;
         std::io::stdout().flush().ok();
         return Ok(Value::Null);
     }

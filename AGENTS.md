@@ -40,6 +40,10 @@
    - MCP：`svn_edit` / `svn_commit` / `svn_merge` 传 `review: true`，或调用 `svn_review_create`（`edit`/`ops`/`merge`/`sparse_wc_merge`/`wc_local`/`branch_compare`）。
 - **跨分支差异审阅（只读）**：使用 `svn_compare`（`url1`/`url2` 支持目录或文件，`review: true`）或 `svn_review_create`（`kind: "branch_compare"`）。生成的审阅单为只读模式，不可提交/批准，用于给用户展示分支差异并收集评论。
   - CLI：顶层 `edit` / `commit` / `merge` 加 `--review`。
+- **零工作副本合并审阅（`kind: "merge"`, `mode: "zero_wc"`）安全规则**：
+  - 合并草稿按文件分三类：干净文本三方合并（默认 `included=true`, `conflicted=false`）；文本冲突带 `<<<<<<<` 标记（`conflicted=true` 硬阻断审批与提交，Agent 须用 `svn_review_update` 传 `resolved_overrides` 解决并自动重算 HTML）；二进制冲突与“源修改但目标缺失”的树冲突（默认 `included=false`、`conflicted=false` 的「待选择」项，右侧内嵌源二进制/源文本供对比，用户在离线 HTML 点「选择一并提交此项」或口头告诉 Agent 用 `included_files` 勾选即可，无需重新 merge）。
+  - **禁止对二进制执行行级 `diff_strings` 或 `merge3`**，绝不把冲突标记写进二进制；二进制 `old_b64` 在 HTML 中省略以减半体积（保留 `old_blob` SHA-1 校验值与 `base_rev` 乐观锁），提交只按 `new_b64` 原始字节。
+  - `extra.merge_backend` 只存摘要，**绝不存 `changed_files` 全量 base64**；部分合并（排除了部分冲突项）时默认 `record_mergeinfo=false`，避免整版 mergeinfo 掩盖漏合文件。
 - 创建后把 `review_url` 发给用户，不要自行立刻提交（未批准会被 `svn_review_commit` 拒绝）。
 - 用户驳回或提意见后，用 `svn_review_get` 读取 `review_note` 和 `files[].comments`；修改后用 `svn_review_update`（`file_id`+`content`、`resolved_overrides` 或 `rebuild`）**原地刷新同一 `review_id`**（保留评论和 URL，轮次递增）。
 - 仅当用户在浏览器点过「批准」、或在对话中明确指示直接提交时，才调用 `svn_review_commit`（后者可传 `approve_first=true`）。

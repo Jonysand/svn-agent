@@ -806,7 +806,18 @@ impl SvnEngine {
                         format!("{}/{}", bu.trim_end_matches('/'), src_raw.trim_matches('/'))
                     };
                     let src_rev = op.get("src_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
-                    native_ops.push(CommitOp::cp(&rel, &src_url, src_rev));
+                    let eff_src_rev = if src_rev >= 0 {
+                        src_rev
+                    } else {
+                        // Commit editor add_file/copy requires an explicit source revision; resolve HEAD now (before opening transaction).
+                        self.with_read_session_pub(&src_url, |s| s.stat(&src_url, -1))
+                            .ok()
+                            .and_then(|v| v.get("created_rev").and_then(|x| x.as_i64()))
+                            .filter(|r| *r >= 0)
+                            .or_else(|| self.with_read_session_pub(&src_url, |s| s.latest_rev()).ok())
+                            .unwrap_or(-1)
+                    };
+                    native_ops.push(CommitOp::cp(&rel, &src_url, eff_src_rev));
                 }
                 "propset" => {
                     let name = op.get("name").and_then(|v| v.as_str()).unwrap_or("");

@@ -154,7 +154,7 @@ args = ["mcp"]
 |---|---|
 | `svn_edit` | 零 WC 编辑单个文件（`old_text`/`new_text` 精确替换、`regex`、或 `content` 全文），支持 `expected_rev` 乐观锁与 `dry_run`；传 `review: true` 只生成审阅单 |
 | `svn_commit` | 多操作单次原子提交（`put`/`rm`/`mkdir`/`cp`/`propset`/`propdel`）；传 `review: true` 只生成审阅单 |
-| `svn_merge` | 分支合并（`mode='zero_wc'` 纯内存三方合并；`mode='sparse_wc'` 官方 merge 引擎隔离稀疏 WC）；传 `review: true` 只生成审阅单 |
+| `svn_merge` | 分支合并（`mode='zero_wc'` 纯内存三方合并，零 checkout；`mode='sparse_wc'` 官方 merge 引擎隔离稀疏 WC）；传 `review: true` 只生成审阅单并自动导出跨会话可用的单文件 HTML。`zero_wc` 审阅对二进制冲突不做行合并、对“源修改但目标缺失”不静默新建，这两类项在 HTML 中以「待选择」卡片展示并默认不勾选，用户确认后可直接交给 Agent 点名一并提交 |
 | `svn_sparse_wc_resolve` | 将稀疏 WC 中的冲突文件标记为已解决 |
 | `svn_sparse_wc_commit` | 提交稀疏 WC 中的合并结果 |
 | `svn_sparse_wc_status` | 查看稀疏 WC 的 `status` |

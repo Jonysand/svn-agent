@@ -45,6 +45,15 @@ pub fn open_review_in_browser(store: &ReviewStore, id: &str, open_browser: bool)
 fn post_process_review_created(store: &ReviewStore, res: Value, args: &Value) -> Result<Value, String> {
     let id = res.get("review_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let mut out = res;
+    if let Ok(meta) = store.get_meta(&id) {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("has_conflicts".into(), meta.get("has_conflicts").cloned().unwrap_or(json!(false)));
+            obj.insert("files_count".into(), meta.get("files").and_then(|v| v.as_array()).map(|a| json!(a.len())).unwrap_or(json!(0)));
+            obj.insert("total_additions".into(), meta.get("total_additions").cloned().unwrap_or(json!(0)));
+            obj.insert("total_deletions".into(), meta.get("total_deletions").cloned().unwrap_or(json!(0)));
+            obj.insert("message".into(), meta.get("message").cloned().unwrap_or(json!("")));
+        }
+    }
     let want_open = open_flag(args, true);
     let review_json_path = store.reviews_dir().join(&id).join("review.json");
     // Always export a self-contained single-file HTML bundle so reviews are durable across sessions / Codex restarts.

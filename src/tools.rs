@@ -75,6 +75,18 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
             if target.is_empty() { return Err("cat requires 'url' or 'path' (or configure default_url in config.json)".into()); }
             let rev = i_arg(args, "rev", -1);
             let (bytes, eff_rev, meta, source) = engine.cat(&target, rev)?;
+            if s_arg(args, "encoding") == Some("base64") {
+                use base64::Engine;
+                return Ok(json!({
+                    "url": engine.normalize_url(&target),
+                    "rev": eff_rev,
+                    "committed_rev": meta.get("committed_rev").and_then(|v| v.as_i64()).unwrap_or(eff_rev),
+                    "size": bytes.len(),
+                    "source": source,
+                    "encoding": "base64",
+                    "content_base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                }));
+            }
             let text = String::from_utf8_lossy(&bytes).into_owned();
             let line_start = i_arg(args, "line_start", 1).max(1) as usize;
             let line_count = i_arg(args, "line_count", 0).max(0) as usize;

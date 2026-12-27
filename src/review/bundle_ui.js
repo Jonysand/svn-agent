@@ -311,6 +311,15 @@ function copyBundlePath() {
   copyTextFallback(p, '已复制 HTML 文件路径：' + p);
 }
 
+function toggleBundleOptIn(fid) {
+  const files = (state.review && state.review.files) || [];
+  const f = files.find(x => x.id === fid);
+  if (!f) return;
+  f.included = (f.included === false);
+  renderDetail();
+  toast(f.included ? '已把该项选入提交（复制给 Agent 时会带上）' : '已取消该项（提交时不会包含）', 'ok');
+}
+
 function copyBundleAgentPrompt() {
   const ro = isBundleReadonly();
   const b = state.bundle;
@@ -323,11 +332,24 @@ function copyBundleAgentPrompt() {
     lines.push('可用 svn_review_get(review_file="<HTML路径>", with_diff=true) 读取完整 diff，或直接把该 HTML 拖进工作目录读取。');
   } else {
     const msg = (state.review.message || '').trim();
+    const files = state.review.files || [];
+    const incFiles = files.filter(x => x.included !== false);
+    const excludedOptIn = files.filter(x => x.auto_excluded_conflict && x.included === false);
+    const conflicted = files.filter(x => x.conflicted);
+    const ids = incFiles.map(x => x.id);
     lines.push('请把这份 HTML 审阅包里的改动提交到 SVN（我已审阅 diff）：');
     lines.push(diskPath ? ('HTML 文件路径：' + diskPath) : ('HTML 文件路径（file URL）：' + location.href));
     lines.push('提交说明 message：' + msg);
-    lines.push('请调用 MCP 工具 svn_review_commit 并传 review_file="<HTML路径>"、approve_first=true、message="' + msg.replace(/"/g, '\"') + '"（如 HTML 内原始提交说明未改也可省略 message）。若本地 MCP 尚未重启不支持 review_file，可运行 CLI：svn-agent review commit --file "<HTML路径>" --approve-first --message "' + msg.replace(/"/g, '\"') + '"。');
-    lines.push('要求：必须先通过哈希完整性校验和乐观锁检查，若远端有并发修改冲突请停止并告诉我，不要强行覆盖。');
+    lines.push('本次要提交的文件（共 ' + ids.length + ' 个）：' + incFiles.map(x => x.id + '=' + x.path).join('；'));
+    if (excludedOptIn.length) {
+      lines.push('以下 ' + excludedOptIn.length + ' 个合并冲突/待选择项我明确不纳入本次提交（不要提交它们）：' + excludedOptIn.map(x => x.path).join('；'));
+    }
+    if (conflicted.length) {
+      lines.push('注意：以下文件仍有未解决的冲突标记：' + conflicted.map(x => x.path).join('；') + '。请先帮我列出冲突并解决，不要直接提交。');
+    } else {
+      lines.push('请调用 MCP 工具 svn_review_commit 并传 review_file="<HTML路径>"、approve_first=true、included_files=' + JSON.stringify(ids) + '、message=' + JSON.stringify(msg) + '。若本地 MCP 尚未重启不支持 review_file，可运行 CLI：svn-agent review commit --file "<HTML路径>" --approve-first --files "' + ids.join(',') + '" --message ' + JSON.stringify(msg) + '。');
+    }
+    lines.push('要求：必须先通过哈希完整性校验和 base_rev 乐观锁检查，若远端有并发修改冲突请停止并告诉我，不要强行覆盖；本次只需执行一次提交。');
   }
   copyTextFallback(lines.join('\n'), '已复制指令，直接粘贴给任意会话的 Agent 即可');
 }

@@ -543,6 +543,9 @@ impl ReviewStore {
         if let Some(spec) = new_meta.get("rebuild_spec") {
             merged["rebuild_spec"] = spec.clone();
         }
+        if old_meta.get("bundle_file_path").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+            merged["bundle_file_path"] = old_meta.get("bundle_file_path").cloned().unwrap_or(Value::Null);
+        }
         for k in ["dst_url", "src_url", "revs", "mode", "wc_path"] {
             if let Some(v) = new_meta.get(k) {
                 merged[k] = v.clone();
@@ -586,7 +589,8 @@ impl ReviewStore {
                     let mut new_files = files.clone();
                     for f in new_files.iter_mut() {
                         let fid = f.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        f["included"] = json!(want.contains(fid.as_str()));
+                        let fpath = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        f["included"] = json!(want.contains(fid.as_str()) || want.contains(fpath));
                     }
                     meta["files"] = json!(new_files);
                 }
@@ -633,6 +637,11 @@ impl ReviewStore {
                             } else if was_conf {
                                 f["conflicted"] = json!(false);
                                 f["resolved_by_user"] = json!(true);
+                            }
+                            if !still_markers
+                                && f.get("comment").and_then(|v| v.as_str()).unwrap_or("").starts_with("【冲突·")
+                            {
+                                f["comment"] = json!("已解决合并冲突（冲突标记已清除，仅保留审阅后的最终内容）");
                             }
                             f["reviewed"] = json!(true);
                             if state_str(&meta) == "pending" {

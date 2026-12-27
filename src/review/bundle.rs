@@ -205,6 +205,15 @@ pub fn default_html_filename(meta: &Value) -> String {
 }
 
 pub fn default_html_path(store: &ReviewStore, meta: &Value) -> PathBuf {
+    if let Some(p) = meta.get("bundle_file_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        let default_dir = store
+            .reviews_dir()
+            .join(sanitize_file_part(meta.get("id").and_then(|v| v.as_str()).unwrap_or("review")));
+        if pb.parent().map(|par| par != default_dir).unwrap_or(false) {
+            return pb;
+        }
+    }
     store
         .reviews_dir()
         .join(sanitize_file_part(meta.get("id").and_then(|v| v.as_str()).unwrap_or("review")))
@@ -272,6 +281,13 @@ pub fn export_review_bundle_html(store: &ReviewStore, review_id: &str, out_path:
         }
         fobj["old_b64"] = json!(if old_key.is_empty() { String::new() } else { base64::engine::general_purpose::STANDARD.encode(&old_bytes) });
         fobj["new_b64"] = json!(if new_key.is_empty() { String::new() } else { base64::engine::general_purpose::STANDARD.encode(&new_bytes) });
+        // Binary files never render text hunks and are committed purely by new_b64 + base_rev optimistic lock.
+        // Omitting old_b64 cuts bundle HTML size in half for large binaries (e.g. 45MB .exe -> ~60MB instead of ~120MB).
+        let is_bin = fm.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_bin && !old_key.is_empty() {
+            fobj["old_b64"] = json!("");
+            fobj["old_bytes_omitted"] = json!(true);
+        }
         bundle_files.push(fobj);
     }
 
@@ -448,7 +464,14 @@ pub fn load_bundle_from_file(path_str: &str) -> Result<LoadedBundle, String> {
                 return Err(format!("文件 {} 的新内容字节哈希与 blob key 不匹配（内容被篡改或损坏）", f.get("path").and_then(|v| v.as_str()).unwrap_or("")));
             }
         }
-        let old_bytes = if old_key.is_empty() { Vec::new() } else {
+        let f_binary_early = f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+        let old_omitted = f.get("old_bytes_omitted").and_then(|v| v.as_bool()).unwrap_or(false) && f_binary_early && old_b64.is_empty();
+        let old_bytes = if old_key.is_empty() || old_omitted {
+            if !old_key.is_empty() && !old_omitted {
+                return Err("文件缺少旧内容字节 old_b64".into());
+            }
+            Vec::new()
+        } else {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(old_b64)
                 .map_err(|e| format!("文件 old_b64 解码失败: {}", e))?;
@@ -659,10 +682,15 @@ fn ensure_imported_in_store(store: &ReviewStore, b: &LoadedBundle, effective_met
                 return Err(format!("文件 {} blob 存储哈希不匹配", fid_path));
             }
             f["new_size"] = json!(nb.len());
-            if !crate::review::diff::is_probably_binary(&nb) {
-                if has_conflict_markers(&bytes_to_text(&nb)) {
-                    f["conflicted"] = json!(true);
-                } else {
+            let is_bin = f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false)
+                || crate::review::diff::is_probably_binary(&nb);
+            if has_conflict_markers(&bytes_to_text(&nb)) {
+                f["conflicted"] = json!(true);
+            } else if !is_bin {
+                // For text files, conflict is defined by conflict markers (or explicit server-side conflict flag
+                // when no new bytes changed). Keep non-marker conflict only if comment marks a merge conflict.
+                let cm = f.get("comment").and_then(|v| v.as_str()).unwrap_or("");
+                if !cm.contains("【冲突·") {
                     f["conflicted"] = json!(false);
                 }
             }
@@ -670,7 +698,9 @@ fn ensure_imported_in_store(store: &ReviewStore, b: &LoadedBundle, effective_met
             f["new_blob"] = json!("");
             f["new_size"] = json!(0);
         }
-        if !old_key_expected.is_empty() {
+        let old_b64_empty_for_binary = f.get("old_bytes_omitted").and_then(|v| v.as_bool()).unwrap_or(false)
+            && f.get("old_b64").and_then(|v| v.as_str()).unwrap_or("").is_empty();
+        if !old_key_expected.is_empty() && !old_b64_empty_for_binary {
             let ob = base64::engine::general_purpose::STANDARD
                 .decode(f.get("old_b64").and_then(|v| v.as_str()).unwrap_or(""))
                 .map_err(|e| e.to_string())?;
@@ -680,8 +710,13 @@ fn ensure_imported_in_store(store: &ReviewStore, b: &LoadedBundle, effective_met
             }
             f["old_size"] = json!(ob.len());
         } else {
-            f["old_blob"] = json!("");
-            f["old_size"] = json!(0);
+            if old_b64_empty_for_binary {
+                let old_sz = f.get("old_size").and_then(|v| v.as_i64()).unwrap_or(0);
+                f["old_size"] = json!(old_sz);
+            } else {
+                f["old_blob"] = json!("");
+                f["old_size"] = json!(0);
+            }
         }
         // Keep comments empty / omitted in bundle mode (diff-only review), never invent comments.
         if f.get("comments").is_none() {
@@ -737,6 +772,7 @@ fn ensure_imported_in_store(store: &ReviewStore, b: &LoadedBundle, effective_met
     target_meta["total_additions"] = json!(ta);
     target_meta["total_deletions"] = json!(td);
     target_meta["updated_at"] = json!(now_secs());
+    crate::review::store::recompute_flags(&mut target_meta);
     store.save_meta(&target_meta)?;
     Ok(local_id)
 }
