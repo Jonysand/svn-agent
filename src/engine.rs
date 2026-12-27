@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Instant;
 
 const POOL_SIZE_PER_ROOT: usize = 16;
-const MAX_POOL_ROOTS: usize = 8;
+const MAX_POOL_ROOTS: usize = 64;
 
 pub struct SvnEngine {
     pub ctx: Arc<SvnContext>,
@@ -207,6 +207,39 @@ impl SvnEngine {
         f(&guard)
     }
 
+    /// Borrow a pooled session under a dedicated pool namespace (`pool_key`) anchored at `base_url`,
+    /// so high-concurrency workers can reuse session-relative paths without interfering with root sessions
+    /// or paying a reparent round-trip on every request.
+    pub(crate) fn with_grep_pooled_session<T, F>(&self, pool_key: &str, base_url: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&RawSession) -> Result<T, String>,
+    {
+        let arc = self.borrow_session_slot(pool_key)?;
+        let guard = arc.lock().unwrap();
+        if guard.get_url().map(|u| u.trim_end_matches('/') != base_url.trim_end_matches('/')).unwrap_or(true) {
+            guard.reparent(base_url)?;
+        }
+        f(&guard)
+    }
+
+    /// Borrow a dedicated pooled session slot held by the current thread for an entire batch loop
+    /// (zero per-file mutex contention, zero URL re-check round-trips).
+    pub(crate) fn with_exclusive_thread_session<T, F>(&self, pool_key: &str, base_url: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&RawSession) -> Result<T, String>,
+    {
+        let arc = self.borrow_session_slot(pool_key)?;
+        let guard = arc.lock().unwrap();
+        if guard.get_url().map(|u| u.trim_end_matches('/') != base_url.trim_end_matches('/')).unwrap_or(true) {
+            guard.reparent(base_url)?;
+        }
+        f(&guard)
+    }
+
+    pub(crate) fn lease_pool_slot(&self, pool_key: &str) -> Result<std::sync::Arc<Mutex<RawSession>>, String> {
+        self.borrow_session_slot(pool_key)
+    }
+
     fn borrow_session_slot(&self, key: &str) -> Result<Arc<Mutex<RawSession>>, String> {
         let key = key.to_string();
         let mut picked: Option<Arc<Mutex<RawSession>>> = None;
@@ -231,13 +264,19 @@ impl SvnEngine {
             a
         } else if slots_len < POOL_SIZE_PER_ROOT {
             let base_open_key = key.split('|').next().unwrap_or(&key);
-            let open_at = if !base_open_key.is_empty() { base_open_key.to_string() } else { key.clone() };
+            // Only treat the prefix as an open URL if it looks like a real URL (or non-empty path/relative target);
+            // custom pool namespace keys must always contain `|` separating `<open_url>|<namespace>`.
+            let open_at = if !base_open_key.is_empty() { base_open_key.to_string() } else { return Err(format!("invalid session pool key '{}'", key)); };
             match self.ctx.open_session(&open_at) {
                 Ok(s) => {
                     let arc = Arc::new(Mutex::new(s));
                     let mut map = self.sessions.lock().unwrap();
                     if map.len() > MAX_POOL_ROOTS && !map.contains_key(&key) {
-                        if let Some(k0) = map.keys().next().cloned() {
+                        // Remove an unused pool namespace that has no active lock holders first.
+                        let victim = map.iter()
+                            .find(|(k, slots)| k.as_str() != key.as_str() && slots.iter().all(|s| s.try_lock().is_ok()))
+                            .map(|(k, _)| k.clone());
+                        if let Some(k0) = victim {
                             map.remove(&k0);
                         }
                     }

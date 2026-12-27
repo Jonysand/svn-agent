@@ -24,7 +24,14 @@
    - **`svn_client_ctx_t` 不可拷贝后调用**：libsvn 内部用 `offsetof(private_ctx, public_ctx)` 反推 `private_ctx` 指针，必须对 `svn_client_create_context2` 返回的原始指针设置字段并加锁串行使用，拷贝结构体会触发 `ctx.c magic_null` 断言。
    - 同一个 `svn_ra_session_t` 只能被单线程使用；并行网络请求通过 `Engine` 多槽会话池（`try_lock` 抢占独立 session 槽）实现。
 5. **用户工作副本保护**：读取 `.svn/wc.db` 必须使用 `mode=ro&immutable=1` 只读方式。`sparse_wc` 目录属于工具自身，`reset`/`resolve`/`commit` 等破坏性操作必须做 `starts_with(engine.sparse_wc_root)` 硬路径校验，绝不触碰用户工作副本。
-6. **安全测试规范**：
+6. **`grep` 纯远端零本地 WC 铁律与 `path_pattern` 契约**：
+   - `grep`（`svn_grep`）**默认且始终**走纯远端 RA + 工具自有 CAS 缓存（`use_local_wc` 恒为 `false`），**绝不读取本地工作副本的 `wc.db` 或文件内容**（本地 WC 可能有未提交改动或版本落后，混入结果会导致误判行号和逻辑）。`call_tool` 入口也不得为 `grep` 触发 `wc_index.ensure_loaded`。
+   - `path_pattern` 是**相对搜索目标 `url` 的 POSIX 相对路径**正则（例如 `url` 为源码根目录时，`^(pkg_a|pkg_b)/` 匹配 `pkg_a/...`、`pkg_b/...`）。严禁拿仓库根相对路径（`trunk/src/...`）或裸文件名去匹配 `^...` 目录前缀。
+   - 目录剪枝必须使用 `src/path_filter.rs` 的 Thompson NFA 状态集模拟（`can_match_under_dir`），保证**零假阴性**；禁止回退到字符串前缀硬猜（遇到 `^`/`(`/`[` 就放弃剪枝会盲扫几千个目录）。
+   - 远端候选枚举通过 `src/remote_tree.rs` 的增量目录缓存：依据 SVN 不变量“目录 `last_changed_rev` 是其所有子孙最大 `changed_rev`”，当子目录的 `last_changed_rev <= 缓存 fetched_rev` 时该子树未发生任何变化，免网络复用缓存；否则精确拉取 `get_dir_fast(..., head_rev)`。
+   - 默认跳过常见二进制扩展名（`.exe`/`.dll`/`.pdb`/`.png` 等）与超过 `max_file_size`（默认 2MiB）的文件，绝不把大文件 `from_utf8_lossy` 拉成字符串扫正则；被跳过的文件必须计入 `skipped_binary_extension_files`/`skipped_large_files` 并置 `complete: false`，绝不静默漏检。`max_files` 与 `max_depth_dirs` 默认均为 `0`（不截断/不限深度）。
+   - 并行下载使用 `with_exclusive_thread_session` 为每个工作线程分配专属池 key（`<base>|<pool>_w<idx>`），整个循环持锁复用同一 `RawSession`，严禁每次请求重新借锁/reparent，也严禁多线程共用同一 session。
+7. **安全测试规范**：
    - **严禁向远端真实仓库提交任何测试 revision 或测试文件！**
    - 对远端仓库验证写事务/合并逻辑时，只准 `dry_run=true`（内部 `abort_edit` 回滚）或只读调用。
    - 完整写入、合并、审阅闭环测试使用 `tests/e2e_local_repo.py` 与 `tests/e2e_review_ui.py`（临时 `svnadmin create` 仓库，测完自动清理）。
@@ -62,6 +69,7 @@
 - `py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t.test_local_full_lifecycle()"`
 - `py -3 tests/e2e_review_ui.py`
 - `py -3 tests/e2e_compare_review.py`
+- `py -3 tests/e2e_grep_remote.py`（纯远端 `grep` 正则路径剪枝、零本地 WC 污染、增量目录缓存与大小保护）
 - `node tests/browser_ui_check.mjs`（本机有 Edge/Chrome 时）
 - `py -3 tests/e2e_review_bundle.py`
 - `node tests/offline_bundle_browser_check.mjs`

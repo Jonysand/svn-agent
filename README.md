@@ -143,7 +143,7 @@ args = ["mcp"]
 | `svn_find_paths` | 按名称正则并行查找远程文件/目录路径（有覆盖本地 WC 时直接毫秒级查只读 `wc.db` 元数据；否则走多槽并行远端目录枚举，不下载文件内容） |
 | `svn_blame` | 远程逐行追责（revision / author / date / 行内容） |
 | `svn_proplist` | 查看远程目录/文件属性（`svn:mergeinfo` 等） |
-| `svn_grep` | 正则代码内容搜索（支持 `path_pattern` 预筛候选文件路径，避免盲拉无关文件；读取错误不会被静默吞掉） |
+| `svn_grep` | **纯远端零本地 WC 正则代码搜索**（绝不读取本地工作副本文件，始终钉在同一个 HEAD `rev`）：`path_pattern` 按**相对 `url` 的路径**做零假阴性 NFA 目录剪枝（支持 `^`、`(...\|...)`、`$` 等任意正则）；远端目录清单缓存利用 SVN `last_changed_rev` 单调性做增量复用，二次枚举毫秒级完成；默认跳过二进制扩展名与 >2MiB 超大文件并透明汇报 `skipped_*` 与 `complete` 标志；`path_pattern_branch_exists` 自动探测字面分支目录在远端是否存在 |
 | `svn_find_issue_revs` | 按 issue 关键字（如工单号）在源分支查找关联提交 revision |
 | `svn_stats` | 查看缓存命中率、RA 请求计数、数据目录位置 |
 | `svn_local_wcs` | 列出本机已发现的 SVN 工作副本及 URL / BASE 版本 |
@@ -288,8 +288,14 @@ svn-agent cat %PY%/main.py --line-start 1 --line-count 80
 # 并行读取多个文件
 svn-agent cat-many %PY%/main.py %PY%/app.py %PY%/config.py
 
-# 正则搜索
-svn-agent grep %PY% "def " --ext .py --max-files 100 --max-hits 20
+# 正则搜索（纯远端，不读取本地 WC；path_pattern 相对 %PY% 根路径匹配）
+svn-agent grep %PY% "PATCH_LEVEL_DEFAULT\s*=" --path-pattern "^(src/core|src/client)/"
+
+# 按文件名后缀在任意深度搜索（自动剪枝目录，跳过二进制与超大文件）
+svn-agent grep %PY% "FEATURE_FLAG_ENABLE" --path-pattern "module_config\.py$"
+
+# 用户明确要求跳过导表产物目录（data/、Lib/、Doc/、openspec/、pycharm_debug/）做快速粗搜
+svn-agent grep %PY% "FEATURE_FLAG_ENABLE" --code-only --exclude-dir client/data
 
 # 跨分支单文件 diff
 svn-agent diff %PY%/app.py https://svn.example.com/repos/myproject/branches/release/src/app.py

@@ -197,6 +197,22 @@ fn main() {
     println!("cargo:rerun-if-changed=src/review/ui.html");
     println!("cargo:rerun-if-changed=src/review/bundle_ui.js");
 
+    // Code fingerprint for daemon build_id matching so stale daemon processes are never reused after source edits.
+    let mut code_hash: u64 = 1469598103934665603;
+    let mut src_files: Vec<PathBuf> = Vec::new();
+    collect_files_rec(&PathBuf::from("src"), &mut src_files);
+    collect_files_rec(&PathBuf::from("native"), &mut src_files);
+    src_files.sort();
+    for p in &src_files {
+        if let Ok(bytes) = fs::read(p) {
+            for &b in p.to_string_lossy().as_bytes().iter().chain(bytes.iter()) {
+                code_hash = (code_hash ^ b as u64).wrapping_mul(1099511628211);
+            }
+        }
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
+    println!("cargo:rustc-env=SVNAGENT_CODE_HASH={:016x}", code_hash);
+
     // Build-time JS syntax check for embedded review UI (only if node is available)
     if let Ok(mut html) = std::fs::read_to_string("src/review/ui.html") {
         if let Ok(bundle_js) = std::fs::read_to_string("src/review/bundle_ui.js") {
@@ -217,6 +233,19 @@ fn main() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+fn collect_files_rec(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                collect_files_rec(&p, out);
+            } else if matches!(p.extension().and_then(|s| s.to_str()), Some("rs" | "cpp" | "h" | "html" | "js")) {
+                out.push(p);
             }
         }
     }

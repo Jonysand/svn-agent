@@ -24,7 +24,7 @@ pub struct DaemonInfo {
 }
 
 pub fn daemon_build_id() -> String {
-    format!("{}:{}", env!("CARGO_PKG_VERSION"), crate::review::ui_html().as_bytes().iter().fold(0u64, |a, &b| a.wrapping_mul(131).wrapping_add(b as u64)))
+    format!("{}:{}", env!("CARGO_PKG_VERSION"), env!("SVNAGENT_CODE_HASH"))
 }
 
 fn daemon_info_path(data_dir: &Path) -> PathBuf {

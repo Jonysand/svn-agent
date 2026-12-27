@@ -49,7 +49,7 @@ fn b_arg(args: &Value, key: &str, default: bool) -> bool {
 }
 
 pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Value, String> {
-    if matches!(name, "cat" | "cat_many" | "ls" | "grep" | "compare" | "find_paths") {
+    if matches!(name, "cat" | "cat_many" | "ls" | "compare" | "find_paths") {
         let _ = engine.wc_index.ensure_loaded(&[]);
     }
     match name {
@@ -321,16 +321,39 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
             engine.blame(url, peg, start, end)
         }
         "grep" | "search" => {
-            let _ = engine.wc_index.ensure_loaded(&[]);
             let target = target_or_default(engine, args, &["url", "target"]);
             let pattern = s_arg(args, "pattern").or_else(|| s_arg(args, "query")).ok_or("grep requires 'pattern'")?;
-            let max_files = i_arg(args, "max_files", 2000).max(1) as usize;
+            // 0 means no hard cap (never silently drop cross-directory matches by default).
+            let max_files = i_arg(args, "max_files", 0).max(0) as usize;
             let max_hits = i_arg(args, "max_hits", 200).max(1) as usize;
             let ext = s_arg(args, "ext").or_else(|| s_arg(args, "extension"));
-            let max_depth = i_arg(args, "max_depth_dirs", 4).max(0) as usize;
+            let max_depth = i_arg(args, "max_depth_dirs", 0).max(0) as usize;
             let path_pat = s_arg(args, "path_pattern").or_else(|| s_arg(args, "glob_like"));
             let ci = b_arg(args, "case_insensitive", false);
-            engine.grep(&target, pattern, max_files, max_hits, ext, max_depth, path_pat, ci)
+            let mut exclude_dirs = str_list_arg(args, "exclude_dirs");
+            for e in str_list_arg(args, "exclude_dir") {
+                if !exclude_dirs.contains(&e) {
+                    exclude_dirs.push(e);
+                }
+            }
+            let opts = crate::search::GrepOptions {
+                max_files,
+                max_hits,
+                file_ext: ext.map(|s| s.to_string()),
+                max_depth_dirs: max_depth,
+                path_pattern: path_pat.map(|s| s.to_string()),
+                case_insensitive: ci,
+                rev: i_arg(args, "rev", -1),
+                max_file_size: i_arg(args, "max_file_size", 2 * 1024 * 1024).max(0),
+                include_binary: b_arg(args, "include_binary", false),
+                exclude_dirs,
+                enum_time_budget_ms: i_arg(args, "enum_time_budget_ms", 25_000).max(0) as u64,
+                use_local_wc: false,
+                concurrency: i_arg(args, "concurrency", 16).clamp(1, 16) as usize,
+                read_mode: s_arg(args, "read_mode").unwrap_or("auto").to_string(),
+                code_only: b_arg(args, "code_only", false),
+            };
+            engine.grep_with_options(&target, pattern, &opts)
         }
         "edit" | "edit_remote" => {
             if b_arg(args, "review", false) {
@@ -741,17 +764,23 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_grep",
-            "description": "Regex content search across remote SVN code files without full checkout. Use path_pattern (regex on file path) to narrow candidates BEFORE fetching file contents. For locating files/directories by name, prefer svn_find_paths.",
+            "description": "Pure-remote zero-checkout regex content search across SVN files (never reads local WC). Pinned to one HEAD rev. path_pattern matches the path RELATIVE to `url` (e.g. ^(pkg_a|pkg_b/sub)/) with zero-false-negative NFA directory pruning, so cross-directory patterns stay fast and complete. Binary extensions and files > max_file_size (default 2MiB) are skipped and reported in skipped_* counts with `complete` flag; check `complete` or `skipped_large_files` if you need exhaustive certainty.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string"},
-                    "pattern": {"type": "string"},
-                    "path_pattern": {"type": "string", "description": "Regex on file path/name to pre-filter candidates before reading content (e.g. 'file_sync_manager')"},
+                    "url": {"type": "string", "description": "Remote file or directory SVN URL (full URL recommended)"},
+                    "pattern": {"type": "string", "description": "Regex matched against each line of file content"},
+                    "path_pattern": {"type": "string", "description": "Regex on file path RELATIVE to `url` (POSIX '/', e.g. '^(core|pkg_a)/' or 'config\\.py$'). Prunes irrelevant remote directories before any file download."},
                     "ext": {"type": "string", "description": "file suffix filter e.g. '.py'"},
-                    "max_files": {"type": "integer", "default": 2000},
+                    "exclude_dirs": {"type": "array", "items": {"type": "string"}, "description": "Directory names to skip (e.g. ['Lib','Doc'])"},
+                    "max_files": {"type": "integer", "default": 0, "description": "Max candidate files to scan (0 = no cap, recommended to avoid silent truncation)"},
                     "max_hits": {"type": "integer", "default": 200},
-                    "max_depth_dirs": {"type": "integer", "default": 4},
+                    "max_depth_dirs": {"type": "integer", "default": 0, "description": "Max subdirectory depth to descend (0 = unlimited, default unlimited for zero misses)"},
+                    "rev": {"type": "integer", "default": -1, "description": "Revision to scan (-1 = current HEAD)"},
+                    "max_file_size": {"type": "integer", "default": 2097152, "description": "Skip files larger than this many bytes before downloading (0 = unlimited)"},
+                    "include_binary": {"type": "boolean", "default": false, "description": "Include binary-extension files and NUL-containing files in scan"},
+                    "code_only": {"type": "boolean", "default": false, "description": "Skip well-known auto-generated data table dirs (data/, Lib, Doc, openspec, pycharm_debug). Default false = never exclude silently."},
+                    "read_mode": {"type": "string", "enum": ["auto", "stream"], "default": "auto", "description": "auto = parallel RA per candidate file (fast & predictable); stream = svndiff directory streaming for dense pure-text dirs"},
                     "case_insensitive": {"type": "boolean", "default": false}
                 },
                 "required": ["url", "pattern"]

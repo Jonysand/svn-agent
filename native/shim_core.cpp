@@ -518,6 +518,348 @@ SHIM_EXPORT char *shim_get_dir(void *sess_h, const char *path, int64_t rev, char
     return out;
 }
 
+// Compact dirent JSON array for high-throughput tree indexing:
+// {"rev":<fetched_rev>,"entries":[["name",kind,size,created_rev], ...]}
+// Only requests KIND | SIZE | CREATED_REV (skips author/time strings on the wire and in JSON).
+SHIM_EXPORT char *shim_get_dir_fast(void *sess_h, const char *path, int64_t rev, char **err_out) {
+    ShSession *s = (ShSession *)sess_h;
+    std::string srel, rrel;
+    if (!sh_resolve_url_to_relpaths(s, path ? path : "", srel, rrel, s->scratch)) {
+        apr_pool_clear(s->scratch);
+        if (err_out) *err_out = sh_dup_cstr("Path is outside session URL");
+        return NULL;
+    }
+    apr_hash_t *dirents = NULL;
+    svn_revnum_t fetched = 0;
+    uint32_t fields = SVN_DIRENT_KIND | SVN_DIRENT_SIZE | SVN_DIRENT_CREATED_REV;
+    svn_error_t *e = svn_ra_get_dir2(s->ra, &dirents, &fetched, NULL, srel.c_str(), (svn_revnum_t)rev, fields, s->scratch);
+    if (e) {
+        if (err_out) *err_out = sh_format_err(e);
+        apr_pool_clear(s->scratch);
+        return NULL;
+    }
+    std::string json = "{\"rev\":";
+    json += std::to_string((long long)fetched);
+    json += ",\"entries\":[";
+    bool first = true;
+    apr_hash_index_t *hi;
+    for (hi = apr_hash_first(s->scratch, dirents); hi; hi = apr_hash_next(hi)) {
+        const void *k = NULL; void *v = NULL;
+        apr_hash_this(hi, &k, NULL, &v);
+        svn_dirent_t *d = (svn_dirent_t *)v;
+        if (!first) json += ",";
+        first = false;
+        json += "[";
+        json += sh_json_escape(k ? (const char *)k : "");
+        json += "," + std::to_string((int)d->kind);
+        json += "," + std::to_string((long long)d->size);
+        json += "," + std::to_string((long long)d->created_rev);
+        json += "]";
+    }
+    json += "]}";
+    char *out = sh_dup_cstr(json.c_str());
+    apr_pool_clear(s->scratch);
+    return out;
+}
+
+// Raw file fetch without computing MD5 or building props JSON. Returns malloc'd buffer (*out_len bytes).
+SHIM_EXPORT char *shim_get_file_raw(void *sess_h, const char *path, int64_t rev, size_t *out_len, int64_t *committed_rev_out, char **err_out) {
+    ShSession *s = (ShSession *)sess_h;
+    if (committed_rev_out) *committed_rev_out = 0;
+    std::string srel, rrel;
+    if (!sh_resolve_url_to_relpaths(s, path ? path : "", srel, rrel, s->scratch)) {
+        apr_pool_clear(s->scratch);
+        if (err_out) *err_out = sh_dup_cstr("Path is outside session URL");
+        return NULL;
+    }
+    svn_stringbuf_t *sb = svn_stringbuf_create_empty(s->scratch);
+    svn_stream_t *st = svn_stream_from_stringbuf(sb, s->scratch);
+    svn_revnum_t frev = 0;
+    apr_hash_t *props = NULL;
+    svn_error_t *e = svn_ra_get_file(s->ra, srel.c_str(), (svn_revnum_t)rev, st, &frev, &props, s->scratch);
+    if (e) {
+        if (err_out) *err_out = sh_format_err(e);
+        apr_pool_clear(s->scratch);
+        return NULL;
+    }
+    if (committed_rev_out) {
+        const char *cr = sh_hash_str(props, "svn:entry:committed-rev");
+        *committed_rev_out = cr ? (int64_t)atoll(cr) : (int64_t)frev;
+    }
+    char *buf = sh_dup_buf(sb->data, sb->len, out_len);
+    apr_pool_clear(s->scratch);
+    return buf;
+}
+
+// ---------------- Zero-checkout streaming tree grep via svn_ra_do_update3 + custom memory editor ----------------
+// Protocol: session anchored at target directory URL; single clean report:
+//   set_path("", head_rev, svn_depth_infinity, start_empty=TRUE) -> server streams fulltext of all files
+//   in that subtree in one connection (compressed svndiff windows), ZERO local WC needed.
+
+typedef int (*ShStreamFileCb)(const char *relpath, const char *data, size_t len, int64_t committed_rev, void *cb_baton);
+
+struct ShGrepEditBaton {
+    int64_t target_rev = 0;
+    bool stop_requested = false;
+    bool cb_enabled = true;
+    ShStreamFileCb cb = NULL;
+    void *cb_baton = NULL;
+    int files_streamed = 0;
+    int files_decoded = 0;
+    int64_t max_decode_size = 0;
+};
+
+struct ShGrepDirBaton {
+    ShGrepEditBaton *eb = NULL;
+    std::string relpath;
+};
+
+struct ShGrepFileBaton {
+    ShGrepEditBaton *eb = NULL;
+    std::string relpath;
+    int64_t crev = 0;
+    int64_t file_size = -1;
+    bool skip = false;
+    apr_pool_t *pool = NULL;
+    svn_stringbuf_t *sb = NULL;
+};
+
+static svn_error_t *sg_set_target_rev(void *edit_baton, svn_revnum_t target_rev, apr_pool_t *scratch_pool) {
+    ShGrepEditBaton *eb = (ShGrepEditBaton *)edit_baton;
+    eb->target_rev = (int64_t)target_rev;
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_open_root(void *edit_baton, svn_revnum_t base_revision, apr_pool_t *result_pool, void **root_baton) {
+    ShGrepEditBaton *eb = (ShGrepEditBaton *)edit_baton;
+    ShGrepDirBaton *db = new ShGrepDirBaton();
+    db->eb = eb;
+    db->relpath = "";
+    *root_baton = db;
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_add_directory(const char *path, void *parent_baton, const char *copyfrom_path, svn_revnum_t copyfrom_revision, apr_pool_t *result_pool, void **child_baton) {
+    ShGrepDirBaton *pdb = (ShGrepDirBaton *)parent_baton;
+    ShGrepDirBaton *db = new ShGrepDirBaton();
+    db->eb = pdb->eb;
+    db->relpath = path ? path : "";
+    *child_baton = db;
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_open_directory(const char *path, void *parent_baton, svn_revnum_t base_revision, apr_pool_t *result_pool, void **child_baton) {
+    ShGrepDirBaton *pdb = (ShGrepDirBaton *)parent_baton;
+    ShGrepDirBaton *db = new ShGrepDirBaton();
+    db->eb = pdb->eb;
+    db->relpath = path ? path : "";
+    *child_baton = db;
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_close_directory(void *dir_baton, apr_pool_t *scratch_pool) {
+    ShGrepDirBaton *db = (ShGrepDirBaton *)dir_baton;
+    delete db;
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_delete_entry(const char *path, svn_revnum_t revision, void *parent_baton, apr_pool_t *scratch_pool) {
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_absent_directory(const char *path, void *parent_baton, apr_pool_t *scratch_pool) {
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_absent_file(const char *path, void *parent_baton, apr_pool_t *scratch_pool) {
+    return SVN_NO_ERROR;
+}
+
+static bool sg_is_binary_name(const std::string &p) {
+    size_t dot = p.rfind('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = p.substr(dot);
+    for (size_t i = 0; i < ext.size(); i++) ext[i] = (char)tolower((unsigned char)ext[i]);
+    static const char *bin_exts[] = {
+        ".exe", ".dll", ".pdb", ".lib", ".exp", ".ilk", ".obj", ".o", ".a", ".so", ".dylib", ".pyc", ".pyd", ".pyo",
+        ".class", ".jar", ".apk", ".ipa", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".dds", ".ico", ".webp",
+        ".psd", ".tif", ".tiff", ".zip", ".7z", ".rar", ".gz", ".bz2", ".xz", ".zst", ".lz4", ".tar",
+        ".mp3", ".wav", ".ogg", ".wma", ".mp4", ".mov", ".avi", ".mkv", ".flv", ".webm", ".pdf", ".fbx",
+        ".pak", ".bundle", ".asset", ".skeleton", ".mesh", ".model", ".material", ".hmat", ".anim", ".uasset",
+        ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ttf", ".otf", ".woff", ".woff2", ".dat", NULL
+    };
+    for (int i = 0; bin_exts[i]; i++) {
+        if (ext == bin_exts[i]) return true;
+    }
+    return false;
+}
+
+static svn_error_t *sg_file_open_common(const char *path, ShGrepDirBaton *pdb, void **file_baton) {
+    apr_pool_t *fp = svn_pool_create(NULL);
+    ShGrepFileBaton *fb = new ShGrepFileBaton();
+    fb->eb = pdb->eb;
+    fb->relpath = path ? path : "";
+    fb->pool = fp;
+    fb->sb = NULL;
+    fb->skip = sg_is_binary_name(fb->relpath);
+    *file_baton = fb;
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_add_file(const char *path, void *parent_baton, const char *copyfrom_path, svn_revnum_t copyfrom_revision, apr_pool_t *result_pool, void **file_baton) {
+    return sg_file_open_common(path, (ShGrepDirBaton *)parent_baton, file_baton);
+}
+
+static svn_error_t *sg_open_file(const char *path, void *parent_baton, svn_revnum_t base_revision, apr_pool_t *result_pool, void **file_baton) {
+    return sg_file_open_common(path, (ShGrepDirBaton *)parent_baton, file_baton);
+}
+
+static svn_error_t *sg_apply_textdelta(void *file_baton, const char *base_checksum, apr_pool_t *result_pool, svn_txdelta_window_handler_t *handler, void **handler_baton) {
+    ShGrepFileBaton *fb = (ShGrepFileBaton *)file_baton;
+    ShGrepEditBaton *eb = fb->eb;
+    if (fb->skip || eb->stop_requested || !eb->cb_enabled || (eb->max_decode_size > 0 && fb->file_size > eb->max_decode_size)) {
+        *handler = svn_delta_noop_window_handler;
+        *handler_baton = NULL;
+        return SVN_NO_ERROR;
+    }
+    fb->sb = svn_stringbuf_create_empty(fb->pool);
+    svn_stream_t *tstream = svn_stream_from_stringbuf(fb->sb, fb->pool);
+    svn_stringbuf_t *empty_src = svn_stringbuf_create_empty(fb->pool);
+    svn_stream_t *sstream = svn_stream_from_stringbuf(empty_src, fb->pool);
+    svn_txdelta_apply(sstream, tstream, NULL, fb->relpath.c_str(), fb->pool, handler, handler_baton);
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_change_file_prop(void *file_baton, const char *name, const svn_string_t *value, apr_pool_t *scratch_pool) {
+    ShGrepFileBaton *fb = (ShGrepFileBaton *)file_baton;
+    if (name && value && value->data) {
+        if (strcmp(name, "svn:entry:committed-rev") == 0) {
+            fb->crev = atoll(value->data);
+        } else if (strcmp(name, "svn:entry:wc:file-size") == 0) {
+            fb->file_size = atoll(value->data);
+        } else if (strcmp(name, SVN_PROP_MIME_TYPE) == 0) {
+            if (strstr(value->data, "octet-stream") != NULL) fb->skip = true;
+        }
+    }
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_close_file(void *file_baton, const char *text_checksum, apr_pool_t *scratch_pool) {
+    ShGrepFileBaton *fb = (ShGrepFileBaton *)file_baton;
+    ShGrepEditBaton *eb = fb->eb;
+    eb->files_streamed++;
+    if (fb->sb && !fb->skip) {
+        eb->files_decoded++;
+        if (!eb->stop_requested && eb->cb_enabled && eb->cb) {
+            const char *data = fb->sb->data ? fb->sb->data : "";
+            int stop = eb->cb(fb->relpath.c_str(), data, fb->sb->len, fb->crev, eb->cb_baton);
+            if (stop) {
+                eb->stop_requested = true;
+                eb->cb_enabled = false;
+            }
+        }
+    }
+    apr_pool_destroy(fb->pool);
+    delete fb;
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_close_edit(void *edit_baton, apr_pool_t *scratch_pool) {
+    return SVN_NO_ERROR;
+}
+
+static svn_error_t *sg_abort_edit(void *edit_baton, apr_pool_t *scratch_pool) {
+    return SVN_NO_ERROR;
+}
+
+SHIM_EXPORT char *shim_ra_stream_files(
+    void *sess_h,
+    int64_t target_rev,
+    const char *exclude_dirs_csv,
+    int64_t max_decode_size,
+    ShStreamFileCb cb,
+    void *cb_baton,
+    char **err_out
+) {
+    ShSession *s = (ShSession *)sess_h;
+    apr_pool_t *pool = svn_pool_create(NULL);
+    apr_pool_t *scratch = svn_pool_create(pool);
+
+    svn_revnum_t rev_to = target_rev;
+    if (rev_to < 0) {
+        svn_error_t *le = svn_ra_get_latest_revnum(s->ra, &rev_to, scratch);
+        if (le) { if (err_out) *err_out = sh_format_err(le); svn_error_clear(le); apr_pool_destroy(pool); return NULL; }
+    }
+
+    svn_delta_editor_t *ed = svn_delta_default_editor(pool);
+    ed->set_target_revision = sg_set_target_rev;
+    ed->open_root = sg_open_root;
+    ed->add_directory = sg_add_directory;
+    ed->open_directory = sg_open_directory;
+    ed->close_directory = sg_close_directory;
+    ed->delete_entry = sg_delete_entry;
+    ed->absent_directory = sg_absent_directory;
+    ed->add_file = sg_add_file;
+    ed->open_file = sg_open_file;
+    ed->apply_textdelta = sg_apply_textdelta;
+    ed->change_file_prop = sg_change_file_prop;
+    ed->close_file = sg_close_file;
+    ed->absent_file = sg_absent_file;
+    ed->close_edit = sg_close_edit;
+    ed->abort_edit = sg_abort_edit;
+
+    ShGrepEditBaton eb;
+    eb.cb = cb;
+    eb.cb_baton = cb_baton;
+    eb.target_rev = (int64_t)rev_to;
+    eb.max_decode_size = max_decode_size;
+
+    const svn_ra_reporter3_t *reporter = NULL;
+    void *report_baton = NULL;
+
+    svn_error_t *err = svn_ra_do_update3(
+        s->ra, &reporter, &report_baton, rev_to, "", svn_depth_infinity,
+        FALSE /* send_copyfrom_args */, FALSE /* ignore_ancestry */,
+        ed, &eb, pool, scratch
+    );
+
+    if (!err) {
+        // Single clean report on session root at exact rev_to: server streams fulltext of all files
+        // in this subtree. Client-side callback filters exact candidate paths.
+        err = reporter->set_path(report_baton, "", rev_to, svn_depth_infinity, TRUE, NULL, scratch);
+        if (!err) {
+            err = reporter->finish_report(report_baton, scratch);
+        }
+    }
+
+    bool stopped_early = eb.stop_requested;
+    int files_streamed = eb.files_streamed;
+    int files_decoded = eb.files_decoded;
+    if (err && stopped_early) {
+        svn_error_clear(err);
+        err = NULL;
+    }
+
+    char *out = NULL;
+    if (err) {
+        if (err_out) *err_out = sh_format_err(err);
+        svn_error_clear(err);
+    } else {
+        std::string j = "{\"files_streamed\":";
+        j += std::to_string(files_streamed);
+        j += ",\"files_decoded\":";
+        j += std::to_string(files_decoded);
+        j += ",\"stopped_early\":";
+        j += stopped_early ? "true" : "false";
+        j += ",\"rev\":";
+        j += std::to_string((long long)rev_to);
+        j += "}";
+        out = sh_dup_cstr(j.c_str());
+    }
+    apr_pool_destroy(pool);
+    return out;
+}
+
 SHIM_EXPORT char *shim_stat(void *sess_h, const char *path, int64_t rev, char **err_out) {
     ShSession *s = (ShSession *)sess_h;
     std::string srel, rrel;

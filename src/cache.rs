@@ -126,7 +126,15 @@ impl CacheManager {
                  entries_json TEXT NOT NULL,
                  cached_at INTEGER NOT NULL,
                  PRIMARY KEY (url, bucket_start, bucket_end)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS rt_dir_cache (
+                 url TEXT NOT NULL,
+                 rev INTEGER NOT NULL,
+                 entries_json TEXT NOT NULL,
+                 cached_at INTEGER NOT NULL,
+                 PRIMARY KEY (url, rev)
+             );
+             CREATE INDEX IF NOT EXISTS idx_rt_dir_url_rev ON rt_dir_cache(url, rev DESC);",
         )
         .map_err(|e| format!("init sqlite schema failed: {}", e))?;
         Ok(Self { data_dir, cas_dir, conn: Arc::new(Mutex::new(conn)) })
@@ -146,11 +154,12 @@ impl CacheManager {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        // Write atomically via temp file in same dir
+        // Write atomically via temp file in same dir. Do NOT fsync: CAS blobs are rebuildable remote caches,
+        // and thousands of fsync calls per batch serialize disk I/O for no correctness gain.
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         if let Ok(mut f) = fs::File::create(&tmp) {
             if f.write_all(data).is_ok() {
-                let _ = f.sync_all();
+                drop(f);
                 let _ = fs::rename(&tmp, &path);
             }
         }
@@ -219,6 +228,70 @@ impl CacheManager {
             "INSERT OR REPLACE INTO path_rev(url, rev, fetched_rev, committed_rev, kind, size, blob_key) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![url, rev, fetched_rev, committed_rev, kind, size, blob_key],
         );
+    }
+
+    /// Batch-record downloaded blobs in `path_rev` inside a single SQLite transaction.
+    pub fn record_paths_batch(&self, rows: &[(String, i64, i64, i64, i32, i64, String)]) {
+        if rows.is_empty() {
+            return;
+        }
+        let mut c = self.conn.lock().unwrap();
+        let run = |c: &mut Connection| -> rusqlite::Result<()> {
+            let tx = c.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO path_rev(url, rev, fetched_rev, committed_rev, kind, size, blob_key) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                )?;
+                for r in rows {
+                    stmt.execute(params![&r.0, r.1, r.2, r.3, r.4, r.5, &r.6])?;
+                }
+            }
+            tx.commit()
+        };
+        let _ = run(&mut c);
+    }
+
+    pub fn get_dir_cache_exact(&self, url: &str, rev: i64) -> Option<serde_json::Value> {
+        let c = self.conn.lock().unwrap();
+        let s: rusqlite::Result<String> = c.query_row(
+            "SELECT entries_json FROM rt_dir_cache WHERE url=?1 AND rev=?2",
+            params![url, rev],
+            |r| r.get(0),
+        );
+        s.ok().and_then(|txt| serde_json::from_str(&txt).ok())
+    }
+
+    pub fn get_dir_cache_latest(&self, url: &str, max_rev: i64) -> Option<(i64, serde_json::Value)> {
+        let c = self.conn.lock().unwrap();
+        let r: rusqlite::Result<(i64, String)> = c.query_row(
+            "SELECT rev, entries_json FROM rt_dir_cache WHERE url=?1 AND rev<=?2 ORDER BY rev DESC LIMIT 1",
+            params![url, max_rev],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        );
+        r.ok().and_then(|(rev, txt)| serde_json::from_str(&txt).ok().map(|v| (rev, v)))
+    }
+
+    pub fn put_dir_cache_batch(&self, items: &[(String, i64, serde_json::Value)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut c = self.conn.lock().unwrap();
+        let run = |c: &mut Connection| -> rusqlite::Result<()> {
+            let tx = c.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR REPLACE INTO rt_dir_cache(url, rev, entries_json, cached_at) VALUES(?1,?2,?3,?4)",
+                )?;
+                let now = now_secs();
+                for (u, rev, v) in items {
+                    if let Ok(s) = serde_json::to_string(v) {
+                        stmt.execute(params![u, rev, s, now])?;
+                    }
+                }
+            }
+            tx.commit()
+        };
+        let _ = run(&mut c);
     }
 
     pub fn lookup_path_blob(&self, url: &str, rev: i64) -> Option<(i64, i64, i64, String)> {

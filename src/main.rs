@@ -8,6 +8,8 @@ mod engine;
 mod ffi;
 mod mcp;
 mod merge;
+mod path_filter;
+mod remote_tree;
 mod review;
 mod search;
 mod tools;
@@ -56,7 +58,7 @@ enum Commands {
     /// Cat a remote file URL (or relative path inside repo)
     Cat {
         url: String,
-        #[arg(short = 'r', long, default_value = "-1")]
+        #[arg(short = 'r', long, default_value = "-1", allow_hyphen_values = true)]
         rev: i64,
         #[arg(long, default_value = "1")]
         line_start: i64,
@@ -132,12 +134,35 @@ enum Commands {
         ext: Option<String>,
         #[arg(long)]
         path_pattern: Option<String>,
-        #[arg(long, default_value = "2000")]
+        /// Max candidate files to scan (0 = unlimited, never silently truncate cross-directory hits)
+        #[arg(long, default_value = "0")]
         max_files: usize,
         #[arg(long, default_value = "200")]
         max_hits: usize,
-        #[arg(long, default_value = "4")]
+        /// Max subdirectory depth to descend (0 = unlimited)
+        #[arg(long, default_value = "0")]
         max_depth_dirs: usize,
+        /// Skip files larger than this many bytes before downloading (default 2 MiB, 0 = unlimited)
+        #[arg(long, default_value = "2097152")]
+        max_file_size: i64,
+        /// Include binary-extension files and files containing NUL bytes
+        #[arg(long, default_value = "false")]
+        include_binary: bool,
+        /// Directory names to skip (repeatable)
+        #[arg(long = "exclude-dir")]
+        exclude_dirs: Vec<String>,
+        /// Revision to scan (-1 = HEAD)
+        #[arg(short = 'r', long, default_value = "-1")]
+        rev: i64,
+        /// Max milliseconds for candidate enumeration before returning partial results (0 = unlimited)
+        #[arg(long, default_value = "25000")]
+        enum_time_budget_ms: u64,
+        /// File content read mode: auto/ra (default: parallel RA per file) or stream (opt-in directory svndiff streaming)
+        #[arg(long, default_value = "auto")]
+        read_mode: String,
+        /// Explicit opt-in to skip auto-generated data table directories (data/, Lib, Doc, openspec, pycharm_debug)
+        #[arg(long, default_value = "false")]
+        code_only: bool,
         #[arg(long, default_value = "false")]
         case_insensitive: bool,
     },
@@ -605,9 +630,16 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
         Commands::Blame { url, start_rev, end_rev } => {
             Ok(("blame", json!({"url": url, "start_rev": start_rev, "end_rev": end_rev})))
         }
-        Commands::Grep { url, pattern, ext, path_pattern, max_files, max_hits, max_depth_dirs, case_insensitive } => Ok((
+        Commands::Grep { url, pattern, ext, path_pattern, max_files, max_hits, max_depth_dirs, max_file_size, include_binary, exclude_dirs, rev, enum_time_budget_ms, read_mode, code_only, case_insensitive } => Ok((
             "grep",
-            json!({"url": url, "pattern": pattern, "ext": ext, "path_pattern": path_pattern, "max_files": max_files, "max_hits": max_hits, "max_depth_dirs": max_depth_dirs, "case_insensitive": case_insensitive}),
+            json!({
+                "url": url, "pattern": pattern, "ext": ext, "path_pattern": path_pattern,
+                "max_files": max_files, "max_hits": max_hits, "max_depth_dirs": max_depth_dirs,
+                "max_file_size": max_file_size, "include_binary": include_binary,
+                "exclude_dirs": exclude_dirs, "rev": rev, "enum_time_budget_ms": enum_time_budget_ms,
+                "read_mode": read_mode, "code_only": code_only,
+                "case_insensitive": case_insensitive,
+            }),
         )),
         Commands::Compare { url1, url2, subpath, rev1, rev2, depth, mode, ignore_props, max_fulltext_files, with_diff, review, no_open, html_out } => {
             Ok(("compare", json!({

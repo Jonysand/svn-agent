@@ -23,6 +23,24 @@ extern "C" {
     fn shim_get_latest_rev(sess: *mut c_void, err_out: *mut *mut c_char) -> i64;
     fn shim_get_repos_root(sess: *mut c_void, err_out: *mut *mut c_char) -> *mut c_char;
     fn shim_get_dir(sess: *mut c_void, path: *const c_char, rev: i64, err_out: *mut *mut c_char) -> *mut c_char;
+    fn shim_get_dir_fast(sess: *mut c_void, path: *const c_char, rev: i64, err_out: *mut *mut c_char) -> *mut c_char;
+    fn shim_get_file_raw(
+        sess: *mut c_void,
+        path: *const c_char,
+        rev: i64,
+        out_len: *mut usize,
+        committed_rev_out: *mut i64,
+        err_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn shim_ra_stream_files(
+        sess: *mut c_void,
+        target_rev: i64,
+        exclude_dirs_csv: *const c_char,
+        max_decode_size: i64,
+        cb: extern "C" fn(*const c_char, *const std::os::raw::c_char, usize, i64, *mut c_void) -> c_int,
+        cb_baton: *mut c_void,
+        err_out: *mut *mut c_char,
+    ) -> *mut c_char;
     fn shim_stat(sess: *mut c_void, path: *const c_char, rev: i64, err_out: *mut *mut c_char) -> *mut c_char;
     fn shim_get_file(
         sess: *mut c_void,
@@ -274,6 +292,95 @@ impl RawSession {
         }
         let s = unsafe { take_str(p) };
         serde_json::from_str(&s).map_err(|e| format!("parse get_dir json failed: {}: {}", e, s))
+    }
+
+    /// Compact dirent fetch: returns (fetched_rev, Vec<(name, kind, size, changed_rev)>).
+    /// `rel_path` must be relative to the session's current URL (use `""` for session root).
+    pub fn get_dir_fast(&self, rel_path: &str, rev: i64) -> Result<(i64, Vec<(String, i64, i64, i64)>), String> {
+        let cp = CString::new(rel_path).map_err(|e| e.to_string())?;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let p = unsafe { shim_get_dir_fast(self.ptr, cp.as_ptr(), rev, &mut err) };
+        if p.is_null() {
+            return Err(unsafe { take_err(err) });
+        }
+        let s = unsafe { take_str(p) };
+        let v: serde_json::Value = serde_json::from_str(&s).map_err(|e| format!("parse get_dir_fast json: {}", e))?;
+        let fetched = v.get("rev").and_then(|x| x.as_i64()).unwrap_or(rev);
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("entries").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(a) = item.as_array() {
+                    if a.len() >= 4 {
+                        let name = a[0].as_str().unwrap_or("").to_string();
+                        let kind = a[1].as_i64().unwrap_or(0);
+                        let size = a[2].as_i64().unwrap_or(-1);
+                        let crev = a[3].as_i64().unwrap_or(0);
+                        if !name.is_empty() {
+                            out.push((name, kind, size, crev));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((fetched, out))
+    }
+
+    /// Raw file bytes fetch (no MD5 calculation, no props JSON). `rel_path` relative to session URL.
+    pub fn get_file_raw(&self, rel_path: &str, rev: i64) -> Result<(Vec<u8>, i64), String> {
+        let cp = CString::new(rel_path).map_err(|e| e.to_string())?;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let mut len: usize = 0;
+        let mut crev: i64 = 0;
+        let p = unsafe { shim_get_file_raw(self.ptr, cp.as_ptr(), rev, &mut len, &mut crev, &mut err) };
+        if p.is_null() {
+            return Err(unsafe { take_err(err) });
+        }
+        let bytes = unsafe { take_bytes(p, len) };
+        Ok((bytes, crev))
+    }
+
+    /// Stream fulltext of files under `subdirs` (relative paths) or entire session tree if `subdirs` is empty.
+    /// Server pushes all file contents in a single streamed update report (`start_empty=TRUE`), no WC needed.
+    /// The callback `on_file(relpath, bytes, committed_rev)` returns `true` to stop streaming early.
+    pub fn stream_files<F>(&self, target_rev: i64, exclude_dirs: &[String], max_decode_size: i64, on_file: F) -> Result<serde_json::Value, String>
+    where
+        F: FnMut(&str, &[u8], i64) -> bool,
+    {
+        struct CbState<F> {
+            f: F,
+        }
+        extern "C" fn trampoline<F: FnMut(&str, &[u8], i64) -> bool>(
+            relpath: *const c_char,
+            data: *const std::os::raw::c_char,
+            len: usize,
+            crev: i64,
+            baton: *mut c_void,
+        ) -> c_int {
+            let st = unsafe { &mut *(baton as *mut CbState<F>) };
+            let rp = if relpath.is_null() { "" } else { unsafe { CStr::from_ptr(relpath) }.to_str().unwrap_or("") };
+            let bytes: &[u8] = if data.is_null() || len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data as *const u8, len) } };
+            if (st.f)(rp, bytes, crev) { 1 } else { 0 }
+        }
+        let mut state = CbState { f: on_file };
+        let list_str = exclude_dirs.join("\n");
+        let c_list = CString::new(list_str).map_err(|e| e.to_string())?;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let p = unsafe {
+            shim_ra_stream_files(
+                self.ptr,
+                target_rev,
+                c_list.as_ptr(),
+                max_decode_size,
+                trampoline::<F>,
+                &mut state as *mut CbState<F> as *mut c_void,
+                &mut err,
+            )
+        };
+        if p.is_null() {
+            return Err(unsafe { take_err(err) });
+        }
+        let s = unsafe { take_str(p) };
+        serde_json::from_str(&s).map_err(|e| format!("parse stream_files result: {}", e))
     }
 
     pub fn stat(&self, rel_path: &str, rev: i64) -> Result<serde_json::Value, String> {
