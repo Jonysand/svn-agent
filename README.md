@@ -94,7 +94,7 @@ args = ["mcp"]
   }
   ```
 
-重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 29 个工具。
+重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 30 个工具。
 
 ---
 
@@ -127,7 +127,7 @@ args = ["mcp"]
 
 ---
 
-## 5. MCP 工具清单（29 个）
+## 5. MCP 工具清单（30 个）
 
 ### 5.1 远程代码阅读与检索（0 Checkout）
 
@@ -168,8 +168,41 @@ args = ["mcp"]
 
 ## 6. 提交前代码审阅（Review Sheet）
 
-### 6.1 是什么
-改完代码后先生成一份持久化的**审阅单**，自动在浏览器打开清爽的本地审阅界面给你过目，确认后再提交。
+### 6.1 是什么（默认产出跨会话可用的单文件 HTML 审阅包）
+改完代码后先生成一份审阅单，**自动导出一份完全自包含的单文件 HTML 审阅包（`review_html_path`）**，双击即可在浏览器离线审阅 diff，确认后把 HTML 路径交给任意会话的 Agent 直接提交。
+
+#### 跨会话 / Codex 重启后提交（推荐主流程）
+传统在线审阅链接（`http://127.0.0.1:47961/r/<id>?k=...`）依赖本地常驻 HTTP 服务进程和端口，Codex 退出、重启、升级二进制后就可能失效；而 `.html` 审阅包把**全部 diff、原始文件精确字节（base64）、`base_url`/`dst_url`、每个文件的乐观锁 `base_rev`、提交说明、SHA-256 完整性哈希**全部打包进一个 HTML 文件里。
+
+**你只需要做两件事**：
+1. **双击 HTML 文件看 diff**（`file://` 直接打开，**0 网络请求**，不需要本地审阅服务在线）。页面提供：并排 / 行内切换、超宽行左右滑块与联动横滑、字体与字号设置、`n`/`p` 跳上一处/下一处 diff、勾选要提交的文件（默认全勾）、提交说明格式实时提示（**纯审阅模式，无需写任何评论**）。如果勾选了部分文件或改了提交说明，点右侧「**导出确认版 HTML**」或「**复制提交指令给 Agent**」。
+2. **把 HTML 文件路径发给任意会话的 Agent**，说一句话：
+   > 「提交这个审阅 HTML 文件：`D:\...\svn-review-commit-rv-xxx.html`」
+
+Agent 只需调用现有的 `svn_review_commit` 工具（传 `review_file` 参数），或者直接运行 CLI：
+```bash
+# 让 Agent 看这个 HTML 里有什么变更（自动从原始字节重算 diff）
+svn-agent review show --file "D:\path\to\svn-review-commit-xxx.html"
+
+# 服务端事务预演（0 写入，提前检查权限/冲突/提交说明钩子）
+svn-agent review dry-run --file "D:\path\to\svn-review-commit-xxx.html"
+
+# 正式提交（自动校验 SHA-256、乐观锁、防重复提交回执，预演通过后原子提交）
+svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve-first
+
+# 只提交其中一部分文件（例如 f1 和 f3），或临时换提交说明（无需改 HTML）
+svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve-first --files "f1,f3" --message "refs #12345 ..."
+
+# 重新导出某审阅单为 HTML / 把导出文件存到指定路径
+svn-agent review export <review_id> --out "D:\reviews\my-change.html"
+```
+
+**HTML 审阅包的安全与可靠性保证**：
+- **离线永不失效**：不依赖 HTTP 服务端口、`token` 或 `review.json` 目录；跨会话、跨天、Codex 完全重启后仍然可提交，甚至换到另一台装了 `svn-agent` 和凭据的电脑也能提交（零 WC 提交）。
+- **防篡改三重校验**：校验包级 `content_sha256` + 每个文件原始字节 SHA-1 哈希 + **强制检查展示给你的 diff 行与 `new_b64` 原始字节重新计算的 diff 完全一致**（杜绝「看到的是 A，实际提交的是 B」）；给 Agent 的 diff 永远从原始字节实时重算。离线 HTML 打开时也会自动在浏览器内自校验 SHA-256，不一致立即红条警告并禁用导出。
+- **防重复提交账本（Receipt）**：提交成功后写入本地 `<data_dir>/review_receipts/<commit_sha256>.json` 和 HTML 同目录的 `<文件名>.receipt.json`，并把回执状态写回 HTML 本身。同一份内容再次提交时直接返回「此前已提交为 rXXXX，本次未执行写入」，不会写出第二个 revision；在线网页提交与 HTML 提交共用这套防重账本。
+- **未批准/冲突/占位说明硬拦截**：传 `approve_first=true` 才会执行「用户在对话中明确授权」的一步提交；否则仍需在线页面批准；冲突文件、空提交说明或不符合 `message_regex` / `message_placeholder` 的说明一律拒绝。
+- **只读对比包不可提交**：跨分支只读对比（`branch_compare`）同样会导出 HTML 方便存档或发给同事看，但标记 `readonly=true`，后端硬门禁永久拒绝提交。
 
 ![并排 Diff 审阅界面](docs/review_split_diff.png)
 
@@ -228,13 +261,14 @@ args = ["mcp"]
 
 | 工具名 | 作用 |
 |---|---|
-| `svn_review_create` | 通用创建审阅单：`kind` 支持 `edit`（单文件编辑）、`ops`（批量远程操作）、`merge`（跨分支合并预演，`mode` 可选 `zero_wc`/`sparse_wc`）、`wc_local`（审阅已有本地工作副本改动）、`branch_compare`（**只读跨分支对比审阅**，禁止提交/批准） |
+| `svn_review_create` | 通用创建审阅单：**自动生成 `review_html_path` 单文件自包含 HTML**；`kind` 支持 `edit`、`ops`、`merge`（`mode` 可选 `zero_wc`/`sparse_wc`）、`wc_local`、`branch_compare`（只读）；可用 `html_out` 指定 HTML 保存路径 |
 | `svn_review_list` | 列出待审/已批准/已提交/已驳回审阅单 |
-| `svn_review_get` | Agent 读取审阅状态、`review_note`、`files[].comments`、文件 diff |
+| `svn_review_get` | 读取审阅状态与 diff；支持传 `review_id` **或** `review_file`（HTML 审阅包路径） |
 | `svn_review_update` | 按意见修改（`file_id`+`content` 或 `resolved_overrides`），或传 `rebuild` 原地刷新 diff |
-| `svn_review_dry_run` | 执行服务端事务 dry-run 预演（0 写入） |
-| `svn_review_open` | 打开指定审阅单或列表页的浏览器界面 |
-| `svn_review_commit` | 提交已批准审阅单 |
+| `svn_review_dry_run` | 执行服务端事务 dry-run 预演（0 写入）；支持 `review_id` 或 `review_file` |
+| `svn_review_open` | 打开浏览器界面；传 `review_file` 直接以 `file://` 打开离线 HTML（不拉起服务） |
+| `svn_review_commit` | 提交已审阅内容：支持 `review_id` **或 `review_file`（HTML 审阅包路径）**；支持 `message`/`included_files` 覆盖、防重复提交回执、`force_recommit` |
+| `svn_review_export` | 从 `review_id` 或 `review_file` 导出 / 重新导出一份自包含 `.html` 审阅包到指定 `out` 路径 |
 | `svn_review_server` | 管理本地审阅 HTTP 服务（`status`/`start`/`stop`） |
 
 ---
@@ -310,6 +344,13 @@ svn-agent review open <review_id>        # 打开指定审阅单
 svn-agent review show <review_id>        # 查看审阅单 JSON
 svn-agent review dry-run <review_id>     # 服务端事务预演（0 写入）
 svn-agent review commit <review_id>      # 提交已批准审阅单
+
+# 跨会话单文件 HTML 审阅包工作流（无需在线 HTTP 服务）
+svn-agent review create --kind ops --base-url %PY% --ops '[{"action":"put","path":"config.py","content":"X=1\n"}]' --message "refs #12345 ..." --no-open --html-out D:\review.html
+svn-agent review show --file D:\review.html
+svn-agent review dry-run --file D:\review.html
+svn-agent review commit --file D:\review.html --approve-first
+svn-agent review open --file D:\review.html   # 以 file:// 打开本地 HTML，无需服务
 svn-agent review server status
 svn-agent review server stop
 ```
@@ -331,7 +372,13 @@ py -3 tests/e2e_compare_review.py
 # 3. 真实浏览器无头点击回归 + 截图（需要本机安装 Edge 或 Chrome，Node.js 18+）
 node tests/browser_ui_check.mjs
 
-# 4. MCP 协议握手测试（默认离线；设置 SVNAGENT_TEST_REMOTE_URL 后还会测试远端事务回滚）
+# 4. 单文件 HTML 审阅包跨会话 / Codex 重启提交闭环 + 防重复 + 防篡改测试
+py -3 tests/e2e_review_bundle.py
+
+# 5. file:// 离线 HTML 无服务渲染、哈希自校验、导出确认版 HTML 并由另一会话提交测试
+node tests/offline_bundle_browser_check.mjs
+
+# 6. MCP 协议握手测试（默认离线；设置 SVNAGENT_TEST_REMOTE_URL 后还会测试远端事务回滚）
 py -3 tests/verify_remote_https_abort_and_mcp.py
 ```
 

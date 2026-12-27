@@ -19,6 +19,12 @@ pub struct DaemonInfo {
     pub port: u16,
     pub token: String,
     pub started_at: u64,
+    #[serde(default)]
+    pub build_id: String,
+}
+
+pub fn daemon_build_id() -> String {
+    format!("{}:{}", env!("CARGO_PKG_VERSION"), crate::review::ui_html().as_bytes().iter().fold(0u64, |a, &b| a.wrapping_mul(131).wrapping_add(b as u64)))
 }
 
 fn daemon_info_path(data_dir: &Path) -> PathBuf {
@@ -44,6 +50,9 @@ fn write_daemon_info(data_dir: &Path, info: &DaemonInfo) -> Result<(), String> {
 
 pub fn try_daemon_request(data_dir: &Path, method: &str, params: &Value, timeout: Duration) -> Result<Value, String> {
     let info = read_daemon_info(data_dir).ok_or("no daemon.json")?;
+    if info.build_id != daemon_build_id() {
+        return Err("daemon build_id mismatch (stale daemon process); falling back to in-process execution".into());
+    }
     let addr: std::net::SocketAddr = format!("127.0.0.1:{}", info.port).parse().map_err(|e| format!("addr: {:?}", e))?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
         .map_err(|e| format!("connect failed: {}", e))?;
@@ -249,16 +258,11 @@ pub fn run_daemon(repo_root: Option<String>, data_dir: PathBuf) -> Result<(), St
             eng_bg.scan_local_wcs(&[]);
         });
     }
-    {
-        let dd_r = data_dir.clone();
-        thread::spawn(move || {
-            let _ = crate::review::server::ensure_review_server(&dd_r);
-        });
-    }
+    // Do NOT auto-spawn review HTTP server on daemon startup; self-contained HTML bundles work offline without it.
 
     let token = generate_token();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let info = DaemonInfo { pid: std::process::id(), port, token: token.clone(), started_at: now };
+    let info = DaemonInfo { pid: std::process::id(), port, token: token.clone(), started_at: now, build_id: daemon_build_id() };
     write_daemon_info(&data_dir, &info)?;
 
     // Do NOT block startup on head_rev(repo_root): repo root may be authz-restricted or unreachable on some branches.
@@ -325,7 +329,7 @@ fn handle_conn(stream: TcpStream, engine: Arc<SvnEngine>, token: String, running
         let params = req.get("params").cloned().unwrap_or(json!({}));
 
         let result: Result<Value, String> = match method {
-            "ping" => Ok(json!({"pong": true})),
+            "ping" => Ok(json!({"pong": true, "build_id": daemon_build_id()})),
             "status" => Ok(json!({
                 "pid": std::process::id(),
                 "repo_root": engine.repo_root,

@@ -169,6 +169,9 @@ enum Commands {
         /// Do not auto-open browser when --review is used
         #[arg(long)]
         no_open: bool,
+        /// Custom output path for the exported self-contained HTML review bundle
+        #[arg(long = "html-out")]
+        html_out: Option<String>,
     },
     /// Find files/directories by name regex via parallel remote ls (zero checkout)
     FindPaths {
@@ -320,6 +323,9 @@ enum ReviewAction {
         /// Do not auto-open browser
         #[arg(long)]
         no_open: bool,
+        /// Custom output path for the self-contained HTML review bundle
+        #[arg(long = "html-out")]
+        html_out: Option<String>,
     },
     /// List review artifacts
     List {
@@ -330,7 +336,10 @@ enum ReviewAction {
     },
     /// Show review detail (with diffs)
     Show {
-        id: String,
+        id: Option<String>,
+        /// Path to a self-contained .html review bundle
+        #[arg(long = "file")]
+        file: Option<String>,
         /// Omit diffs and only show summary
         #[arg(long, default_value = "false")]
         brief: bool,
@@ -338,22 +347,45 @@ enum ReviewAction {
     /// Open browser UI for a review or list page
     Open {
         id: Option<String>,
+        /// Open a self-contained .html review bundle directly (file://, no server needed)
+        #[arg(long = "file")]
+        file: Option<String>,
     },
     /// Run server-side transaction dry-run (0 writes)
     DryRun {
-        id: String,
+        id: Option<String>,
+        /// Path to a self-contained .html review bundle
+        #[arg(long = "file")]
+        file: Option<String>,
         #[arg(long)]
         message: Option<String>,
     },
-    /// Approve and commit a review
+    /// Export a self-contained single-file HTML review bundle
+    Export {
+        id: Option<String>,
+        /// Input HTML bundle to re-export
+        #[arg(long = "file")]
+        file: Option<String>,
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Commit a reviewed HTML bundle or review ID
     Commit {
-        id: String,
+        id: Option<String>,
+        /// Path to a self-contained .html review bundle
+        #[arg(long = "file")]
+        file: Option<String>,
         #[arg(long)]
         message: Option<String>,
+        /// Comma-separated file IDs (f1,f3) or paths to include (HTML bundle commit)
+        #[arg(long)]
+        files: Option<String>,
         #[arg(long, default_value = "false")]
         approve_first: bool,
         #[arg(long, default_value = "false")]
         allow_placeholder_message: bool,
+        #[arg(long, default_value = "false")]
+        force_recommit: bool,
     },
     /// Run or manage the standalone local review UI HTTP server
     Server {
@@ -561,13 +593,13 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
             "grep",
             json!({"url": url, "pattern": pattern, "ext": ext, "path_pattern": path_pattern, "max_files": max_files, "max_hits": max_hits, "max_depth_dirs": max_depth_dirs, "case_insensitive": case_insensitive}),
         )),
-        Commands::Compare { url1, url2, subpath, rev1, rev2, depth, mode, ignore_props, max_fulltext_files, with_diff, review, no_open } => {
+        Commands::Compare { url1, url2, subpath, rev1, rev2, depth, mode, ignore_props, max_fulltext_files, with_diff, review, no_open, html_out } => {
             Ok(("compare", json!({
                 "url1": url1, "url2": url2, "subpath": subpath,
                 "rev1": rev1.unwrap_or(-1), "rev2": rev2.unwrap_or(-1),
                 "depth": depth, "mode": mode, "ignore_props": ignore_props,
                 "max_fulltext_files": max_fulltext_files, "include_diffs": *with_diff,
-                "review": review, "open": !no_open,
+                "review": review, "open": !no_open, "html_out": html_out,
             })))
         }
         Commands::FindPaths { url, pattern, max_depth, max_results, exclude_dirs, ext } => Ok((
@@ -676,7 +708,7 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
             Ok((static_name, obj))
         }
         Commands::Review { action } => match action {
-            ReviewAction::Create { kind, url, old, new, from_file, base_url, ops, src, dst, revs, issue, wc_path, mode, title, message, no_open } => {
+            ReviewAction::Create { kind, url, old, new, from_file, base_url, ops, src, dst, revs, issue, wc_path, mode, title, message, no_open, html_out } => {
                 let k = if kind.is_empty() {
                     if ops.is_some() { "ops" } else if dst.is_some() { "merge" } else if wc_path.is_some() { "wc_local" } else { "edit" }
                 } else { kind.as_str() };
@@ -703,16 +735,45 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 }
                 if let Some(i) = issue { v["issue"] = json!(i); }
                 if let Some(w) = wc_path { v["wc_path"] = json!(w); }
+                if let Some(h) = html_out { v["html_out"] = json!(h); }
                 Ok(("review_create", v))
             }
             ReviewAction::List { limit, state } => Ok(("review_list", json!({"limit": limit, "state": state}))),
-            ReviewAction::Show { id, brief } => Ok(("review_get", json!({"review_id": id, "with_diff": !brief}))),
-            ReviewAction::Open { id } => Ok(("review_open", json!({"review_id": id}))),
-            ReviewAction::DryRun { id, message } => Ok(("review_dry_run", json!({"review_id": id, "message": message}))),
-            ReviewAction::Commit { id, message, approve_first, allow_placeholder_message } => Ok((
-                "review_commit",
-                json!({"review_id": id, "message": message, "approve_first": approve_first, "allow_placeholder_message": allow_placeholder_message}),
-            )),
+            ReviewAction::Show { id, file, brief } => {
+                let mut v = json!({"with_diff": !brief});
+                if let Some(i) = id { v["review_id"] = json!(i); }
+                if let Some(f) = file { v["review_file"] = json!(f); }
+                Ok(("review_get", v))
+            }
+            ReviewAction::Open { id, file } => {
+                let mut v = json!({});
+                if let Some(i) = id { v["review_id"] = json!(i); }
+                if let Some(f) = file { v["review_file"] = json!(f); }
+                Ok(("review_open", v))
+            }
+            ReviewAction::DryRun { id, file, message } => {
+                let mut v = json!({"message": message});
+                if let Some(i) = id { v["review_id"] = json!(i); }
+                if let Some(f) = file { v["review_file"] = json!(f); }
+                Ok(("review_dry_run", v))
+            }
+            ReviewAction::Export { id, file, out } => {
+                let mut v = json!({});
+                if let Some(i) = id { v["review_id"] = json!(i); }
+                if let Some(f) = file { v["review_file"] = json!(f); }
+                if let Some(o) = out { v["out"] = json!(o); }
+                Ok(("review_export", v))
+            }
+            ReviewAction::Commit { id, file, message, files, approve_first, allow_placeholder_message, force_recommit } => {
+                let mut v = json!({"approve_first": approve_first, "allow_placeholder_message": allow_placeholder_message, "force_recommit": force_recommit});
+                if let Some(i) = id { v["review_id"] = json!(i); }
+                if let Some(f) = file { v["review_file"] = json!(f); }
+                if let Some(m) = message { v["message"] = json!(m); }
+                if let Some(fl) = files {
+                    v["included_files"] = json!(fl.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+                }
+                Ok(("review_commit", v))
+            }
             ReviewAction::Server { .. } => unreachable!(),
         },
         _ => Err("unsupported command".into()),

@@ -178,7 +178,12 @@ impl ReviewStore {
     }
 
     pub fn open_browser_url(&self, id: &str) -> String {
-        crate::review::server::review_page_url(&self.engine.cache.data_dir, id)
+        // Pure string construction: MUST NOT spawn an HTTP server just to compute a URL string (avoids zombie servers on open=false / offline exports).
+        let dd = &self.engine.cache.data_dir;
+        if let Some(info) = crate::review::server::read_server_info(dd) {
+            return format!("http://127.0.0.1:{}/r/{}?k={}", info.port, id, info.token);
+        }
+        format!("file:///{}", self.reviews_dir().join(sanitize_id(id)).join("review.html").to_string_lossy().replace('\\', "/"))
     }
 
     pub fn get_full_review(&self, id: &str, include_text: bool, only_file: Option<&str>) -> Result<Value, String> {

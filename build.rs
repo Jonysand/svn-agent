@@ -195,9 +195,14 @@ fn main() {
     println!("cargo:rerun-if-changed=native/shim_internal.h");
     println!("cargo:rerun-if-changed=native/include");
     println!("cargo:rerun-if-changed=src/review/ui.html");
+    println!("cargo:rerun-if-changed=src/review/bundle_ui.js");
 
     // Build-time JS syntax check for embedded review UI (only if node is available)
-    if let Ok(html) = std::fs::read_to_string("src/review/ui.html") {
+    if let Ok(mut html) = std::fs::read_to_string("src/review/ui.html") {
+        if let Ok(bundle_js) = std::fs::read_to_string("src/review/bundle_ui.js") {
+            let safe_js = bundle_js.replace("</script", "<\\/script").replace("<!--", "<\\!--");
+            html = html.replace("// __BUNDLE_UI_JS_PLACEHOLDER__", &safe_js);
+        }
         if let (Some(a), Some(b)) = (html.find("<script>"), html.rfind("</script>")) {
             let js = &html[a + 8..b];
             if let Ok(tmp) = std::env::var("OUT_DIR") {

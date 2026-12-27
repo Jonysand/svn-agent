@@ -1,6 +1,8 @@
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import time
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -65,23 +67,39 @@ def test_remote_merge_dry_run():
 
 def test_mcp_stdio():
     print("=== C. MCP stdio server handshake & tools/call test ===")
+    tmp_repo = None
+    cat_url = REMOTE_URL
+    cat_args = ["mcp"]
+    if not cat_url:
+        tmp_repo = tempfile.mkdtemp(prefix="svn_mcp_stdio_repo_")
+        repo_path = os.path.join(tmp_repo, "repo")
+        subprocess.run(["svnadmin", "create", repo_path], check=True, capture_output=True, timeout=20)
+        cat_url = "file:///" + repo_path.replace("\\", "/") + "/trunk/README"
+        data_dir = os.path.join(tmp_repo, "data")
+        cli("--repo-root", "file:///" + repo_path.replace("\\", "/"), "--data-dir", data_dir, "--compact", "call", "commit",
+            json.dumps({"base_url": "file:///" + repo_path.replace("\\", "/"), "ops": [{"action": "mkdir", "path": "trunk"}, {"action": "put", "path": "trunk/README", "content": "local MCP stdio test\nline2\nline3\n"}], "message": "init"}))
+        cat_args = ["mcp", "--repo-root", "file:///" + repo_path.replace("\\", "/"), "--data-dir", data_dir]
     msg1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}) + "\n"
     msg2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"
-    p = subprocess.run([EXE, "mcp"], input=(msg1 + msg2).encode("utf-8"), capture_output=True, timeout=30)
-    lines = [json.loads(l) for l in p.stdout.decode("utf-8").splitlines() if l.strip().startswith("{")]
-    by_id = {o["id"]: o for o in lines if isinstance(o, dict) and "id" in o}
-    assert 1 in by_id and "result" in by_id[1], f"initialize failed: {p.stdout[:400]}"
-    tools = by_id[2]["result"]["tools"]
-    names = [t["name"] for t in tools]
-    assert "svn_cat" in names and "svn_review_create" in names
-    print(f"  initialize OK; tools/list OK: {len(tools)} tools")
+    try:
+        p = subprocess.run([EXE] + cat_args, input=(msg1 + msg2).encode("utf-8"), capture_output=True, timeout=30)
+        lines = [json.loads(l) for l in p.stdout.decode("utf-8").splitlines() if l.strip().startswith("{")]
+        by_id = {o["id"]: o for o in lines if isinstance(o, dict) and "id" in o}
+        assert 1 in by_id and "result" in by_id[1], f"initialize failed: {p.stdout[:400]}"
+        tools = by_id[2]["result"]["tools"]
+        names = [t["name"] for t in tools]
+        assert "svn_cat" in names and "svn_review_create" in names
+        print(f"  initialize OK; tools/list OK: {len(tools)} tools")
 
-    target_url = REMOTE_URL or "https://svn.apache.org/repos/asf/subversion/trunk/README"
-    msg3 = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "svn_cat", "arguments": {"url": target_url, "line_count": 5}}}) + "\n"
-    p2 = subprocess.run([EXE, "mcp"], input=msg3.encode("utf-8"), capture_output=True, timeout=30)
-    o3 = [json.loads(l) for l in p2.stdout.decode("utf-8").splitlines() if l.strip().startswith("{")][0]
-    assert o3["result"]["isError"] is False, o3
-    print("  tools/call svn_cat OK")
+        msg3 = json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "svn_cat", "arguments": {"url": cat_url, "line_count": 5}}}) + "\n"
+        p2 = subprocess.run([EXE] + cat_args, input=msg3.encode("utf-8"), capture_output=True, timeout=30)
+        o3 = [json.loads(l) for l in p2.stdout.decode("utf-8").splitlines() if l.strip().startswith("{")][0]
+        assert o3["result"]["isError"] is False, o3
+        print("  tools/call svn_cat OK")
+    finally:
+        if tmp_repo:
+            subprocess.run([EXE, "--data-dir", os.path.join(tmp_repo, "data"), "review", "server", "stop"], capture_output=True, timeout=10)
+            shutil.rmtree(tmp_repo, ignore_errors=True)
 
 
 if __name__ == "__main__":

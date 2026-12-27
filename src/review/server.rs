@@ -26,7 +26,7 @@ pub struct ReviewServerInfo {
 pub fn current_build_id() -> &'static str {
     // FNV hash of embedded UI HTML + package version gives a deterministic build fingerprint
     // for any binary, without needing hardcoded company info or timestamps.
-    let s = format!("{}:{}", env!("CARGO_PKG_VERSION"), crate::review::UI_HTML);
+    let s = format!("{}:{}", env!("CARGO_PKG_VERSION"), crate::review::ui_html());
     let h: u64 = s.bytes().fold(0xcbf29ce484222325u64, |acc, b| (acc ^ b as u64).wrapping_mul(0x100000001b3));
     Box::leak(format!("{:x}", h).into_boxed_str())
 }
@@ -98,6 +98,38 @@ pub fn open_url_in_browser(url: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
+        std::process::Command::new("xdg-open").arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
+    }
+}
+
+/// Open a local file (e.g. a self-contained `.html` review bundle) with the OS default handler.
+pub fn open_file_in_browser(path: &Path) -> bool {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw_str = canon.to_string_lossy().to_string();
+    // Strip Windows verbatim prefix \\?\ so ShellExecuteW receives a normal drive-letter path.
+    let clean_path = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str).replace('/', "\\");
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> *mut std::ffi::c_void;
+        }
+        let op: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+        let file: Vec<u16> = std::ffi::OsStr::new(&clean_path).encode_wide().chain(std::iter::once(0)).collect();
+        let r = ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 5);
+        return (r as usize) > 32;
+    }
+    #[cfg(not(windows))]
+    {
+        let path_str = clean_path.replace('\\', "/");
+        let url = format!("file://{}", path_str);
         std::process::Command::new("xdg-open").arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
     }
 }
@@ -537,8 +569,8 @@ fn route_request(req: &HttpRequest, store: &Arc<ReviewStore>, running: &Arc<std:
     let trimmed = req.path.trim_end_matches('/');
     let p = if trimmed.is_empty() { "/" } else { trimmed };
     match (req.method.as_str(), p) {
-        ("GET", "/") | ("GET", "/index.html") => http_raw(200, "text/html; charset=utf-8", crate::review::UI_HTML.as_bytes(), &[]),
-        ("GET", p) if p.starts_with("/r/") => http_raw(200, "text/html; charset=utf-8", crate::review::UI_HTML.as_bytes(), &[]),
+        ("GET", "/") | ("GET", "/index.html") => http_raw(200, "text/html; charset=utf-8", crate::review::ui_html().as_bytes(), &[]),
+        ("GET", p) if p.starts_with("/r/") => http_raw(200, "text/html; charset=utf-8", crate::review::ui_html().as_bytes(), &[]),
         ("GET", "/api/health") => json_resp(200, &json!({
             "ok": true, "pid": std::process::id(), "build_id": current_build_id(),
         })),

@@ -226,14 +226,27 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
                             m["checks"]["server_dry_run_msg"] = json!("只读对比审阅单：无需也不允许执行写事务预演。");
                             let _ = store.save_meta(&m);
                         }
+                        let html_info = crate::review::bundle::export_review_bundle_html(
+                            &store,
+                            rid,
+                            args.get("html_out").and_then(|v| v.as_str()).map(std::path::PathBuf::from).as_deref(),
+                        ).ok();
                         if b_arg(args, "open", true) {
-                            let mut out = crate::review::open_review_in_browser(&store, rid, true)?;
-                            out["review_id"] = json!(rid);
-                            out["readonly"] = json!(true);
-                            out["next_step"] = json!("只读跨分支对比审阅单（多目录合并），不会提交到 SVN。");
-                            return Ok(out);
+                            if let Ok(mut out) = crate::review::open_review_in_browser(&store, rid, true) {
+                                out["review_id"] = json!(rid);
+                                out["readonly"] = json!(true);
+                                if let Some(hi) = html_info {
+                                    out["review_html_path"] = hi.get("review_html_path").cloned().unwrap_or(Value::Null);
+                                }
+                                out["next_step"] = json!("只读跨分支对比审阅单（多目录合并），不会提交到 SVN。");
+                                return Ok(out);
+                            }
                         }
-                        return Ok(json!({"ok": true, "review_id": rid, "readonly": true, "review_url": store.open_browser_url(rid)}));
+                        let mut out = json!({"ok": true, "review_id": rid, "readonly": true, "review_url": store.open_browser_url(rid)});
+                        if let Some(hi) = html_info {
+                            out["review_html_path"] = hi.get("review_html_path").cloned().unwrap_or(Value::Null);
+                        }
+                        return Ok(out);
                     }
                     return Ok(res);
                 }
@@ -535,6 +548,7 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
         "review_dry_run" => crate::review::dry_run_review_tool(engine, args),
         "review_open" => crate::review::open_review_tool(engine, args),
         "review_commit" => crate::review::commit_review_tool(engine, args),
+        "review_export" => crate::review::bundle::export_review_bundle_tool(engine, args),
         "review_server" => {
             let action = s_arg(args, "action").unwrap_or("status");
             let dd = &engine.cache.data_dir;
@@ -874,11 +888,11 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_review_create",
-            "description": "Create a persistent pre-commit review artifact (code diff sheet) and open the friendly local browser UI for human review BEFORE committing to SVN. Supports kind='edit' (single remote file edit: old_text/new_text or content), kind='ops' (multi-op put/rm/mkdir/cp/propset), kind='merge' (cross-branch merge preview with conflicts preserved for resolution in UI; pass mode='sparse_wc' for official native merge in tool sparse WC), kind='wc_local' (review existing local working copy modifications via wc_path, read-only never touches user WC). Returns review_id and review_url. Nothing is committed until human approves (or user explicitly instructs Agent with approve_first=true).",
+            "description": "Create a persistent pre-commit review artifact BEFORE committing to SVN. Automatically writes a self-contained single-file HTML bundle (review_html_path) embedding exact diff + original file bytes + SHA-256 integrity — works offline via file:// and survives cross-session / Codex restart (no HTTP server required). The user reviews diff in the HTML and later tells any Agent 'commit this HTML' via svn_review_commit(review_file=...). Supports kind='edit', 'ops', 'merge' (mode='zero_wc'|'sparse_wc'), 'wc_local', 'branch_compare' (read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["edit", "ops", "merge", "sparse_wc_merge", "wc_local"], "description": "Inferred if omitted (ops present -> ops, dst_url present -> merge, wc_path -> wc_local, else edit)"},
+                    "kind": {"type": "string", "enum": ["edit", "ops", "merge", "sparse_wc_merge", "wc_local", "branch_compare"], "description": "Inferred if omitted (ops present -> ops, dst_url present -> merge, wc_path -> wc_local, else edit)"},
                     "title": {"type": "string"},
                     "message": {"type": "string", "description": "Commit message (if the repository requires a specific format, configure message_regex in config.json)"},
                     "url": {"type": "string", "description": "For kind='edit': remote file URL"},
@@ -900,7 +914,8 @@ pub fn tool_specs() -> Value {
                     "exclude_regexes": {"type": "array", "items": {"type": "string"}},
                     "resolved_overrides": {"type": "object", "additionalProperties": {"type": "string"}},
                     "wc_path": {"type": "string", "description": "For kind='wc_local': local working copy directory"},
-                    "open": {"type": "boolean", "default": true, "description": "Automatically open browser UI for human review"}
+                    "open": {"type": "boolean", "default": true, "description": "Open in browser (HTML file is exported regardless of this flag)"},
+                    "html_out": {"type": "string", "description": "Optional custom output path for the self-contained .html review bundle"}
                 }
             }
         },
@@ -917,15 +932,15 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_review_get",
-            "description": "Inspect a review artifact's state, human review_note, inline file/line comments, conflicts, per-file diff and resolved content.",
+            "description": "Inspect a review artifact by review_id (local store) OR by review_file (path to a self-contained .html review bundle from any session/machine). Returns per-file diff, base_rev, conflicts and integrity status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "review_id": {"type": "string"},
+                    "review_file": {"type": "string", "description": "Path to a self-contained .html review bundle (alternative to review_id)"},
                     "with_diff": {"type": "boolean", "default": false, "description": "Include unified diff text per file"},
                     "file_id": {"type": "string", "description": "Return only a specific file (e.g. 'f3') with full diff"}
-                },
-                "required": ["review_id"]
+                }
             }
         },
         {
@@ -948,39 +963,55 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_review_dry_run",
-            "description": "Run server-side transaction dry-run preflight for a review (executes all PUT/MKCOL/PROPPATCH/DELETE on server transaction then aborts via abort_edit — ZERO changes committed). Verifies permissions, out-of-date conflicts and server hooks before final submit.",
+            "description": "Run server-side transaction dry-run preflight (executes all changes on a server transaction then aborts — ZERO changes committed). Pass either review_id or review_file (path to .html review bundle).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "review_id": {"type": "string"},
+                    "review_file": {"type": "string"},
+                    "included_files": {"type": "array", "items": {"type": "string"}},
                     "message": {"type": "string"}
-                },
-                "required": ["review_id"]
+                }
             }
         },
         {
             "name": "svn_review_open",
-            "description": "Open the local browser review UI (auto-starts the lightweight embedded localhost HTTP server) for a specific review_id or the review list page.",
+            "description": "Open a review in browser. Pass review_file to open a self-contained .html directly via file:// (no server needed, immune to Codex restarts), or review_id to open in local review web UI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "review_id": {"type": "string", "description": "Omit to open the review list page"},
+                    "review_id": {"type": "string"},
+                    "review_file": {"type": "string", "description": "Path to a self-contained .html review bundle"},
                     "open": {"type": "boolean", "default": true}
                 }
             }
         },
         {
             "name": "svn_review_commit",
-            "description": "Submit a review artifact after human approval. Safety rules: (1) requires state='approved' by a human in browser UI, or pass approve_first=true ONLY when the user explicitly told you in chat to commit this reviewed content; (2) verifies content fingerprint has NOT changed since approval; (3) rejects unresolved conflicts or a placeholder message configured via message_placeholder in config.json (override via allow_placeholder_message only if user insists); (4) runs preflight server transaction dry-run (abort) before atomic commit. Call with no write to user WCs.",
+            "description": "Commit a reviewed artifact specified by review_file (path to a self-contained .html review bundle, works across sessions after Codex restart with NO local HTTP server needed) OR review_id. For review_file: verifies embedded SHA-256 + per-file blob SHA-1 integrity, enforces read-only gate, enforces commit-message rules and conflict checks, checks duplicate-commit receipts (same HTML content never commits twice unless force_recommit=true), runs server transaction preflight (abort), then commits atomically with base_rev optimistic locks. Pass approve_first=true ONLY when the user explicitly told you in chat to commit this HTML.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "review_id": {"type": "string"},
-                    "approve_first": {"type": "boolean", "default": false, "description": "Approve and commit in one step (only when user explicitly authorized committing the reviewed diff)"},
+                    "review_file": {"type": "string", "description": "Path to self-contained .html review bundle (alternative to review_id)"},
+                    "approve_first": {"type": "boolean", "default": false, "description": "Set true only when user explicitly instructed to commit this content"},
+                    "message": {"type": "string", "description": "Optional commit message override (user-specified)"},
+                    "included_files": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of file IDs or paths to commit (e.g. ['f1','f3'])"},
                     "allow_placeholder_message": {"type": "boolean", "default": false},
-                    "message": {"type": "string"}
-                },
-                "required": ["review_id"]
+                    "force_recommit": {"type": "boolean", "default": false, "description": "Override duplicate-commit receipt protection (dangerous; only on explicit user instruction)"}
+                }
+            }
+        },
+        {
+            "name": "svn_review_export",
+            "description": "Export (or re-export) a self-contained single-file .html review bundle from a review_id or an existing review_file. The HTML can be opened offline forever and committed later by passing its path to svn_review_commit(review_file=...).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "review_id": {"type": "string"},
+                    "review_file": {"type": "string"},
+                    "out": {"type": "string", "description": "Optional output .html file path"}
+                }
             }
         },
         {
@@ -1026,6 +1057,7 @@ pub fn dispatch_tool_name<'a>(name: &'a str, _args: &Value) -> &'a str {
         "svn_review_dry_run" => "review_dry_run",
         "svn_review_open" => "review_open",
         "svn_review_commit" => "review_commit",
+        "svn_review_export" => "review_export",
         "svn_review_server" => "review_server",
         other => other,
     }
