@@ -453,6 +453,14 @@ function initBundleMode(payload, originalHtmlText, filePathHint) {
   state.activeFileId = (state.review.files && state.review.files[0]) ? state.review.files[0].id : null;
   state.diffIndex = -1;
   state.lastDiffKey = null;
+  // Offline bundle header polish: pure snapshot semantics (no live polling / refresh / online review status).
+  const topStateEl = document.getElementById('topState');
+  if (topStateEl) topStateEl.outerHTML = '<span class="badge b-approved" id="topState">' + (state.bundle.readonly ? '离线只读对比' : '离线审阅包') + '</span>';
+  const refreshBtn = document.getElementById('btnRefresh');
+  if (refreshBtn) refreshBtn.style.display = 'none';
+  const subSpans = document.querySelectorAll('.toolbar-row.sub span');
+  subSpans.forEach(sp => { if (sp.textContent.includes('写意见')) sp.textContent = '离线快照 · 勾选文件并确认提交说明后即可交给 Agent 提交'; });
+
   // Self-verify integrity of content hash on open
   const computed = computeBundleHashes(state.review);
   state.bundle.selfVerified = (computed.contentSha256 === payload.content_sha256);
