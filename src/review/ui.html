@@ -86,12 +86,32 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .seg button:hover { color: var(--fg); }
 .seg button.active { background: var(--panel); color: var(--accent); font-weight: 600; box-shadow: 0 1px 3px rgba(15,23,42,0.1); }
 
-/* ---------- Layout & sidebars ---------- */
-.layout { display: grid; grid-template-columns: 272px minmax(0, 1fr) 312px; height: calc(100vh - 58px); }
-.layout.hide-left { grid-template-columns: 0 minmax(0, 1fr) 312px; }
-.layout.hide-left.hide-right { grid-template-columns: 0 minmax(0, 1fr) 0; }
-.layout.hide-right { grid-template-columns: 272px minmax(0, 1fr) 0; }
-.layout.hide-left .sidebar-left, .layout.hide-right .sidebar-right { display: none; }
+/* ---------- Layout & sidebars (flex-based so show/hide is immediate & exact at any width) ---------- */
+.layout { display: flex; align-items: stretch; width: 100%; height: calc(100vh - 58px); position: relative; }
+.layout.list-mode { display: block; }
+.sidebar-left { width: 272px; flex: 0 0 272px; }
+.sidebar-right { width: 312px; flex: 0 0 312px; }
+.layout.hide-left .sidebar-left { display: none !important; }
+.layout.hide-right .sidebar-right { display: none !important; }
+.main { flex: 1 1 auto; min-width: 0; overflow-y: auto; overflow-x: hidden; padding: 0 20px 96px; scroll-behavior: smooth; position: relative; }
+.layout.list-mode .sidebar-left, .layout.list-mode .sidebar-right { display: none !important; }
+.btn.is-on { background: var(--accent-bg); color: var(--accent); border-color: var(--accent-border); font-weight: 600; }
+.drawer-backdrop { display: none; position: fixed; inset: 58px 0 0 0; background: rgba(15,23,42,0.32); z-index: 48; }
+.drawer-backdrop.show { display: block; }
+
+/* Diff-only bundle (pure read & handoff to Agent): clean toolbar & compact context strip */
+.bundle-mode #lblOnlyUnreviewed, .bundle-mode .filter-pills .btn[data-f="unreviewed"],
+.bundle-mode .fi-meta .reviewed-dot { display: none !important; }
+.bundle-mode #btnExpandAll { margin-left: 0; }
+.bundle-context-bar { margin: 12px 0 0; background: var(--panel); border: 1px solid var(--border); border-radius: 11px; box-shadow: var(--shadow-sm); overflow: hidden; }
+.bundle-context-main { display: flex; align-items: center; gap: 10px; padding: 10px 14px; flex-wrap: wrap; }
+.bundle-ctx-label { font-size: 0.76rem; font-weight: 600; color: var(--muted); flex-shrink: 0; }
+.bundle-url { font-family: var(--font-family); font-size: 0.8rem; color: var(--fg-soft); word-break: break-all; }
+.bundle-msg-row { display: flex; align-items: center; gap: 10px; padding: 0 14px 10px; }
+.bundle-msg-input { flex: 1; min-width: 200px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); font-size: 0.86rem; color: var(--fg); }
+.bundle-msg-input:focus { background: var(--panel); }
+.bundle-actions-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.bundle-hash-mini { padding: 0 14px 9px; font-family: var(--font-family); font-size: 0.73rem; color: var(--muted); }
 .sidebar-left { background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 12px 10px 20px; }
 .sidebar-right { background: var(--panel); border-left: 1px solid var(--border); overflow-y: auto; padding: 16px 15px 28px; }
 .main { overflow-y: auto; overflow-x: hidden; padding: 0 20px 96px; scroll-behavior: smooth; position: relative; }
@@ -320,12 +340,21 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
 .diff-wrap::-webkit-scrollbar-corner { background: var(--panel2); }
 
 @media (max-width: 1280px) {
-  .layout { grid-template-columns: 236px minmax(0, 1fr) 280px; }
+  .sidebar-left { width: 236px; flex-basis: 236px; }
+  .sidebar-right { width: 280px; flex-basis: 280px; }
   .kbd-hints { display: none; }
 }
 @media (max-width: 980px) {
-  .layout, .layout.hide-left, .layout.hide-right, .layout.hide-left.hide-right { grid-template-columns: minmax(0, 1fr); }
-  .sidebar-left, .sidebar-right { display: none; }
+  /* Narrow screens: sidebars become overlay drawers so toggle buttons ALWAYS work. */
+  .sidebar-left, .sidebar-right {
+    position: fixed; top: 58px; bottom: 0; z-index: 52;
+    width: min(320px, 86vw); flex: 0 0 auto; box-shadow: var(--shadow-pop);
+  }
+  .sidebar-left { left: 0; border-right: 1px solid var(--border); }
+  .sidebar-right { right: 0; border-left: 1px solid var(--border); }
+  .layout:not(.hide-left) .sidebar-left { display: block !important; }
+  .layout:not(.hide-right) .sidebar-right { display: block !important; }
+  .layout.hide-left .sidebar-left, .layout.hide-right .sidebar-right, .layout.list-mode .sidebar-left, .layout.list-mode .sidebar-right { display: none !important; }
   .top-title { max-width: 30vw; }
 }
 </style>
@@ -355,6 +384,7 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
   <button class="btn btn-sm btn-icon" id="btnTheme" title="切换深浅色主题" aria-label="切换深浅色主题">🌓</button>
   <button class="btn btn-sm" id="btnToggleRight" title="显示/隐藏审阅面板">审阅面板 ⇥</button>
 </header>
+<div class="drawer-backdrop" id="drawerBackdrop"></div>
 
 <div class="font-popover" id="fontPopover" role="dialog" aria-label="字体与字号设置">
   <div class="fp-head">
@@ -426,7 +456,7 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
           </button>
         </div>
         <label class="chk"><input type="checkbox" id="chkWrap"> 自动换行</label>
-        <label class="chk"><input type="checkbox" id="chkOnlyUnreviewed"> 只看未阅</label>
+        <label class="chk" id="lblOnlyUnreviewed"><input type="checkbox" id="chkOnlyUnreviewed"> 只看未阅</label>
         <label class="chk" id="lblSyncHScroll" title="并排视图下拖动任意一侧横向滑块，另一侧按比例同步滚动" style="display:none"><input type="checkbox" id="chkSyncHScroll" checked> 联动横滑</label>
         <span class="spacer"></span>
         <div class="diff-nav" role="group" aria-label="Diff 快速跳转">
@@ -447,7 +477,7 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
           <span><kbd>←</kbd><kbd>→</kbd> 横滑代码</span>
         </div>
         <span style="flex:1"></span>
-        <span style="font-size:0.76rem">长行直接左右拖底部滑块（或 Shift+滚轮）· 点行号左侧 <b>+</b> 写意见</span>
+        <span id="tbHintRight" style="font-size:0.76rem">长行直接左右拖底部滑块（或 Shift+滚轮）· 点行号左侧 <b>+</b> 写意见</span>
       </div>
     </div>
     <div id="fileCards"><div class="empty-box">正在加载审阅内容…</div></div>
@@ -512,6 +542,7 @@ function kindLabel(k) {
 
 function isReadonlyReview(r) {
   if (!r) return false;
+  if (state.bundle) return true; // Offline HTML bundles never mutate server state via browser checkboxes; handoff is done via Agent prompt.
   return r.readonly === true || r.kind === 'branch_compare';
 }
 
@@ -714,9 +745,13 @@ async function renderListPage() {
   document.getElementById('topTitle').textContent = '审阅单列表';
   document.getElementById('topState').outerHTML = '';
   document.getElementById('linkAllReviews').href = withToken('/');
-  document.querySelector('.layout').style.gridTemplateColumns = '1fr';
-  document.querySelector('.sidebar-left').style.display = 'none';
-  document.getElementById('sideRight').style.display = 'none';
+  const ly = document.getElementById('layout');
+  ly.classList.add('list-mode');
+  ly.classList.remove('hide-left', 'hide-right');
+  document.getElementById('btnToggleLeft').style.display = 'none';
+  document.getElementById('btnToggleRight').style.display = 'none';
+  const db = document.getElementById('drawerBackdrop');
+  if (db) db.classList.remove('show');
   const main = document.getElementById('mainPane');
   const r = await api('/api/reviews', 'GET');
   const items = r.reviews || [];
@@ -877,8 +912,15 @@ function visibleFiles() {
 function renderDetail() {
   const r = state.review;
   if (!r) return;
+  const ly0 = document.getElementById('layout');
+  if (ly0) ly0.classList.remove('list-mode');
+  if (typeof syncPanelToggleUi === 'function') syncPanelToggleUi();
   document.getElementById('topTitle').textContent = r.title || r.id;
-  document.getElementById('topState').outerHTML = `<span id="topState">${stateBadge(r.state)}</span>`;
+  if (state.bundle) {
+    document.getElementById('topState').outerHTML = `<span id="topState" style="display:none"></span>`;
+  } else {
+    document.getElementById('topState').outerHTML = `<span id="topState">${stateBadge(r.state)}</span>`;
+  }
   document.getElementById('topStats').innerHTML = `<span class="stats-pill"><span class="stat-add">+${r.total_additions || 0}</span><span class="stat-del">-${r.total_deletions || 0}</span></span>`;
   document.getElementById('fileCnt').textContent = String(r.files.length);
   document.getElementById('linkAllReviews').href = withToken('/');
@@ -944,7 +986,7 @@ function renderFileList() {
           ${f.conflicted ? '<span class="badge b-conflict" style="padding:0 5px;font-size:0.7rem">冲突</span>' : ''}
           ${f.reviewed ? '<span class="reviewed-dot" title="已标记审阅通过"></span>' : ''}
           ${(f.comments && f.comments.length) ? `<span title="评论">💬${f.comments.length}</span>` : ''}
-          <span>base r${f.base_rev || 0}</span>
+          <span>${f.change === 'added' && (!f.base_rev || f.base_rev < 0) ? '新增' : 'base r' + (f.base_rev || 0)}</span>
         </div>
       </div>
     </div>`;
@@ -1459,14 +1501,15 @@ function renderFileCards() {
         <div style="min-width:0;flex:1"><div class="fc-path">${esc(f.path)}</div>${f.url ? `<div class="fc-url">${esc(f.url)}</div>` : ''}</div>
         ${changeBlocks ? `<button class="diff-chip" onclick="jumpToFileDiff('${esc(f.id)}')" title="跳到本文件第 1 处 diff（共 ${changeBlocks} 处）">◈ ${changeBlocks} 处 diff</button>` : ''}
         <span class="h-scroll-hint" style="display:none;align-items:center;gap:4px;font-size:0.74rem;color:var(--muted);background:var(--panel3);padding:2px 8px;border-radius:999px;cursor:pointer;user-select:none;white-space:nowrap" onclick="scrollFileWrapStep('${esc(f.id)}')" title="存在超宽代码行：底部有横向滑块；点击向右翻一屏，Shift+点击向左翻">⇄ 可横滑</span>
-        ${f.is_dir || f.change === 'props' ? '' : `<span style="font-size:0.76rem;color:var(--muted);white-space:nowrap">base r${f.base_rev || '-'}</span>`}
+        ${f.is_dir || f.change === 'props' ? '' : `<span style="font-size:0.76rem;color:var(--muted);white-space:nowrap">${f.change === 'added' && (f.base_rev === -1 || !f.base_rev) ? '新增' : 'base r' + (f.base_rev || '-')}</span>`}
         ${f.change === 'props' ? '' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
         ${f.conflicted ? '<span class="badge b-conflict">有冲突</span>' : ''}
         <div class="fc-actions">
           ${editable && f.change !== 'props' && !f.is_dir ? `<button class="btn btn-sm ${editing !== undefined ? 'btn-accent' : ''}" onclick="startEdit('${esc(f.id)}')">${editing !== undefined ? '编辑中…' : '修改代码'}</button>` : ''}
-          ${(editable || readonly) ? `<button class="btn btn-sm ${f.reviewed ? 'btn-reviewed' : ''}" onclick="toggleReviewed('${esc(f.id)}')">${f.reviewed ? '✓ 已审阅' : '标记已阅'}</button>` : ''}
+          ${!state.bundle && (editable || readonly) ? `<button class="btn btn-sm ${f.reviewed ? 'btn-reviewed' : ''}" onclick="toggleReviewed('${esc(f.id)}')">${f.reviewed ? '✓ 已审阅' : '标记已阅'}</button>` : ''}
         </div>
       </div>
+      ${f.conflicted && state.bundle && !collapsed ? `<div class="conflict-banner">⚠ 此文件带有冲突标记（<<<<<<<），由 Agent 在提交前负责解决。</div>` : ''}
       ${f.conflicted && editable && !collapsed ? `<div class="conflict-banner">
           <span>⚠ <b>此文件存在合并冲突</b>（带 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> 标记）。请编辑解决，或：</span>
           <button class="btn btn-sm" onclick="resolveConflictQuick('${esc(f.id)}', 'keep_both_manual')">手动编辑标记</button>
@@ -2301,8 +2344,77 @@ document.getElementById('btnTheme').onclick = () => {
 })();
 initFontControls();
 
-document.getElementById('btnToggleLeft').onclick = () => document.getElementById('layout').classList.toggle('hide-left');
-document.getElementById('btnToggleRight').onclick = () => document.getElementById('layout').classList.toggle('hide-right');
+function isDrawerViewport() {
+  return window.innerWidth <= 980;
+}
+function syncPanelToggleUi() {
+  const ly = document.getElementById('layout');
+  const leftOpen = !ly.classList.contains('hide-left');
+  const rightOpen = !ly.classList.contains('hide-right');
+  const bl = document.getElementById('btnToggleLeft');
+  const br = document.getElementById('btnToggleRight');
+  if (bl) {
+    bl.classList.toggle('is-on', leftOpen);
+    bl.setAttribute('aria-expanded', leftOpen ? 'true' : 'false');
+    bl.title = leftOpen ? '隐藏文件列表' : '显示文件列表';
+  }
+  if (br) {
+    br.classList.toggle('is-on', rightOpen);
+    br.setAttribute('aria-expanded', rightOpen ? 'true' : 'false');
+    br.textContent = rightOpen ? '详情面板 ⇥' : '⇤ 详情面板';
+    br.title = rightOpen ? '隐藏右侧详情面板' : '显示右侧详情面板';
+  }
+  const backdrop = document.getElementById('drawerBackdrop');
+  if (backdrop) {
+    const drawerOpen = isDrawerViewport() && !ly.classList.contains('list-mode') && (leftOpen || rightOpen);
+    backdrop.classList.toggle('show', drawerOpen);
+  }
+}
+function setLeftPanelOpen(open, persist=true) {
+  const ly = document.getElementById('layout');
+  if (isDrawerViewport() && open && !ly.classList.contains('hide-right')) {
+    ly.classList.add('hide-right');
+  }
+  ly.classList.toggle('hide-left', !open);
+  if (persist) {
+    try { localStorage.setItem('svnAgentLeftOpen', open ? '1' : '0'); } catch (_) {}
+  }
+  syncPanelToggleUi();
+  // Width changed: re-measure diff tables & sticky widths.
+  requestAnimationFrame(() => { if (state.review) syncDiffTableWidths(); });
+}
+function setRightPanelOpen(open, persist=true) {
+  const ly = document.getElementById('layout');
+  if (isDrawerViewport() && open && !ly.classList.contains('hide-left')) {
+    ly.classList.add('hide-left');
+  }
+  ly.classList.toggle('hide-right', !open);
+  if (persist) {
+    try { localStorage.setItem('svnAgentRightOpen', open ? '1' : '0'); } catch (_) {}
+  }
+  syncPanelToggleUi();
+  requestAnimationFrame(() => { if (state.review) syncDiffTableWidths(); });
+}
+document.getElementById('btnToggleLeft').onclick = () => setLeftPanelOpen(document.getElementById('layout').classList.contains('hide-left'));
+document.getElementById('btnToggleRight').onclick = () => setRightPanelOpen(document.getElementById('layout').classList.contains('hide-right'));
+const drawerBackdropEl = document.getElementById('drawerBackdrop');
+if (drawerBackdropEl) {
+  drawerBackdropEl.onclick = () => {
+    setLeftPanelOpen(false, false);
+    setRightPanelOpen(false, false);
+  };
+}
+window.addEventListener('resize', () => {
+  const backdrop = document.getElementById('drawerBackdrop');
+  if (!isDrawerViewport() && backdrop) backdrop.classList.remove('show');
+  syncPanelToggleUi();
+});
+// Initialize panel visibility from localStorage (defaults: left open, right open for online reviews; right closed for pure-diff offline bundles once initBundleMode runs).
+try {
+  if (localStorage.getItem('svnAgentLeftOpen') === '0') document.getElementById('layout').classList.add('hide-left');
+  if (localStorage.getItem('svnAgentRightOpen') === '0') document.getElementById('layout').classList.add('hide-right');
+} catch (_) {}
+syncPanelToggleUi();
 document.getElementById('viewSeg').onclick = (e) => {
   const b = e.target.closest('button[data-v]');
   if (b) { state.view = b.dataset.v; try { localStorage.setItem('svnAgentView', state.view); } catch (_) {} renderDetail(); }
@@ -2357,6 +2469,15 @@ document.addEventListener('keydown', (e) => {
     const popOpen = document.getElementById('fontPopover').classList.contains('show');
     if (popOpen) { closeFontPopover(); e.preventDefault(); return; }
     if (modalOpen) { closeModal(); e.preventDefault(); return; }
+    if (isDrawerViewport()) {
+      const ly = document.getElementById('layout');
+      if (!ly.classList.contains('hide-left') || !ly.classList.contains('hide-right')) {
+        ly.classList.add('hide-left', 'hide-right');
+        syncPanelToggleUi();
+        e.preventDefault();
+        return;
+      }
+    }
     if (state.openCommentAt) { closeInlineComment(); e.preventDefault(); return; }
     if (isEditableTarget(e.target)) { e.target.blur(); return; }
   }

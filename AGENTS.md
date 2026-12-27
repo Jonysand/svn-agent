@@ -32,7 +32,7 @@
 ## 提交前审阅工作流（人机协同约定）
 - **单文件 HTML 审阅包（跨会话 / Codex 重启提交首选）**：创建任何审阅单时会自动在 `src/review/bundle.rs` 导出 `review_html_path`（自包含 `.html`，内嵌全部 diff `hunks` + 原始字节 `old_b64`/`new_b64` + `base_rev` + `base_url`/`dst_url` + `content_sha256`/`commit_sha256`），**双击 `file://` 直接离线打开即可审阅 diff，不依赖本地 HTTP 服务或 `review_server.json`**。
   - 用户确认后把 HTML 路径给 Agent：调用 `svn_review_commit` 传 `review_file` + `approve_first: true`（仅当用户明确要求提交时），或 CLI `svn-agent review commit --file <path> --approve-first`（可选 `--files` / `--message` 覆盖）。`svn_review_get`、`svn_review_dry_run`、`svn_review_open` 同样支持 `review_file`。
-  - **只读审阅包模式只做 diff 审阅**（按用户偏好不要求写意见），离线页支持勾选文件、修改提交说明后导出确认版 HTML 或复制提交指令。
+  - **离线页纯 diff 审阅**：不出现「待审阅」标签、复选框、已阅/未阅筛选或「确认版」概念；只有目标 URL、可编辑提交说明和「复制提交指令给 Agent」「复制文件路径」按钮。部分文件/改说明由用户在对话中告知 Agent 透传（或调用 `review_export`）。
   - **完整性铁律**：提交前必须同时校验 ① `content_sha256`（含展示用 hunks 字段）② 每个文件 `old_b64`/`new_b64` 的 SHA-1 等于 `old_blob`/`new_blob` key ③ 用 `old_b64`/`new_b64` 现场调用 `diff_strings` + `build_diff_model` 重算的行序列与内嵌 `hunks` **完全一致**。给 Agent 返回的 diff 也必须从 `old_b64`/`new_b64` 现场重算，绝不信任展示字段。
   - **防重复提交回执**：提交成功写 `<data_dir>/review_receipts/<commit_sha256>.json` 与 `<html>.receipt.json` 并回写 HTML；在线 `review_id` 提交与离线 `review_file` 提交共用同一回执账本。重复提交返回 `duplicate_blocked: true`（除非显式 `force_recommit=true`）。
   - **绝不隐式拉起 HTTP 服务**：`open=false` 或离线 HTML 导出路径中严禁调用会触发 `ensure_review_server` 的函数（`open_browser_url` 只拼字符串）。daemon 通过 `daemon_build_id()` 指纹拒绝旧版 daemon 进程。
@@ -58,4 +58,5 @@
 - `node tests/browser_ui_check.mjs`（本机有 Edge/Chrome 时）
 - `py -3 tests/e2e_review_bundle.py`
 - `node tests/offline_bundle_browser_check.mjs`
+- `node tests/panel_toggles_and_compact_ui.mjs`
 - `py -3 tests/verify_remote_https_abort_and_mcp.py`（默认仅测 MCP stdio 协议；设 `SVNAGENT_TEST_REMOTE_URL` 后追加远端 dry-run 验证）

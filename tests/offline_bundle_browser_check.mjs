@@ -144,11 +144,8 @@ async function main() {
     if (diffIdxAfterN !== 0) throw new Error('n key did not navigate diff offline: ' + diffIdxAfterN);
 
     const exportInfo = await cdp.eval(`(async () => {
-      const boxes = Array.from(document.querySelectorAll('#fileCards input[type="checkbox"]'));
-      // Uncheck b.py (f2) and c.py (f3) via bundleSelect or checkbox
+      // Programmatic API path for partial selection (UI itself is pure diff-only without checkboxes)
       state.review.files.forEach(f => { if (f.id !== 'f1') f.included = false; });
-      renderDetail();
-      await new Promise(r => setTimeout(r, 100));
       const msgInp = document.getElementById('bundleMsgInput');
       msgInp.value = 'Approved subset: a.py only by browser user';
       msgInp.dispatchEvent(new Event('input', { bubbles: true }));

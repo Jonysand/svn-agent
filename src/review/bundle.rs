@@ -219,6 +219,33 @@ fn sanitize_file_part(s: &str) -> String {
     out.trim_matches('-').chars().take(80).collect()
 }
 
+/// Expand Windows 8.3 short path components into long paths for readable user-facing paths.
+pub fn long_path_string(p: &Path) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        unsafe extern "system" {
+            fn GetLongPathNameW(lpszShortPath: *const u16, lpszLongPath: *mut u16, cchBuffer: u32) -> u32;
+        }
+        // Canonicalize (lexically, after file exists OR via parent canonicalize) to get real casing too.
+        let input_wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            let n = GetLongPathNameW(input_wide.as_ptr(), std::ptr::null_mut(), 0);
+            if n > 0 {
+                let mut buf = vec![0u16; n as usize + 2];
+                let m = GetLongPathNameW(input_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32);
+                if m > 0 && (m as usize) < buf.len() {
+                    let os = std::ffi::OsString::from_wide(&buf[..m as usize]);
+                    let s = os.to_string_lossy().to_string();
+                    let s2 = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+                    return s2;
+                }
+            }
+        }
+    }
+    p.to_string_lossy().to_string()
+}
+
 pub fn export_review_bundle_html(store: &ReviewStore, review_id: &str, out_path: Option<&Path>) -> Result<Value, String> {
     let mut meta = store.get_meta(review_id)?;
     let readonly = meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -250,6 +277,11 @@ pub fn export_review_bundle_html(store: &ReviewStore, review_id: &str, out_path:
 
     // Preserve top-level fields needed for exact commit behavior.
     meta["files"] = json!(bundle_files);
+    let final_out_path = out_path.map(|p| p.to_path_buf()).unwrap_or_else(|| default_html_path(store, &meta));
+    if let Some(parent) = final_out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    meta["bundle_file_path"] = json!(long_path_string(&final_out_path));
     if readonly {
         meta["readonly"] = json!(true);
     }
@@ -290,7 +322,7 @@ pub fn export_review_bundle_html(store: &ReviewStore, review_id: &str, out_path:
         content_sha256
     );
 
-    let path = out_path.map(|p| p.to_path_buf()).unwrap_or_else(|| default_html_path(store, &meta));
+    let path = final_out_path;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 HTML 输出目录失败 {:?}: {}", parent, e))?;
     }
