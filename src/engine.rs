@@ -590,6 +590,16 @@ impl SvnEngine {
         self.with_session_anchored(&url, |s| s.log("", start, end, limit, with_paths))
     }
 
+    pub fn log_messages(&self, target: &str, start_rev: i64, end_rev: i64, limit: i32) -> Result<Value, String> {
+        let (url, _rel) = self.rel_to_repo(target);
+        self.with_session_anchored(&url, |s| s.log_messages("", start_rev, end_rev, limit))
+    }
+
+    pub fn file_fingerprint(&self, target: &str, rev: i64) -> Result<Value, String> {
+        let (url, _rel) = self.rel_to_repo(target);
+        self.with_session_at(&url, |s| s.file_fingerprint(&url, rev))
+    }
+
     pub fn proplist(&self, target: &str, rev: i64) -> Result<Value, String> {
         let (url, _rel) = self.rel_to_repo(target);
         self.with_session_at(&url, |s| s.proplist(&url, rev))
@@ -782,7 +792,18 @@ impl SvnEngine {
             let base_rev = op.get("base_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
             match action {
                 "put" => {
-                    let bytes = if let Some(b64) = op.get("content_base64").and_then(|v| v.as_str()) {
+                    let bytes = if let Some(bmd5) = op.get("binary_md5").and_then(|v| v.as_str()) {
+                        let b = self.cache.get_blob(bmd5).ok_or_else(|| format!("binary_md5 '{}' not found in local CAS for '{}'", bmd5, path_raw))?;
+                        if crate::review::store::md5_hex_of(&b) != bmd5 {
+                            return Err(format!("CAS binary checksum mismatch for '{}'", path_raw));
+                        }
+                        if let Some(exp_sz) = op.get("expected_size").and_then(|v| v.as_u64()) {
+                            if b.len() as u64 != exp_sz {
+                                return Err(format!("CAS binary size mismatch for '{}'", path_raw));
+                            }
+                        }
+                        b
+                    } else if let Some(b64) = op.get("content_base64").and_then(|v| v.as_str()) {
                         use base64::Engine;
                         base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| format!("bad base64: {}", e))?
                     } else if let Some(text) = op.get("content").and_then(|v| v.as_str()) {

@@ -114,6 +114,13 @@ pub fn content_digest_input(meta: &Value) -> String {
             fields.push(fe["base_rev"].as_i64().unwrap_or(-1).to_string());
             fields.push(fe["new_blob"].as_str().unwrap_or("").to_string());
             fields.push(fe["old_blob"].as_str().unwrap_or("").to_string());
+            let is_bin_f = f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_bin_f {
+                fields.push(f.get("new_md5").and_then(|v| v.as_str()).unwrap_or("").to_string());
+                fields.push(f.get("new_size").and_then(|v| v.as_i64()).unwrap_or(-1).to_string());
+                fields.push(f.get("source_url").and_then(|v| v.as_str()).unwrap_or("").to_string());
+                fields.push(f.get("source_rev").and_then(|v| v.as_i64()).unwrap_or(-1).to_string());
+            }
             // Bind displayed diff rows (type + old_lineno + new_lineno + text) to integrity hash so hunks cannot lie about bytes.
             let mut hline_count = 0usize;
             let mut hline_fields: Vec<String> = Vec::new();
@@ -260,36 +267,73 @@ pub fn export_review_bundle_html(store: &ReviewStore, review_id: &str, out_path:
     let readonly = meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
         || crate::review::is_readonly_kind(meta.get("kind").and_then(|v| v.as_str()).unwrap_or(""));
 
-    // Full review with include_text=true builds hunks (with intraline spans) so offline HTML renders without libsvn;
-    // we strip redundant full-text strings afterwards and keep compact base64 blobs + hunks.
-    let full = store.get_full_review(review_id, true, None)?;
+    // Build hunks in parallel for text files only; binary files embed ZERO bytes (metadata marker only).
     let files_meta = meta.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let files_full = full.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-    let mut bundle_files = Vec::with_capacity(files_meta.len());
-    for (fm, ff) in files_meta.iter().zip(files_full.iter()) {
-        let old_key = fm.get("old_blob").and_then(|v| v.as_str()).unwrap_or("");
-        let new_key = fm.get("new_blob").and_then(|v| v.as_str()).unwrap_or("");
-        let old_bytes = if old_key.is_empty() { Vec::new() } else { store.load_blob(review_id, old_key).unwrap_or_default() };
-        let new_bytes = if new_key.is_empty() { Vec::new() } else { store.load_blob(review_id, new_key).unwrap_or_default() };
-        let mut fobj = ff.clone();
-        if let Some(obj) = fobj.as_object_mut() {
-            obj.remove("old_text");
-            obj.remove("new_text");
-            obj.remove("diff_preview");
-            obj.remove("files_view");
+    let n_files = files_meta.len();
+    let mut slots: Vec<Option<Value>> = (0..n_files).map(|_| None).collect();
+    let workers = 8usize.min(n_files.max(1));
+    let mut worker_outputs: Vec<Vec<(usize, Value)>> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for w in 0..workers {
+            let fm_slice = &files_meta;
+            let store_ref = store;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                let mut idx = w;
+                while idx < n_files {
+                    let fm = &fm_slice[idx];
+                    let is_bin = fm.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut one = fm.clone();
+                    if is_bin {
+                        one["hunks"] = json!([]);
+                        one["old_b64"] = json!("");
+                        one["new_b64"] = json!("");
+                        one["old_bytes_omitted"] = json!(true);
+                        one["new_bytes_omitted"] = json!(true);
+                    } else {
+                        let ok = fm.get("old_blob").and_then(|v| v.as_str()).unwrap_or("");
+                        let nk = fm.get("new_blob").and_then(|v| v.as_str()).unwrap_or("");
+                        let ob = if ok.is_empty() { Vec::new() } else { store_ref.load_blob(review_id, ok).unwrap_or_default() };
+                        let nb = if nk.is_empty() { Vec::new() } else { store_ref.load_blob(review_id, nk).unwrap_or_default() };
+                        let rel = fm.get("path").and_then(|v| v.as_str()).unwrap_or("file");
+                        let ch = fm.get("change").and_then(|v| v.as_str()).unwrap_or("modified");
+                        let la = if ch == "added" { format!("a/{} (nonexistent)", rel) } else { format!("a/{}", rel) };
+                        let lb = if ch == "deleted" { format!("b/{} (deleted)", rel) } else { format!("b/{}", rel) };
+                        let dt = crate::ffi::diff_strings(&ob, &nb, &la, &lb).unwrap_or_default();
+                        let (hunks, st, _) = crate::review::diff::build_diff_model(&dt);
+                        one["hunks"] = json!(hunks);
+                        one["additions"] = json!(st.additions);
+                        one["deletions"] = json!(st.deletions);
+                        one["old_b64"] = json!(if ok.is_empty() { String::new() } else { base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &ob) });
+                        one["new_b64"] = json!(if nk.is_empty() { String::new() } else { base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &nb) });
+                    }
+                    if let Some(obj) = one.as_object_mut() {
+                        obj.remove("old_text");
+                        obj.remove("new_text");
+                        obj.remove("diff_preview");
+                        obj.remove("files_view");
+                    }
+                    local.push((idx, one));
+                    idx += workers;
+                }
+                local
+            }));
         }
-        fobj["old_b64"] = json!(if old_key.is_empty() { String::new() } else { base64::engine::general_purpose::STANDARD.encode(&old_bytes) });
-        fobj["new_b64"] = json!(if new_key.is_empty() { String::new() } else { base64::engine::general_purpose::STANDARD.encode(&new_bytes) });
-        // Binary files never render text hunks and are committed purely by new_b64 + base_rev optimistic lock.
-        // Omitting old_b64 cuts bundle HTML size in half for large binaries (e.g. 45MB .exe -> ~60MB instead of ~120MB).
-        let is_bin = fm.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
-        if is_bin && !old_key.is_empty() {
-            fobj["old_b64"] = json!("");
-            fobj["old_bytes_omitted"] = json!(true);
+        for h in handles {
+            if let Ok(local) = h.join() {
+                worker_outputs.push(local);
+            }
         }
-        bundle_files.push(fobj);
+    });
+    for chunk in worker_outputs {
+        for (idx, val) in chunk {
+            if idx < slots.len() {
+                slots[idx] = Some(val);
+            }
+        }
     }
+    let bundle_files: Vec<Value> = slots.into_iter().flatten().collect();
 
     // Preserve top-level fields needed for exact commit behavior.
     meta["files"] = json!(bundle_files);
@@ -315,7 +359,7 @@ pub fn export_review_bundle_html(store: &ReviewStore, review_id: &str, out_path:
         "content_sha256": content_sha256,
         "commit_sha256": commit_sha256,
         "readonly": readonly,
-        "message_rule": full.get("message_rule").cloned().unwrap_or_else(|| crate::config::message_rule_json(&store.engine.config)),
+        "message_rule": crate::config::message_rule_json(&store.engine.config),
         "commit": build_commit_instructions_summary(&meta),
         "review": meta,
     });
@@ -456,6 +500,21 @@ pub fn load_bundle_from_file(path_str: &str) -> Result<LoadedBundle, String> {
         let old_key = f.get("old_blob").and_then(|v| v.as_str()).unwrap_or("");
         let new_b64 = f.get("new_b64").and_then(|v| v.as_str()).unwrap_or("");
         let old_b64 = f.get("old_b64").and_then(|v| v.as_str()).unwrap_or("");
+        let is_bin_entry = f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_bin_entry {
+            let surl = f.get("source_url").and_then(|v| v.as_str()).unwrap_or("");
+            let srev = f.get("source_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let nmd5 = f.get("new_md5").and_then(|v| v.as_str()).unwrap_or("");
+            if surl.is_empty() && nmd5.is_empty() {
+                return Err(format!("二进制文件 {} 缺少源标记（source_url 或 new_md5 至少提供一项）", f.get("path").and_then(|v| v.as_str()).unwrap_or("")));
+            }
+            if surl.is_empty() || srev < 0 {
+                if nmd5.is_empty() {
+                    return Err(format!("二进制文件 {} 缺少有效的新内容标记", f.get("path").and_then(|v| v.as_str()).unwrap_or("")));
+                }
+            }
+            continue;
+        }
         if !new_key.is_empty() {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(new_b64)
@@ -696,7 +755,9 @@ fn ensure_imported_in_store(store: &ReviewStore, b: &LoadedBundle, effective_met
             }
         } else {
             f["new_blob"] = json!("");
-            f["new_size"] = json!(0);
+            if !f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false) {
+                f["new_size"] = json!(0);
+            }
         }
         let old_b64_empty_for_binary = f.get("old_bytes_omitted").and_then(|v| v.as_bool()).unwrap_or(false)
             && f.get("old_b64").and_then(|v| v.as_str()).unwrap_or("").is_empty();
@@ -713,7 +774,7 @@ fn ensure_imported_in_store(store: &ReviewStore, b: &LoadedBundle, effective_met
             if old_b64_empty_for_binary {
                 let old_sz = f.get("old_size").and_then(|v| v.as_i64()).unwrap_or(0);
                 f["old_size"] = json!(old_sz);
-            } else {
+            } else if !f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false) {
                 f["old_blob"] = json!("");
                 f["old_size"] = json!(0);
             }
@@ -782,6 +843,27 @@ fn summary_for_agent_from_meta(meta: &Value, html_path: &Path) -> Value {
     let slim: Vec<Value> = files
         .iter()
         .map(|f| {
+            let binary = f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+            if binary {
+                return json!({
+                    "id": f.get("id"),
+                    "path": f.get("path"),
+                    "url": f.get("url"),
+                    "change": f.get("change"),
+                    "included": f.get("included"),
+                    "base_rev": f.get("base_rev"),
+                    "conflicted": f.get("conflicted"),
+                    "binary": true,
+                    "old_size": f.get("old_size"),
+                    "new_size": f.get("new_size"),
+                    "new_md5": f.get("new_md5"),
+                    "old_md5": f.get("old_md5"),
+                    "source_url": f.get("source_url"),
+                    "source_rev": f.get("source_rev"),
+                    "prop_changes": f.get("prop_changes"),
+                    "diff": "Binary file (metadata marker only; exact bytes fetched & MD5-verified at commit time)",
+                });
+            }
             let old_key = f.get("old_blob").and_then(|v| v.as_str()).unwrap_or("");
             let new_key = f.get("new_blob").and_then(|v| v.as_str()).unwrap_or("");
             let rel = f.get("path").and_then(|v| v.as_str()).unwrap_or("file");
@@ -902,7 +984,10 @@ pub fn commit_review_from_file_tool(engine: &Arc<SvnEngine>, args: &Value) -> Re
         .ok_or("缺少 review_file（HTML 审阅文件路径）")?;
     let b = load_bundle_from_file(file)?;
     let store = ReviewStore::new(engine.clone());
-    let eff_meta = apply_overrides_to_meta(&b.meta, args);
+    let mut eff_meta = apply_overrides_to_meta(&b.meta, args);
+    if let Some(bov) = args.get("binary_file_overrides") {
+        eff_meta["binary_file_overrides"] = bov.clone();
+    }
     let commit_sha = compute_commit_sha256(&eff_meta);
     let force_recommit = args.get("force_recommit").and_then(|v| v.as_bool()).unwrap_or(false);
 

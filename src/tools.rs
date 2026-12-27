@@ -64,6 +64,9 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
         "stats" => Ok(engine.stats_snapshot()),
         "info" => {
             let target = target_or_default(engine, args, &["url", "target"]);
+            if b_arg(args, "fingerprint", false) {
+                return engine.file_fingerprint(&target, i_arg(args, "rev", -1));
+            }
             engine.info(&target, i_arg(args, "rev", -1))
         }
         "ls" | "list" => {
@@ -395,7 +398,7 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
                     if let Some(cr) = args.get("rev").and_then(|v| v.as_i64()) {
                         vec![cr]
                     } else if let Some(issue) = s_arg(args, "issue") {
-                        let found = engine.find_revs_by_issue(src, issue, i_arg(args, "scan_limit", 300) as i32)?;
+                        let found = engine.find_revs_by_issue_range(src, issue, i_arg(args, "scan_limit", 12000) as i32, i_arg(args, "start_rev", -1), i_arg(args, "end_rev", -1))?;
                         found
                             .get("revisions")
                             .and_then(|r| r.as_array())
@@ -452,7 +455,7 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
         "find_merge_revs" | "find_issue_revs" => {
             let src = s_arg(args, "src_url").ok_or("find_merge_revs requires 'src_url'")?;
             let issue = s_arg(args, "issue").ok_or("find_merge_revs requires 'issue'")?;
-            engine.find_revs_by_issue(src, issue, i_arg(args, "scan_limit", 300) as i32)
+            engine.find_revs_by_issue_range(src, issue, i_arg(args, "scan_limit", 12000) as i32, i_arg(args, "start_rev", -1), i_arg(args, "end_rev", -1))
         }
         "local_wcs" => Ok(engine.local_wc_info_json()),
         "scan_local_wcs" => {
@@ -841,7 +844,7 @@ pub fn tool_specs() -> Value {
                 "properties": {
                     "src_url": {"type": "string"},
                     "issue": {"type": "string"},
-                    "scan_limit": {"type": "integer", "default": 300}
+                    "scan_limit": {"type": "integer", "default": 12000, "description": "Max revision-number span to scan backwards from HEAD (parallel bucketed & cached)"}
                 },
                 "required": ["src_url", "issue"]
             }

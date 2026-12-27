@@ -85,6 +85,9 @@ function contentDigestInputJS(meta) {
     f.push(fm.is_dir ? '1' : '0');
     f.push(String(Number.isFinite(Number(fm.base_rev)) ? Math.trunc(Number(fm.base_rev)) : -1));
     f.push(bundleStr(fm.new_blob), bundleStr(fm.old_blob));
+    if (fm.binary) {
+      f.push(bundleStr(fm.new_md5), String(Number.isFinite(Number(fm.new_size)) ? Math.trunc(Number(fm.new_size)) : -1), bundleStr(fm.source_url), String(Number.isFinite(Number(fm.source_rev)) ? Math.trunc(Number(fm.source_rev)) : -1));
+    }
     const hfields = [];
     let hCount = 0;
     if (Array.isArray(fm.hunks)) {
@@ -341,6 +344,10 @@ function copyBundleAgentPrompt() {
     lines.push(diskPath ? ('HTML 文件路径：' + diskPath) : ('HTML 文件路径（file URL）：' + location.href));
     lines.push('提交说明 message：' + msg);
     lines.push('本次要提交的文件（共 ' + ids.length + ' 个）：' + incFiles.map(x => x.id + '=' + x.path).join('；'));
+    const binInc = incFiles.filter(x => x.binary);
+    if (binInc.length) {
+      lines.push('其中包含 ' + binInc.length + ' 个二进制文件（HTML 未内嵌二进制字节）：提交时 svn-agent 会根据 HTML 内记录的 source_url/source_rev 或本机 CAS 按 MD5 精确拉取并校验与 new_md5/字节大小完全一致后写入；若我另外给你指定了本地二进制文件路径，请用 binary_file_overrides 传入本地文件路径。');
+    }
     if (excludedOptIn.length) {
       lines.push('以下 ' + excludedOptIn.length + ' 个合并冲突/待选择项我明确不纳入本次提交（不要提交它们）：' + excludedOptIn.map(x => x.path).join('；'));
     }

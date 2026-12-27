@@ -75,6 +75,18 @@ pub struct FileDraft {
     pub src_rev: i64,
     pub prop_changes: Vec<Value>,
     pub comment: String,
+    pub binary_meta: Option<Value>,
+}
+
+impl Default for FileDraft {
+    fn default() -> Self {
+        Self {
+            path: String::new(), url: String::new(), local_path: String::new(), is_dir: false,
+            change_hint: String::new(), old_bytes: None, new_bytes: None, base_rev: -1, remote_changed_rev: -1,
+            conflicted: false, src_path: String::new(), src_rev: -1, prop_changes: Vec::new(), comment: String::new(),
+            binary_meta: None,
+        }
+    }
 }
 
 impl ReviewStore {
@@ -290,8 +302,14 @@ impl ReviewStore {
             let old_bytes = d.old_bytes.unwrap_or_default();
             let new_bytes = d.new_bytes.unwrap_or_default();
             let binary = is_probably_binary(&old_bytes) || is_probably_binary(&new_bytes);
+            let binary_from_hint = d.binary_meta.as_ref().and_then(|m| m.get("is_binary").and_then(|v| v.as_bool())).unwrap_or(false);
+            let binary = binary || binary_from_hint;
             let (change, adds, dels) = if binary {
-                (if old_none { "added" } else { "modified" }.to_string(), 0, 0)
+                if !d.change_hint.is_empty() {
+                    (d.change_hint.clone(), 0, 0)
+                } else {
+                    (if old_none { "added" } else { "modified" }.to_string(), 0, 0)
+                }
             } else {
                 let la = format!("a/{}", d.path);
                 let lb = format!("b/{}", d.path);
@@ -315,11 +333,44 @@ impl ReviewStore {
             if conflicted {
                 has_conflict = true;
             }
-            let old_key = if !old_none { self.save_blob(&id, &old_bytes) } else { String::new() };
-            let new_key = if new_some { self.save_blob(&id, &new_bytes) } else { String::new() };
+            let (old_key, new_key, bin_meta_fields, old_sz_override, new_sz_override): (String, String, Value, Option<i64>, Option<i64>) = if binary {
+                let mut ob_md5 = if old_none { String::new() } else { md5_hex_of(&old_bytes) };
+                let mut nb_md5 = if new_some { md5_hex_of(&new_bytes) } else { String::new() };
+                let mut src_u = if !d.src_path.is_empty() { d.src_path.clone() } else { d.url.clone() };
+                let mut src_r = d.src_rev;
+                let mut osz = if old_none { 0 } else { old_bytes.len() as i64 };
+                let mut nsz = if new_some { new_bytes.len() as i64 } else { 0 };
+                if let Some(hm) = &d.binary_meta {
+                    if let Some(s) = hm.get("old_md5").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { ob_md5 = s.to_lowercase(); }
+                    if let Some(s) = hm.get("new_md5").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { nb_md5 = s.to_lowercase(); }
+                    if let Some(s) = hm.get("source_url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) { src_u = s.to_string(); }
+                    if let Some(r) = hm.get("source_rev").and_then(|v| v.as_i64()).filter(|r| *r >= 0) { src_r = r; }
+                    if let Some(n) = hm.get("old_size").and_then(|v| v.as_i64()) { osz = n; }
+                    if let Some(n) = hm.get("new_size").and_then(|v| v.as_i64()) { nsz = n; }
+                }
+                // Store binary bytes ONLY in global MD5-addressed CAS (never in review blobs or HTML).
+                // Cross-session commits on this machine hit CAS with 0 network; other machines fetch source_url@rev.
+                if !old_bytes.is_empty() {
+                    self.engine.cache.put_blob_with_key(&ob_md5, &old_bytes);
+                }
+                if new_some {
+                    self.engine.cache.put_blob_with_key(&nb_md5, &new_bytes);
+                }
+                (String::new(), String::new(), json!({
+                    "old_md5": ob_md5,
+                    "new_md5": nb_md5,
+                    "source_url": src_u,
+                    "source_rev": src_r,
+                    "binary_meta_only": true,
+                }), Some(osz), Some(nsz))
+            } else {
+                (if !old_none { self.save_blob(&id, &old_bytes) } else { String::new() },
+                 if new_some { self.save_blob(&id, &new_bytes) } else { String::new() },
+                 json!({}), None, None)
+            };
             add_sum += adds;
             del_sum += dels;
-            files_meta.push(json!({
+            let mut fm = json!({
                 "id": fid,
                 "path": d.path,
                 "url": d.url,
@@ -332,8 +383,8 @@ impl ReviewStore {
                 "conflicted": conflicted,
                 "base_rev": d.base_rev,
                 "remote_changed_rev": d.remote_changed_rev,
-                "old_size": old_bytes.len(),
-                "new_size": new_bytes.len(),
+                "old_size": old_sz_override.unwrap_or(old_bytes.len() as i64),
+                "new_size": new_sz_override.unwrap_or(new_bytes.len() as i64),
                 "old_blob": old_key,
                 "new_blob": new_key,
                 "src_path": d.src_path,
@@ -343,7 +394,13 @@ impl ReviewStore {
                 "comment": d.comment,
                 "additions": adds,
                 "deletions": dels,
-            }));
+            });
+            if binary {
+                for (k, v) in bin_meta_fields.as_object().into_iter().flat_map(|m| m.iter()) {
+                    fm[k.as_str()] = v.clone();
+                }
+            }
+            files_meta.push(fm);
         }
 
         let mut meta = json!({
@@ -427,6 +484,75 @@ impl ReviewStore {
         meta["files"] = json!(files);
         meta["total_additions"] = json!(ta);
         meta["total_deletions"] = json!(td);
+    }
+
+    /// Resolve exact binary bytes for a binary file entry at commit/preflight time.
+    /// Never relies on HTML-embedded binary payloads. Priority:
+    ///   1. Explicit local file override (`binary_file_overrides` keyed by file path or file id);
+    ///   2. Global CAS cache by `new_md5` (zero network on same machine);
+    ///   3. `source_url` at exact `source_rev` fetched over RA, then verified by MD5 (`new_md5`).
+    pub fn resolve_binary_bytes_for_file(&self, id: &str, f: &Value, binary_overrides: Option<&Value>) -> Result<(Vec<u8>, String), String> {
+        let rel = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let fid = f.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let change = f.get("change").and_then(|v| v.as_str()).unwrap_or("modified");
+        if change == "deleted" {
+            return Ok((Vec::new(), "deleted".into()));
+        }
+        let want_md5 = f.get("new_md5").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let want_size = f.get("new_size").and_then(|v| v.as_i64()).unwrap_or(-1);
+
+        if let Some(ov) = binary_overrides {
+            let local_p = ov.get(rel).or_else(|| ov.get(fid)).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            if let Some(lp) = local_p {
+                let b = std::fs::read(lp).map_err(|e| format!("读取二进制覆盖文件 '{}' 失败: {}", lp, e))?;
+                // If explicit override provided, user intentionally replaces binary: verify size only if caller didn't supply a different file? Allow different bytes, cache by its md5.
+                let _ = want_md5;
+                return Ok((b, format!("local_file:{}", lp)));
+            }
+        }
+
+        // Legacy / text-edited blob still present?
+        let nk = f.get("new_blob").and_then(|v| v.as_str()).unwrap_or("");
+        if !nk.is_empty() {
+            if let Some(b) = self.load_blob(id, nk) {
+                return Ok((b, "review_blob".into()));
+            }
+        }
+
+        if !want_md5.is_empty() {
+            if let Some(b) = self.engine.cache.get_blob(&want_md5) {
+                if md5_hex_of(&b) == want_md5 {
+                    return Ok((b, "cas_md5_cache".into()));
+                }
+            }
+        }
+
+        let src_url = f.get("source_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !src_url.is_empty() {
+            let src_rev = f.get("source_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let (b, _eff_rev, _m, _src) = self.engine.cat(&src_url, if src_rev >= 0 { src_rev } else { -1 })
+                .map_err(|e| format!("拉取二进制源 '{}' (r{}) 失败: {}", src_url, src_rev, e))?;
+            if want_size >= 0 && b.len() as i64 != want_size {
+                return Err(format!(
+                    "二进制大小与审阅标记不一致，已安全中止提交：期望 {} 字节，源 '{}' 实际 {} 字节",
+                    want_size, src_url, b.len()
+                ));
+            }
+            let got_md5 = md5_hex_of(&b);
+            if !want_md5.is_empty() && got_md5 != want_md5 {
+                return Err(format!(
+                    "二进制 MD5 与审阅标记不一致，已安全中止提交：期望 {}，实际 {}（源 {} r{}）",
+                    want_md5, got_md5, src_url, src_rev
+                ));
+            }
+            self.engine.cache.put_blob_with_key(&got_md5, &b);
+            return Ok((b, format!("remote_src:{}@r{}", src_url, src_rev)));
+        }
+
+        Err(format!(
+            "无法定位文件 '{}' 的二进制内容：HTML 未内嵌二进制字节，本机 CAS 未命中，且未提供 source_url。请给 Agent 提供本地二进制文件路径并通过 binary_file_overrides 指定。",
+            rel
+        ))
     }
 
     pub fn update_file_content(&self, id: &str, file_id: &str, new_text: &str, new_base64: Option<&str>, mark_resolved: bool) -> Result<Value, String> {
@@ -581,6 +707,9 @@ impl ReviewStore {
         }
         if let Some(rn) = patch.get("review_note").and_then(|v| v.as_str()) {
             meta["review_note"] = json!(rn);
+        }
+        if let Some(bov) = patch.get("binary_file_overrides") {
+            meta["binary_file_overrides"] = bov.clone();
         }
         if let Some(inc) = patch.get("included_files").and_then(|v| v.as_array()) {
             if is_pending {
@@ -759,6 +888,11 @@ impl ReviewStore {
 }
 
 use sha1::Digest;
+
+pub fn md5_hex_of(data: &[u8]) -> String {
+    // MD5 via libsvn/ffi or pure Rust fallback. Use ffi helper below.
+    crate::ffi::md5_hex(data)
+}
 
 fn sanitize_id(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(80).collect()

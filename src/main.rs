@@ -255,8 +255,15 @@ enum Commands {
     FindRevs {
         url: String,
         issue: String,
-        #[arg(long, default_value = "300")]
+        /// Max revision-number span to scan backwards from HEAD (parallel bucketed & cached). Default 12000.
+        #[arg(long, default_value = "12000")]
         scan_limit: i32,
+        /// Explicit oldest revision to scan (overrides scan_limit span when given)
+        #[arg(long)]
+        from_rev: Option<i64>,
+        /// Explicit newest revision to scan (defaults to HEAD)
+        #[arg(long)]
+        to_rev: Option<i64>,
     },
     /// Local WC cache info
     LocalWcs,
@@ -673,8 +680,11 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
             }
             Ok(("merge", v))
         }
-        Commands::FindRevs { url, issue, scan_limit } => {
-            Ok(("find_merge_revs", json!({"src_url": url, "issue": issue, "scan_limit": scan_limit})))
+        Commands::FindRevs { url, issue, scan_limit, from_rev, to_rev } => {
+            let mut v = json!({"src_url": url, "issue": issue, "scan_limit": scan_limit});
+            if let Some(fr) = from_rev { v["end_rev"] = json!(fr); }
+            if let Some(tr) = to_rev { v["start_rev"] = json!(tr); }
+            Ok(("find_merge_revs", v))
         }
         Commands::LocalWcs => Ok(("local_wcs", json!({}))),
         Commands::Stats => Ok(("stats", json!({}))),

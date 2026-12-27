@@ -157,7 +157,10 @@ def main():
         assert by_path["engine.bin"]["conflicted"] is False
         assert by_path["engine.bin"]["included"] is False
         html_text = open(html_path, "r", encoding="utf-8").read()
-        assert base64.b64encode(new_bin).decode("ascii") in html_text, "source binary bytes must be embedded in HTML"
+        assert base64.b64encode(new_bin).decode("ascii") not in html_text, "binary bytes must NOT be embedded in HTML"
+        assert os.path.getsize(html_path) < 200 * 1024, "HTML bundle should be small (metadata markers only for binaries)"
+        assert by_path["engine.bin"].get("source_url"), "binary marker must carry source_url"
+        assert by_path["engine.bin"].get("source_rev", -1) > 0, "binary marker must carry exact source_rev"
 
         # Missing-target (source modified ci_only/job.py which is deleted on online) must default to included=False
         assert by_path["ci_only/job.py"]["included"] is False
@@ -197,6 +200,47 @@ def main():
         assert sub_bin.get("committed") is True, f"binary opt-in commit failed: {sub_bin}"
         got_bin = cat_bytes(dst_url + "/engine.bin", data_b)
         assert got_bin == new_bin, f"binary bytes mismatch: got {len(got_bin)} expected {len(new_bin)}"
+
+        # Verify binary_file_overrides on a never-committed binary file (separate review so base_rev is fresh)
+        override_html = os.path.join(work, "override_test.html")
+        t_rev = int(sub_bin.get("revision") or 7)
+        # Create trunk engine2.bin in a fresh revision, then merge-review only that file with include filter
+        src_r2 = t_rev + 10
+        cli(["call", "commit", json.dumps({
+            "base_url": src_url, "message": "add engine2 binary", "dry_run": False,
+            "ops": [{"action": "put", "path": "engine2.bin", "content_base64": base64.b64encode(b"\x00ENGINE2\x00" * 50).decode("ascii")}],
+        })], data_a)
+        # Find exact rev of engine2.bin via log
+        lg2 = cli(["log", src_url + "/engine2.bin", "--limit", "1"], data_a)
+        r_e2 = lg2[0]["rev"]
+        res_ov = cli([
+            "call", "review_create",
+            json.dumps({
+                "kind": "merge", "src_url": src_url, "dst_url": dst_url,
+                "revs": [r_e2], "mode": "zero_wc", "record_mergeinfo": False,
+                "open": False, "message": "test binary override", "html_out": override_html,
+            }),
+        ], data_a)
+        custom_bin = b"CUSTOM_LOCAL_BINARY\x00\\xff" + os.urandom(4096)
+        custom_p = os.path.join(work, "my_custom_engine.exe")
+        open(custom_p, "wb").write(custom_bin)
+        sub_local = cli([
+            "call", "review_commit",
+            json.dumps({
+                "review_file": override_html, "approve_first": True,
+                "included_files": ["engine2.bin"],
+                "binary_file_overrides": {"engine2.bin": custom_p},
+            }),
+        ], data_b)
+        assert sub_local.get("committed") is True, f"override commit failed: {sub_local}"
+        assert cat_bytes(dst_url + "/engine2.bin", data_b) == custom_bin, "local binary override bytes must be committed exactly"
+
+        html_txt = open(html_path, "r", encoding="utf-8").read()
+        tampered = html_txt.replace(f'"new_size":{len(new_bin)}', f'"new_size":{len(new_bin) + 999}', 1)
+        bad_p = os.path.join(work, "tampered_bin.html")
+        open(bad_p, "w", encoding="utf-8").write(tampered)
+        bad_res = cli(["review", "show", "--file", bad_p, "--brief"], data_b, expect_ok=False)
+        assert bad_res, "tampered binary size must fail integrity check"
 
         print("ALL ZERO-WC MERGE SAFEGUARD TESTS PASSED!")
     finally:

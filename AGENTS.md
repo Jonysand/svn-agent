@@ -30,19 +30,22 @@
    - 完整写入、合并、审阅闭环测试使用 `tests/e2e_local_repo.py` 与 `tests/e2e_review_ui.py`（临时 `svnadmin create` 仓库，测完自动清理）。
 
 ## 提交前审阅工作流（人机协同约定）
-- **单文件 HTML 审阅包（跨会话 / Codex 重启提交首选）**：创建任何审阅单时会自动在 `src/review/bundle.rs` 导出 `review_html_path`（自包含 `.html`，内嵌全部 diff `hunks` + 原始字节 `old_b64`/`new_b64` + `base_rev` + `base_url`/`dst_url` + `content_sha256`/`commit_sha256`），**双击 `file://` 直接离线打开即可审阅 diff，不依赖本地 HTTP 服务或 `review_server.json`**。
+- **单文件 HTML 审阅包（跨会话 / Codex 重启提交首选）**：创建任何审阅单时会自动在 `src/review/bundle.rs` 导出 `review_html_path`（自包含 `.html`，内嵌文本 diff `hunks` 及文本字节 `old_b64`/`new_b64` + `base_rev` + `base_url`/`dst_url` + `content_sha256`/`commit_sha256`；**二进制文件绝不内嵌字节，只存 `binary: true`、`old_size`/`new_size`、可选 `new_md5`、`source_url`、`source_rev` 标记**），**双击 `file://` 直接离线打开即可审阅 diff，不依赖本地 HTTP 服务或 `review_server.json`**。
   - 用户确认后把 HTML 路径给 Agent：调用 `svn_review_commit` 传 `review_file` + `approve_first: true`（仅当用户明确要求提交时），或 CLI `svn-agent review commit --file <path> --approve-first`（可选 `--files` / `--message` 覆盖）。`svn_review_get`、`svn_review_dry_run`、`svn_review_open` 同样支持 `review_file`。
   - **离线页纯 diff 审阅**：不出现「待审阅」标签、复选框、已阅/未阅筛选或「确认版」概念；只有目标 URL、可编辑提交说明和「复制提交指令给 Agent」「复制文件路径」按钮。部分文件/改说明由用户在对话中告知 Agent 透传（或调用 `review_export`）。
-  - **完整性铁律**：提交前必须同时校验 ① `content_sha256`（含展示用 hunks 字段）② 每个文件 `old_b64`/`new_b64` 的 SHA-1 等于 `old_blob`/`new_blob` key ③ 用 `old_b64`/`new_b64` 现场调用 `diff_strings` + `build_diff_model` 重算的行序列与内嵌 `hunks` **完全一致**。给 Agent 返回的 diff 也必须从 `old_b64`/`new_b64` 现场重算，绝不信任展示字段。
+  - **完整性铁律**：提交前必须同时校验 ① `content_sha256`（含展示用 hunks 与二进制标记字段 `new_md5`/`new_size`/`source_url`/`source_rev`）② 每个文本文件 `old_b64`/`new_b64` 的 SHA-1 等于 `old_blob`/`new_blob` key ③ 用 `old_b64`/`new_b64` 现场调用 `diff_strings` + `build_diff_model` 重算的行序列与内嵌 `hunks` **完全一致**。给 Agent 返回的 diff 也必须从原始字节现场重算，绝不信任展示字段。
+  - **二进制提交解析规则（`ReviewStore::resolve_binary_bytes_for_file`）**：`binary=true` 的条目提交时按优先级解析字节——① `binary_file_overrides` 指定的用户本地二进制文件路径；② `new_blob`（仅历史兼容）；③ 全局 CAS 按 `new_md5` 命中；④ 按不可变的 `source_url` @ `source_rev` 经 `engine.cat` 拉取并强校验字节大小（若有 `new_md5` 同时校验 MD5）后存入全局 MD5 CAS 复用。解析出的字节通过 `binary_md5` 指针传给 `engine.commit_ops`，绝不把大 base64 塞回 JSON。
   - **防重复提交回执**：提交成功写 `<data_dir>/review_receipts/<commit_sha256>.json` 与 `<html>.receipt.json` 并回写 HTML；在线 `review_id` 提交与离线 `review_file` 提交共用同一回执账本。重复提交返回 `duplicate_blocked: true`（除非显式 `force_recommit=true`）。
   - **绝不隐式拉起 HTTP 服务**：`open=false` 或离线 HTML 导出路径中严禁调用会触发 `ensure_review_server` 的函数（`open_browser_url` 只拼字符串）。daemon 通过 `daemon_build_id()` 指纹拒绝旧版 daemon 进程。
 - 涉及修改代码并提交时，默认优先生成审阅单让用户过目：
    - MCP：`svn_edit` / `svn_commit` / `svn_merge` 传 `review: true`，或调用 `svn_review_create`（`edit`/`ops`/`merge`/`sparse_wc_merge`/`wc_local`/`branch_compare`）。
 - **跨分支差异审阅（只读）**：使用 `svn_compare`（`url1`/`url2` 支持目录或文件，`review: true`）或 `svn_review_create`（`kind: "branch_compare"`）。生成的审阅单为只读模式，不可提交/批准，用于给用户展示分支差异并收集评论。
   - CLI：顶层 `edit` / `commit` / `merge` 加 `--review`。
-- **零工作副本合并审阅（`kind: "merge"`, `mode: "zero_wc"`）安全规则**：
-  - 合并草稿按文件分三类：干净文本三方合并（默认 `included=true`, `conflicted=false`）；文本冲突带 `<<<<<<<` 标记（`conflicted=true` 硬阻断审批与提交，Agent 须用 `svn_review_update` 传 `resolved_overrides` 解决并自动重算 HTML）；二进制冲突与“源修改但目标缺失”的树冲突（默认 `included=false`、`conflicted=false` 的「待选择」项，右侧内嵌源二进制/源文本供对比，用户在离线 HTML 点「选择一并提交此项」或口头告诉 Agent 用 `included_files` 勾选即可，无需重新 merge）。
-  - **禁止对二进制执行行级 `diff_strings` 或 `merge3`**，绝不把冲突标记写进二进制；二进制 `old_b64` 在 HTML 中省略以减半体积（保留 `old_blob` SHA-1 校验值与 `base_rev` 乐观锁），提交只按 `new_b64` 原始字节。
+- **零工作副本合并审阅（`kind: "merge"`, `mode: "zero_wc"`）性能与安全规则**：
+  - 合并引擎 IO 架构：并行拉取各 revision 日志 → 汇总去重所有 `(url, rev)` 源版本与目标 HEAD → 先用 `shim_file_fingerprint`（`svn_ra_get_file(stream=NULL)` + `stat` 只取 size/created_rev/mime，**零 body 下载**，单次 ~100ms）预筛二进制 → 只并行下载 CAS 未命中的**文本**内容 → 纯内存按序三方合并（末尾比对目标初态直接复用预取内存缓存，**绝不重复拉取远端文件**）。
+  - 合并草稿按文件分三类：干净文本三方合并（默认 `included=true`, `conflicted=false`）；文本冲突带 `<<<<<<<` 标记（`conflicted=true` 硬阻断审批与提交，Agent 须用 `svn_review_update` 传 `resolved_overrides` 解决并自动重算 HTML）；二进制冲突与“源修改但目标缺失”的树冲突（默认 `included=false`、`conflicted=false` 的「待选择」项，二进制卡片只展示大小/来源版本标记供勾选，用户在离线 HTML 点「选择一并提交此项」或口头告诉 Agent 用 `included_files` 勾选即可，无需重新 merge）。
+  - **禁止对二进制执行行级 `diff_strings` 或 `merge3`**，绝不把冲突标记写进二进制，**也绝不把二进制字节内嵌进 HTML / review blobs 目录**（二进制只存标记；提交时才按标记取一次字节）。
+  - **按单号查提交（`find_revs_by_issue`）**：禁止传 `limit=N, end_rev=1` 让服务端按可读条数无限回溯（权限受限仓库服务端会扫上百万版本号导致 50s+ 超时）。必须用 `shim_log(message_only=1)` 只请求 `svn:log`、按固定版本号窗口（1500 rev/桶）**12 路并行**拉取并写入 SQLite 表 `log_msg_buckets`（不可变历史桶缓存 24h，HEAD 桶 30s）。`scan_limit` 参数语义为**最大扫描版本号跨度**（默认 12000）。
   - `extra.merge_backend` 只存摘要，**绝不存 `changed_files` 全量 base64**；部分合并（排除了部分冲突项）时默认 `record_mergeinfo=false`，避免整版 mergeinfo 掩盖漏合文件。
 - 创建后把 `review_url` 发给用户，不要自行立刻提交（未批准会被 `svn_review_commit` 拒绝）。
 - 用户驳回或提意见后，用 `svn_review_get` 读取 `review_note` 和 `files[].comments`；修改后用 `svn_review_update`（`file_id`+`content`、`resolved_overrides` 或 `rebuild`）**原地刷新同一 `review_id`**（保留评论和 URL，轮次递增）。

@@ -138,6 +138,8 @@ impl CompareResult {
                 src_rev: -1,
                 prop_changes: f.prop_changes.clone(),
                 comment: format!("url1 (base): {} | url2 (compare): {} | rev1={} rev2={}", self.url1, self.url2, self.rev1, self.rev2),
+            
+            ..Default::default()
             }
         }).collect()
     }

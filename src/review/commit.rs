@@ -16,6 +16,13 @@ impl ReviewStore {
                     continue;
                 }
                 h.update(f.get("id").and_then(|v| v.as_str()).unwrap_or("").as_bytes());
+                h.update(f.get("base_rev").and_then(|v| v.as_i64()).unwrap_or(-1).to_string().as_bytes());
+                if f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    h.update(f.get("new_md5").and_then(|v| v.as_str()).unwrap_or("").as_bytes());
+                    h.update(f.get("source_url").and_then(|v| v.as_str()).unwrap_or("").as_bytes());
+                    h.update(f.get("source_rev").and_then(|v| v.as_i64()).unwrap_or(-1).to_string().as_bytes());
+                    h.update(f.get("new_size").and_then(|v| v.as_i64()).unwrap_or(-1).to_string().as_bytes());
+                }
                 let nk = f.get("new_blob").and_then(|v| v.as_str()).unwrap_or("");
                 if !nk.is_empty() {
                     if let Some(b) = self.load_blob(id, nk) {
@@ -28,6 +35,10 @@ impl ReviewStore {
     }
 
     pub fn build_commit_ops_for_review(&self, id: &str, meta: &Value) -> Result<(String, Vec<Value>), String> {
+        self.build_commit_ops_with_binary_opts(id, meta, None)
+    }
+
+    pub fn build_commit_ops_with_binary_opts(&self, id: &str, meta: &Value, binary_overrides: Option<&Value>) -> Result<(String, Vec<Value>), String> {
         if meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
             || crate::review::is_readonly_kind(meta.get("kind").and_then(|v| v.as_str()).unwrap_or(""))
         {
@@ -69,6 +80,22 @@ impl ReviewStore {
                 }
             } else if f.get("change").and_then(|v| v.as_str()) == Some("deleted") || (new_key.is_empty() && !has_new && old_key.len() > 0) {
                 ops.push(json!({"action": "rm", "path": path_for_op, "base_rev": base_rev}));
+            } else if f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let (bytes, origin) = self.resolve_binary_bytes_for_file(id, f, binary_overrides)?;
+                let bmd5 = crate::review::store::md5_hex_of(&bytes);
+                self.engine.cache.put_blob_with_key(&bmd5, &bytes);
+                let mut put = json!({
+                    "action": "put",
+                    "path": path_for_op,
+                    "binary_md5": bmd5,
+                    "expected_size": bytes.len(),
+                    "binary_origin": origin,
+                    "base_rev": base_rev,
+                });
+                if f.get("change").and_then(|v| v.as_str()) == Some("added") {
+                    put["base_rev"] = json!(-1);
+                }
+                ops.push(put);
             } else if new_key.len() > 0 || f.get("new_size").and_then(|v| v.as_i64()) == Some(0) {
                 let bytes = if new_key.is_empty() { Vec::new() } else { self.load_blob(id, new_key).unwrap_or_default() };
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -138,7 +165,7 @@ impl ReviewStore {
                 }
                 return Ok(json!({"checked": "wc_status", "note": "本地 WC 状态正常、无冲突；本地 WC 提交由 svn_client_commit 原子提交并做服务端版本校验"}));
             }
-            let (base_url, ops) = self.build_commit_ops_for_review(id, &meta)?;
+            let (base_url, ops) = self.build_commit_ops_with_binary_opts(id, &meta, meta.get("binary_file_overrides"))?;
             if ops.is_empty() {
                 return Err("没有需要提交的已勾选变更".into());
             }
@@ -393,7 +420,7 @@ impl ReviewStore {
         }
 
         // Zero-WC: pre-check remote optimistic base, then server dry-run transaction (abort), then real atomic commit
-        let (base_url, ops) = self.build_commit_ops_for_review(id, meta)?;
+        let (base_url, ops) = self.build_commit_ops_with_binary_opts(id, meta, meta.get("binary_file_overrides").or_else(|| opts.get("binary_file_overrides")))?;
         if ops.is_empty() {
             return Err("没有需要提交的已勾选变更".into());
         }

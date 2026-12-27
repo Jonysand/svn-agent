@@ -1,4 +1,5 @@
 #include "shim_internal.h"
+#include <apr_md5.h>
 #include <locale.h>
 #include <atomic>
 #include <chrono>
@@ -174,6 +175,7 @@ struct LogCollector {
     std::string json = "[";
     bool first = true;
     size_t count = 0;
+    bool message_only = false;
 };
 
 svn_error_t *log_receiver(void *baton, svn_log_entry_t *entry, apr_pool_t *pool) {
@@ -185,6 +187,15 @@ svn_error_t *log_receiver(void *baton, svn_log_entry_t *entry, apr_pool_t *pool)
     if (!lc->first) lc->json += ",";
     lc->first = false;
     lc->count++;
+    if (lc->message_only) {
+        const char *msg = sh_hash_str(entry->revprops, SVN_PROP_REVISION_LOG);
+        const char *dt = sh_hash_str(entry->revprops, SVN_PROP_REVISION_DATE);
+        lc->json += "{\"rev\":" + std::to_string((long long)entry->revision);
+        lc->json += ",\"message\":" + sh_json_escape(msg ? msg : "");
+        lc->json += ",\"date\":" + sh_json_escape(dt ? dt : "");
+        lc->json += "}";
+        return SVN_NO_ERROR;
+    }
     lc->json += "{\"rev\":" + std::to_string((long long)entry->revision);
     const char *author = sh_hash_str(entry->revprops, SVN_PROP_REVISION_AUTHOR);
     const char *date = sh_hash_str(entry->revprops, SVN_PROP_REVISION_DATE);
@@ -537,6 +548,99 @@ SHIM_EXPORT char *shim_stat(void *sess_h, const char *path, int64_t rev, char **
     return out;
 }
 
+// Lightweight fingerprint: get_file with stream=NULL to fetch entry props (md5 checksum, committed-rev, size)
+// and node kind via stat when get_file reports directory/not-found. Avoids buffering large binary payloads
+// when only identity comparison is needed.
+SHIM_EXPORT char *shim_file_fingerprint(void *sess_h, const char *path, int64_t rev, char **err_out) {
+    ShSession *s = (ShSession *)sess_h;
+    std::string srel, rrel;
+    if (!sh_resolve_url_to_relpaths(s, path ? path : "", srel, rrel, s->scratch)) {
+        apr_pool_clear(s->scratch);
+        if (err_out) *err_out = sh_dup_cstr("Path is outside session URL");
+        return NULL;
+    }
+    apr_hash_t *props = NULL;
+    svn_revnum_t frev = 0;
+    svn_error_t *e = svn_ra_get_file(s->ra, srel.c_str(), (svn_revnum_t)rev, NULL, &frev, &props, s->scratch);
+    if (e) {
+        int apr_err = e->apr_err;
+        svn_error_clear(e);
+        if (apr_err == SVN_ERR_FS_NOT_FOUND || apr_err == SVN_ERR_RA_DAV_PATH_NOT_FOUND || apr_err == SVN_ERR_RA_NOT_IMPLEMENTED || apr_err == SVN_ERR_UNSUPPORTED_FEATURE) {
+            if (apr_err == SVN_ERR_RA_NOT_IMPLEMENTED || apr_err == SVN_ERR_UNSUPPORTED_FEATURE) {
+                // Fallback for file:// (local FS) which requires non-null stream to return props
+                svn_stringbuf_t *sb = svn_stringbuf_create_empty(s->scratch);
+                svn_error_t *e2 = svn_ra_get_file(s->ra, srel.c_str(), (svn_revnum_t)rev, svn_stream_from_stringbuf(sb, s->scratch), &frev, &props, s->scratch);
+                if (e2) { *err_out = sh_format_err(e2); svn_error_clear(e2); apr_pool_clear(s->scratch); return NULL; }
+            } else {
+                // Check whether path is a directory or truly missing
+                svn_dirent_t *dent = NULL;
+                svn_error_t *es = svn_ra_stat(s->ra, srel.c_str(), (svn_revnum_t)rev, &dent, s->scratch);
+                if (!es && dent && dent->kind == svn_node_dir) {
+                    std::string j = "{\"exists\":true,\"is_dir\":true,\"size\":-1,\"created_rev\":" + std::to_string((long long)dent->created_rev) + "}";
+                    char *out = sh_dup_cstr(j.c_str());
+                    apr_pool_clear(s->scratch);
+                    return out;
+                }
+                if (es) svn_error_clear(es);
+                char *out = sh_dup_cstr("{\"exists\":false}");
+                apr_pool_clear(s->scratch);
+                return out;
+            }
+        } else {
+            // Could be directory on server raising E160017 / E200009; check stat
+            svn_dirent_t *dent = NULL;
+            svn_error_t *es = svn_ra_stat(s->ra, srel.c_str(), (svn_revnum_t)rev, &dent, s->scratch);
+            if (!es && dent) {
+                if (dent->kind == svn_node_dir) {
+                    std::string j = "{\"exists\":true,\"is_dir\":true,\"size\":-1,\"created_rev\":" + std::to_string((long long)dent->created_rev) + "}";
+                    char *out = sh_dup_cstr(j.c_str());
+                    apr_pool_clear(s->scratch);
+                    return out;
+                }
+            }
+            if (es) svn_error_clear(es);
+            // Fallback with real stream
+            svn_stringbuf_t *sb = svn_stringbuf_create_empty(s->scratch);
+            svn_error_t *e2 = svn_ra_get_file(s->ra, srel.c_str(), (svn_revnum_t)rev, svn_stream_from_stringbuf(sb, s->scratch), &frev, &props, s->scratch);
+            if (e2) {
+                int ap2 = e2->apr_err;
+                svn_error_clear(e2);
+                if (ap2 == SVN_ERR_FS_NOT_FOUND || ap2 == SVN_ERR_RA_DAV_PATH_NOT_FOUND) {
+                    char *out = sh_dup_cstr("{\"exists\":false}");
+                    apr_pool_clear(s->scratch);
+                    return out;
+                }
+                *err_out = sh_format_err(svn_error_create(ap2, NULL, "fingerprint failed"));
+                apr_pool_clear(s->scratch);
+                return NULL;
+            }
+        }
+    }
+    const char *md5 = sh_hash_str(props, "svn:entry:checksum");
+    const char *crev_s = sh_hash_str(props, "svn:entry:committed-rev");
+    long long crev = crev_s ? atoll(crev_s) : (long long)frev;
+    std::string j = "{\"exists\":true,\"is_dir\":false,\"fetched_rev\":" + std::to_string((long long)frev) + ",\"created_rev\":" + std::to_string(crev);
+    svn_dirent_t *dent_sz = NULL;
+    if (svn_ra_stat(s->ra, srel.c_str(), (svn_revnum_t)rev, &dent_sz, s->scratch) == SVN_NO_ERROR && dent_sz) {
+        j += ",\"size\":" + std::to_string((long long)dent_sz->size);
+        j += ",\"stat_created_rev\":" + std::to_string((long long)dent_sz->created_rev);
+    }
+    const char *szs = sh_hash_str(props, "svn:entry:wc:file-size");
+    if (!szs) szs = sh_hash_str(props, "svn:entry:size");
+    if (szs) j += ",\"size\":" + std::string(szs);
+    if (md5) {
+        std::string md5_std = md5;
+        for (size_t i = 0; i < md5_std.size(); i++) md5_std[i] = (char)tolower((unsigned char)md5_std[i]);
+        j += ",\"md5\":" + sh_json_escape(md5_std);
+    }
+    const char *mime = sh_hash_str(props, "svn:mime-type");
+    if (mime) j += ",\"mime_type\":" + sh_json_escape(mime);
+    j += "}";
+    char *out = sh_dup_cstr(j.c_str());
+    apr_pool_clear(s->scratch);
+    return out;
+}
+
 SHIM_EXPORT char *shim_get_file(void *sess_h, const char *path, int64_t rev, size_t *out_len, char **meta_out, char **err_out) {
     ShSession *s = (ShSession *)sess_h;
     std::string srel, rrel;
@@ -560,6 +664,21 @@ SHIM_EXPORT char *shim_get_file(void *sess_h, const char *path, int64_t rev, siz
         std::string mj = "{\"fetched_rev\":" + std::to_string((long long)frev);
         const char *cr = sh_hash_str(props, "svn:entry:committed-rev");
         mj += ",\"committed_rev\":" + (cr ? std::string(cr) : std::to_string((long long)frev));
+        const char *ck = sh_hash_str(props, "svn:entry:checksum");
+        if (ck && strlen(ck) == 32) {
+            std::string hexmd5 = ck;
+            for (size_t i = 0; i < hexmd5.size(); i++) hexmd5[i] = (char)tolower((unsigned char)hexmd5[i]);
+            mj += ",\"md5\":" + sh_json_escape(hexmd5);
+        } else {
+            unsigned char digest[APR_MD5_DIGESTSIZE];
+            apr_md5(digest, sb->data, sb->len);
+            char hexbuf[33];
+            static const char *hex = "0123456789abcdef";
+            for (int i = 0; i < 16; i++) { hexbuf[i*2] = hex[digest[i] >> 4]; hexbuf[i*2+1] = hex[digest[i] & 15]; }
+            hexbuf[32] = 0;
+            mj += ",\"md5\":\"" + std::string(hexbuf) + "\"";
+        }
+        mj += ",\"size\":" + std::to_string((long long)sb->len);
         mj += ",\"author\":" + sh_json_escape(sh_hash_str(props, "svn:entry:last-author") ? sh_hash_str(props, "svn:entry:last-author") : "");
         mj += ",\"props\":{";
         bool first = true;
@@ -575,9 +694,10 @@ SHIM_EXPORT void shim_free(void *ptr) {
     free(ptr);
 }
 
-SHIM_EXPORT char *shim_log(void *sess_h, const char *path, int64_t start_rev, int64_t end_rev, int limit, int discover_paths, char **err_out) {
+SHIM_EXPORT char *shim_log(void *sess_h, const char *path, int64_t start_rev, int64_t end_rev, int limit, int discover_paths, int message_only, char **err_out) {
     ShSession *s = (ShSession *)sess_h;
     LogCollector lc;
+    lc.message_only = (message_only != 0);
     std::string srel, rrel;
     if (path && path[0]) {
         if (!sh_resolve_url_to_relpaths(s, path, srel, rrel, s->scratch)) {
@@ -590,9 +710,15 @@ SHIM_EXPORT char *shim_log(void *sess_h, const char *path, int64_t start_rev, in
     // Passing NULL to svn_ra_get_log2 means repository ROOT, which hits authz-unreadable sibling branches on /svn!
     apr_array_header_t *paths = apr_array_make(s->scratch, 1, sizeof(const char *));
     APR_ARRAY_PUSH(paths, const char *) = apr_pstrdup(s->scratch, srel.c_str());
+    const char *only_log_revprop[] = { "svn:log", NULL };
+    apr_array_header_t *revprops = NULL;
+    if (lc.message_only) {
+        revprops = apr_array_make(s->scratch, 1, sizeof(const char *));
+        APR_ARRAY_PUSH(revprops, const char *) = "svn:log";
+    }
     svn_error_t *e = svn_ra_get_log2(s->ra, paths, (svn_revnum_t)start_rev, (svn_revnum_t)end_rev, limit,
                                      discover_paths ? TRUE : FALSE, FALSE /* strict_node_history */,
-                                     FALSE, NULL, log_receiver, &lc, s->scratch);
+                                     FALSE, revprops, log_receiver, &lc, s->scratch);
     if (e) {
         if (err_out) *err_out = sh_format_err(e);
         apr_pool_clear(s->scratch);
@@ -633,8 +759,12 @@ SHIM_EXPORT char *shim_proplist(void *sess_h, const char *path, int64_t rev, cha
         return NULL;
     }
     if (dent && dent->kind == svn_node_file) {
-        svn_stringbuf_t *sb = svn_stringbuf_create_empty(s->scratch);
-        e = svn_ra_get_file(s->ra, srel.c_str(), (svn_revnum_t)rev, svn_stream_from_stringbuf(sb, s->scratch), NULL, &props, s->scratch);
+        e = svn_ra_get_file(s->ra, srel.c_str(), (svn_revnum_t)rev, NULL, NULL, &props, s->scratch);
+        if (e) {
+            svn_error_clear(e);
+            svn_stringbuf_t *sb = svn_stringbuf_create_empty(s->scratch);
+            e = svn_ra_get_file(s->ra, srel.c_str(), (svn_revnum_t)rev, svn_stream_from_stringbuf(sb, s->scratch), NULL, &props, s->scratch);
+        }
     } else {
         e = svn_ra_get_dir2(s->ra, NULL, NULL, &props, srel.c_str(), (svn_revnum_t)rev, SVN_DIRENT_KIND, s->scratch);
     }

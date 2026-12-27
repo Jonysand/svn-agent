@@ -118,6 +118,14 @@ impl CacheManager {
                  wc_url TEXT PRIMARY KEY,
                  base_rev INTEGER NOT NULL,
                  synced_head INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS log_msg_buckets (
+                 url TEXT NOT NULL,
+                 bucket_start INTEGER NOT NULL,
+                 bucket_end INTEGER NOT NULL,
+                 entries_json TEXT NOT NULL,
+                 cached_at INTEGER NOT NULL,
+                 PRIMARY KEY (url, bucket_start, bucket_end)
              );",
         )
         .map_err(|e| format!("init sqlite schema failed: {}", e))?;
@@ -157,6 +165,52 @@ impl CacheManager {
     pub fn get_blob(&self, key: &str) -> Option<Vec<u8>> {
         let path = self.blob_path(key);
         fs::read(path).ok()
+    }
+
+    pub fn put_blob_with_key(&self, key: &str, data: &[u8]) -> String {
+        let clean: String = key.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase();
+        if clean.len() < 16 {
+            return self.put_blob(data);
+        }
+        let path = self.blob_path(&clean);
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+            if let Ok(mut f) = fs::File::create(&tmp) {
+                let _ = f.write_all(data);
+                let _ = f.sync_all();
+                let _ = fs::rename(&tmp, &path);
+            }
+            let _ = fs::remove_file(&tmp);
+            let _ = self.conn.lock().unwrap().execute(
+                "INSERT OR IGNORE INTO blobs(key, size) VALUES(?1, ?2)",
+                params![clean, data.len() as i64],
+            );
+        }
+        clean
+    }
+
+    pub fn get_log_msg_bucket(&self, url: &str, start: i64, end: i64, max_age_secs: i64) -> Option<serde_json::Value> {
+        let now = now_secs();
+        let c = self.conn.lock().unwrap();
+        let res: rusqlite::Result<String> = c.query_row(
+            "SELECT entries_json FROM log_msg_buckets WHERE url=?1 AND bucket_start=?2 AND bucket_end=?3 AND cached_at>=?4",
+            params![url, start, end, now - max_age_secs],
+            |r| r.get(0),
+        );
+        res.ok().and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn put_log_msg_bucket(&self, url: &str, start: i64, end: i64, entries: &serde_json::Value) {
+        if let Ok(txt) = serde_json::to_string(entries) {
+            let c = self.conn.lock().unwrap();
+            let _ = c.execute(
+                "INSERT OR REPLACE INTO log_msg_buckets(url, bucket_start, bucket_end, entries_json, cached_at) VALUES(?1,?2,?3,?4,?5)",
+                params![url, start, end, txt, now_secs()],
+            );
+        }
     }
 
     pub fn record_path_blob(&self, url: &str, rev: i64, fetched_rev: i64, committed_rev: i64, kind: i32, size: i64, blob_key: &str) {
