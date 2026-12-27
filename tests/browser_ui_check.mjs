@@ -120,6 +120,40 @@ async function main() {
     ],
   })], rootUrl);
 
+  const navOps = [];
+  const mkLongBase = () => Array.from({ length: 42 }, (_, i) => 'line_' + (i + 1) + ' = ' + (i + 1));
+  const baseLong = mkLongBase();
+  const vA = baseLong.slice();
+  vA[2] = 'line_3 = "alpha changed"';
+  vA[3] = 'line_4 = "alpha extra"';
+  vA[18] = 'line_19 = "beta changed"';
+  vA[35] = 'line_36 = "gamma changed"';
+  const vB = baseLong.slice();
+  vB[8] = 'line_9 = "delta changed"';
+  vB[24] = 'line_25 = "epsilon changed"';
+  vB[25] = 'line_26 = "epsilon extra 2"';
+  vB[38] = 'line_39 = "zeta changed"';
+  for (const f of ['alpha_module.py', 'beta_module.py', 'gamma_module.py']) {
+    navOps.push({ action: 'put', path: f, content: vB.join('\n') + '\n' });
+  }
+  navOps.push({ action: 'put', path: 'same_content.py', content: baseLong.join('\n') + '\n' });
+  runCli(dataDir, ['call', 'commit', JSON.stringify({ base_url: rootUrl + '/trunk', ops: navOps, message: 'nav seed base' })], rootUrl);
+
+  const navChanges = [];
+  const vA2 = vA.slice();
+  vA2[9] = 'line_10 = "alpha additional on vB baseline"';
+  navChanges.push({ action: 'put', path: 'alpha_module.py', content: vA.join('\n') + '\n' });
+  navChanges.push({ action: 'put', path: 'beta_module.py', content: vA.slice(0, 40).join('\n') + '\n' });
+  navChanges.push({ action: 'put', path: 'gamma_module.py', content: vA2.join('\n') + '\n' });
+  const rNav = runCli(dataDir, ['call', 'review_create', JSON.stringify({
+    kind: 'ops',
+    base_url: rootUrl + '/trunk',
+    title: '多文件多变更块审阅示例',
+    message: 'Refine batch scheduling and retry policy',
+    open: false,
+    ops: navChanges,
+  })], rootUrl);
+
   const releaseDir = rootUrl + '/branches/release';
   const trunkDir = rootUrl + '/trunk';
   runCli(dataDir, ['call', 'commit', JSON.stringify({
@@ -189,6 +223,7 @@ async function main() {
       } else if (typeof renderListPage === 'function') {
         const origFetch = window.fetch;
       }
+      document.querySelectorAll('#toastWrap .toast').forEach(el => el.remove());
       const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       const nodes = [];
       while (walk.nextNode()) nodes.push(walk.currentNode);
@@ -256,6 +291,236 @@ async function main() {
     await cdp.screenshot(path.join(shotsDir, '03_inline_diff.png'));
     await cdp.eval(`state.view='split'; renderDetail();`);
 
+    console.log('[2.5] Font settings (default 14px, platform font, size/font switch, persistence, reset)...');
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${rNav.review_id}?k=${info.token}` });
+    await sleep(1200);
+    const fontDefaults = await cdp.eval(`(() => {
+      const cs = getComputedStyle(document.documentElement);
+      const table = document.querySelector('.diff-table');
+      return {
+        cssVar: cs.getPropertyValue('--font-size').trim(),
+        rootFontPx: parseFloat(getComputedStyle(document.documentElement).fontSize),
+        stack: cs.getPropertyValue('--font-family').trim(),
+        tableSize: table ? parseFloat(getComputedStyle(table).fontSize) : 0,
+        tableFont: table ? getComputedStyle(table).fontFamily : '',
+        btnLabel: document.getElementById('btnFontLabel').textContent,
+      };
+    })()`);
+    if (fontDefaults.rootFontPx !== 14 || fontDefaults.tableSize !== 14 || fontDefaults.btnLabel !== '14px') {
+      throw new Error('default font size must be 14px: ' + JSON.stringify(fontDefaults));
+    }
+    const expectWin = fontDefaults.tableFont.indexOf('Microsoft YaHei') !== -1;
+    if (!expectWin) throw new Error('Windows default font must include Microsoft YaHei: ' + fontDefaults.tableFont);
+
+    // Open popover via keyboard shortcut t (when not typing in input)
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 't', code: 'KeyT', windowsVirtualKeyCode: 84 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 't', code: 'KeyT', windowsVirtualKeyCode: 84 });
+    await sleep(100);
+    const popShownByKey = await cdp.eval(`document.getElementById('fontPopover').classList.contains('show')`);
+    if (!popShownByKey) throw new Error('pressing t did not open font popover');
+
+    await cleanDomForScreenshot();
+    await cdp.screenshot(path.join(shotsDir, '09_font_popover.png'));
+
+    // Stepper + preset size + preset font + custom font
+    const fontSwitch = await cdp.eval(`(async () => {
+      document.getElementById('btnFontPlus').click();
+      const afterPlus = getComputedStyle(document.documentElement).getPropertyValue('--font-size').trim();
+      document.querySelector('#fontSizePresets button[data-size="16"]').click();
+      const afterPreset16 = getComputedStyle(document.querySelector('.diff-table')).fontSize;
+      document.querySelector('#fontPresetList .font-opt[data-preset="consolas"]').click();
+      const consolasFont = getComputedStyle(document.querySelector('.diff-table')).fontFamily;
+      const persisted = JSON.parse(localStorage.getItem('svnAgentFontPrefsV1') || '{}');
+      // Custom font
+      document.getElementById('customFontInput').value = 'JetBrains Mono';
+      document.getElementById('btnApplyCustomFont').click();
+      const customFont = getComputedStyle(document.querySelector('.diff-table')).fontFamily;
+      return { afterPlus, afterPreset16, consolasFont, customFont, persisted };
+    })()`);
+    if (fontSwitch.afterPlus !== '15px' || fontSwitch.afterPreset16 !== '16px') throw new Error('font size buttons broken: ' + JSON.stringify(fontSwitch));
+    if (fontSwitch.consolasFont.indexOf('Consolas') === -1) throw new Error('preset font switch broken: ' + fontSwitch.consolasFont);
+    if (fontSwitch.customFont.indexOf('JetBrains Mono') === -1) throw new Error('custom font broken: ' + fontSwitch.customFont);
+    if (fontSwitch.persisted.size !== 16) throw new Error('font prefs not persisted to localStorage: ' + JSON.stringify(fontSwitch.persisted));
+
+    // Reload and confirm persistence
+    await cdp.send('Page.reload');
+    await sleep(1200);
+    const persistedAfterReload = await cdp.eval(`({
+      tableSize: getComputedStyle(document.querySelector('.diff-table')).fontSize,
+      tableFont: getComputedStyle(document.querySelector('.diff-table')).fontFamily,
+      btnLabel: document.getElementById('btnFontLabel').textContent,
+    })`);
+    if (persistedAfterReload.tableSize !== '16px' || persistedAfterReload.tableFont.indexOf('JetBrains Mono') === -1) {
+      throw new Error('font prefs did not survive page reload: ' + JSON.stringify(persistedAfterReload));
+    }
+
+    // Typing multi-digit size char-by-char must not overwrite intermediate digits
+    const typingRes = await cdp.eval(`(() => {
+      const inp = document.getElementById('fontSizeInput');
+      inp.value = '1';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      const after1 = inp.value;
+      inp.value = '15';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      const after15 = inp.value;
+      const applied15 = getComputedStyle(document.documentElement).getPropertyValue('--font-size').trim();
+      document.getElementById('btnFontReset').click();
+      return { after1, after15, applied15 };
+    })()`);
+    if (typingRes.after1 !== '1' || typingRes.after15 !== '15' || typingRes.applied15 !== '15px') {
+      throw new Error('fontSizeInput typing guard failed: ' + JSON.stringify(typingRes));
+    }
+
+    // Reset via button -> 14px + default font
+    await cdp.eval(`document.getElementById('btnFontReset').click(); document.getElementById('btnFontClose').click();`);
+    const afterReset = await cdp.eval(`({
+      tableSize: getComputedStyle(document.querySelector('.diff-table')).fontSize,
+      tableFont: getComputedStyle(document.querySelector('.diff-table')).fontFamily,
+      popOpen: document.getElementById('fontPopover').classList.contains('show'),
+    })`);
+    if (afterReset.tableSize !== '14px' || afterReset.tableFont.indexOf('Microsoft YaHei') === -1 || afterReset.popOpen) {
+      throw new Error('font reset failed: ' + JSON.stringify(afterReset));
+    }
+    // Verify macOS platform detection defaults to SF Mono (non-destructive probe)
+    const macProbe = await cdp.eval(`(() => {
+      const origPlatform = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform');
+      Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+      const id = defaultFontPresetId();
+      fontPrefs.preset = id; fontPrefs.size = 14;
+      applyFontPrefs(false);
+      const stack = getComputedStyle(document.documentElement).getPropertyValue('--font-family');
+      delete navigator.platform;
+      resetFontPrefs();
+      return { id, stack, afterRestore: defaultFontPresetId(), savedAfterProbe: localStorage.getItem('svnAgentFontPrefsV1') };
+    })()`);
+    if (macProbe.id !== 'sfmono' || macProbe.stack.indexOf('SF Mono') === -1 || macProbe.afterRestore !== 'yahei') {
+      throw new Error('mac default SF Mono probe failed: ' + JSON.stringify(macProbe));
+    }
+    console.log('  font settings OK (Windows yahei + macOS SF Mono branch verified; persisted state cleaned)');
+
+    console.log('[2.6] Diff navigation (grouping, n/p, buttons, Alt+Arrow, cross-file wrap, collapsed expand, input guard)...');
+    const navCheck = await cdp.eval(`(async () => {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      // Expected groups computed directly from review model hunks (split across hunk boundaries)
+      let expectedGroups = 0;
+      for (const f of state.review.files) {
+        for (const h of (f.hunks || [])) {
+          let open = false;
+          for (const ln of h.lines || []) {
+            if (ln.t !== 'ctx') { if (!open) { expectedGroups++; open = true; } }
+            else open = false;
+          }
+        }
+      }
+      document.getElementById('mainPane').scrollTop = 0;
+      renderDetail();
+      const total = state.diffTargets.length;
+      if (total !== expectedGroups || total < 8) return 'unexpected group count: dom=' + total + ' expected=' + expectedGroups;
+
+      const press = (key, code, mods=0, vk=0) => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, cancelable: true, altKey: !!(mods & 1), shiftKey: !!(mods & 8) }));
+      };
+
+      // Initial n jumps to diff #1
+      press('n', 'KeyN');
+      await sleep(80);
+      if (state.diffIndex !== 0) return 'first n did not land on index 0: ' + state.diffIndex;
+      const firstFid = state.diffTargets[0].fid;
+      if (document.getElementById('diffNavCounter').textContent.trim() !== '1 / ' + total) return 'counter wrong after first n: ' + document.getElementById('diffNavCounter').textContent;
+      const curRows = document.querySelectorAll('#fileCards tr.diff-current').length;
+      if (curRows !== getTargetRows(state.diffTargets[0]).length) return 'current highlight rows mismatch: ' + curRows + ' vs ' + state.diffTargets[0].rows.length;
+
+      // Button next
+      document.getElementById('btnNextDiff').click();
+      await sleep(60);
+      if (state.diffIndex !== 1) return 'btnNextDiff failed: ' + state.diffIndex;
+
+      // Button prev
+      document.getElementById('btnPrevDiff').click();
+      await sleep(60);
+      if (state.diffIndex !== 0) return 'btnPrevDiff failed: ' + state.diffIndex;
+
+      // Alt+ArrowDown and Alt+ArrowUp
+      press('ArrowDown', 'ArrowDown', 1);
+      await sleep(60);
+      if (state.diffIndex !== 1) return 'Alt+ArrowDown failed: ' + state.diffIndex;
+      press('ArrowUp', 'ArrowUp', 1);
+      await sleep(60);
+      if (state.diffIndex !== 0) return 'Alt+ArrowUp failed: ' + state.diffIndex;
+
+      // p previous from 0 wraps to last
+      press('p', 'KeyP');
+      await sleep(60);
+      if (state.diffIndex !== total - 1) return 'p wrap-to-last failed: ' + state.diffIndex;
+
+      // Collapse the first file, jump from last -> should wrap to 0 and auto-expand file 0
+      state.collapsed.add(firstFid);
+      renderFileCards();
+      nextDiff();
+      await sleep(80);
+      if (state.diffIndex !== 0) return 'next wrap from last failed: ' + state.diffIndex;
+      if (state.collapsed.has(firstFid)) return 'collapsed target file was not auto-expanded';
+      if (!document.querySelector('#card-' + firstFid + ' tr.diff-current')) return 'no diff-current inside first card after expand';
+
+      // Jump to a diff belonging to another file (verify cross-file continuity)
+      const otherIdx = state.diffTargets.findIndex(t => t.fid !== firstFid);
+      goToDiffTarget(otherIdx, { scroll: false });
+      await sleep(50);
+      if (state.activeFileId !== state.diffTargets[otherIdx].fid) return 'activeFileId not synced to target file';
+      if (!document.querySelector('.file-item.active[data-fid="' + state.activeFileId + '"]')) return 'sidebar active item not synced';
+
+      // Typing n in search input must NOT trigger diff jump
+      const idxBeforeInput = state.diffIndex;
+      const inp = document.getElementById('fileSearch');
+      inp.focus();
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', bubbles: true, cancelable: true }));
+      if (state.diffIndex !== idxBeforeInput) { inp.blur(); return 'n inside input triggered diff navigation!'; }
+      inp.value = '';
+      inp.blur();
+
+      // n and p normal progression
+      goToDiffTarget(0, { scroll: false });
+      press('n', 'KeyN'); press('n', 'KeyN');
+      await sleep(50);
+      if (state.diffIndex !== 2) return 'double n did not reach index 2: ' + state.diffIndex;
+      press('p', 'KeyP');
+      await sleep(50);
+      if (state.diffIndex !== 1) return 'p after n did not reach index 1: ' + state.diffIndex;
+
+      // Switch to inline view and verify diff targets still work
+      state.view = 'inline';
+      renderDetail();
+      const inlineCount = collectDiffTargets().length;
+      goToDiffTarget(1, { scroll: false });
+      const inlineHighlighted = document.querySelectorAll('tr.diff-current').length;
+      state.view = 'split';
+      goToDiffTarget(0, { scroll: false });
+      document.getElementById('mainPane').scrollTop = 0;
+      return { ok: true, total, inlineCount, inlineHighlighted };
+    })()`);
+    if (!navCheck || !navCheck.ok || navCheck.inlineCount !== navCheck.total || navCheck.inlineHighlighted < 1) {
+      throw new Error('diff navigation checks failed: ' + JSON.stringify(navCheck));
+    }
+    await cdp.eval(`(async () => {
+      goToDiffTarget(0, { scroll: false });
+      const pane = document.getElementById('mainPane');
+      const card = document.querySelector('#fileCards .file-card');
+      const tb = pane.querySelector('.toolbar');
+      if (card) pane.scrollTop = Math.max(0, card.offsetTop - pane.offsetTop - (tb ? tb.offsetHeight : 80) - 10);
+      await new Promise(r => setTimeout(r, 500));
+    })()`);
+    await cleanDomForScreenshot();
+    await cdp.screenshot(path.join(shotsDir, '02_split_diff.png'));
+    // Export sanitized docs screenshots for README
+    fs.copyFileSync(path.join(shotsDir, '02_split_diff.png'), path.join(PROJ, 'docs', 'review_split_diff.png'));
+    await cdp.eval(`document.getElementById('fontPopover').classList.add('show'); renderFontPresetList();`);
+    await sleep(100);
+    await cleanDomForScreenshot();
+    await cdp.screenshot(path.join(shotsDir, '09_font_popover.png'));
+    fs.copyFileSync(path.join(shotsDir, '09_font_popover.png'), path.join(PROJ, 'docs', 'review_font_settings.png'));
+    await cdp.eval(`closeFontPopover();`);
+    console.log('  diff navigation + font persistence checks OK');
+
     console.log('[3] Server dry-run via real button click...');
     const dryOk = await cdp.eval(`(async () => {
       document.getElementById('btnDryRun').click();
@@ -295,6 +560,7 @@ async function main() {
     await sleep(1500);
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '06_merge_conflict_light.png'));
+    fs.copyFileSync(path.join(shotsDir, '06_merge_conflict_light.png'), path.join(PROJ, 'docs', 'review_merge_conflict.png'));
 
     const resolveOk = await cdp.eval(`(async () => {
       const cf = state.review.files.find(f => f.conflicted);
@@ -309,6 +575,7 @@ async function main() {
     await sleep(300);
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '07_conflict_resolved_dark.png'));
+    fs.copyFileSync(path.join(shotsDir, '07_conflict_resolved_dark.png'), path.join(PROJ, 'docs', 'review_dark_resolved.png'));
 
     const leaked = await cdp.eval(`(() => { const t = document.documentElement.outerHTML; return t.indexOf(String.fromCharCode(102,105,108,101,58) + ':///') !== -1; })()`);
     if (leaked) throw new Error('screenshot DOM contains sensitive strings');
@@ -330,7 +597,9 @@ async function main() {
     }
     await cdp.eval(`document.documentElement.setAttribute('data-theme','dark'); state.dirtyForm = true; renderDetail();`);
     await cleanDomForScreenshot();
+    await cdp.eval(`document.getElementById('mainPane').scrollTop = 0;`);
     await cdp.screenshot(path.join(shotsDir, '08_branch_compare_readonly.png'));
+    fs.copyFileSync(path.join(shotsDir, '08_branch_compare_readonly.png'), path.join(PROJ, 'docs', 'review_branch_compare.png'));
     console.log('  branch_compare read-only UI gates OK');
 
     console.log('UI BROWSER E2E CHECK PASSED! Screenshots in:', shotsDir);

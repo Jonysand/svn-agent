@@ -26,7 +26,7 @@ pub struct ReviewServerInfo {
 pub fn current_build_id() -> &'static str {
     // FNV hash of embedded UI HTML + package version gives a deterministic build fingerprint
     // for any binary, without needing hardcoded company info or timestamps.
-    let s = format!("{}:{}", env!("CARGO_PKG_VERSION"), crate::review::UI_HTML.len());
+    let s = format!("{}:{}", env!("CARGO_PKG_VERSION"), crate::review::UI_HTML);
     let h: u64 = s.bytes().fold(0xcbf29ce484222325u64, |acc, b| (acc ^ b as u64).wrapping_mul(0x100000001b3));
     Box::leak(format!("{:x}", h).into_boxed_str())
 }
