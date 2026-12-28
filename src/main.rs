@@ -376,12 +376,15 @@ enum ReviewAction {
         #[arg(long, default_value = "false")]
         brief: bool,
     },
-    /// Open browser UI for a review or list page
+    /// Open the simplified self-contained diff HTML for a review (default); pass --workbench for legacy HTTP UI
     Open {
         id: Option<String>,
         /// Open a self-contained .html review bundle directly (file://, no server needed)
         #[arg(long = "file")]
         file: Option<String>,
+        /// Opt into the legacy interactive HTTP workbench UI instead of the simplified diff HTML
+        #[arg(long, default_value = "false")]
+        workbench: bool,
     },
     /// Run server-side transaction dry-run (0 writes)
     DryRun {
@@ -796,10 +799,11 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(f) = file { v["review_file"] = json!(f); }
                 Ok(("review_get", v))
             }
-            ReviewAction::Open { id, file } => {
+            ReviewAction::Open { id, file, workbench } => {
                 let mut v = json!({});
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
+                if *workbench { v["workbench"] = json!(true); }
                 Ok(("review_open", v))
             }
             ReviewAction::DryRun { id, file, message } => {

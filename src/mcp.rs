@@ -13,14 +13,6 @@ pub fn run_mcp(repo_root: Option<String>, data_dir: Option<PathBuf>, use_daemon:
             eng.scan_local_wcs(&[]);
         });
     }
-    {
-        let dd_r = data_dir.clone().unwrap_or_else(crate::cache::default_data_dir);
-        std::thread::spawn(move || {
-            // Spawn dedicated standalone review server process — never host HTTP inside MCP process
-            // (prevents stale UI/gates after binary upgrade and avoids TerminateProcess on host MCP).
-            let _ = crate::review::server::ensure_review_server(&dd_r);
-        });
-    }
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -70,7 +62,8 @@ pub fn run_mcp(repo_root: Option<String>, data_dir: Option<PathBuf>, use_daemon:
                         "serverInfo": {
                             "name": "svn-agent",
                             "version": env!("CARGO_PKG_VERSION")
-                        }
+                        },
+                        "instructions": "SVN review workflow (applies in EVERY working directory): Never commit to remote SVN without explicit user confirmation. Before commit/merge/edit with review=true or svn_review_create, svn-agent exports a self-contained simplified-diff HTML file and returns review_html_path. Present review_html_path (the local .html path) to the user for review — do NOT give http://127.0.0.1/... review URLs as the primary review page. The HTML page has pure diff + '复制提交指令给 Agent' (no approve button). Only after the user explicitly asks to commit in chat, call svn_review_commit(review_file=review_html_path, approve_first=true, message=..., included_files=...). For branch diff comparison use svn_compare with review=true (read-only)."
                     }
                 })
             }

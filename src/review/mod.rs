@@ -25,81 +25,144 @@ fn open_flag(args: &Value, default_val: bool) -> bool {
     args.get("open").or_else(|| args.get("open_browser")).and_then(|v| v.as_bool()).unwrap_or(default_val)
 }
 
-pub fn open_review_in_browser(store: &ReviewStore, id: &str, open_browser: bool) -> Result<Value, String> {
-    let data_dir = &store.engine.cache.data_dir;
-    let info = server::ensure_review_server(data_dir)?;
-    let url = format!("http://127.0.0.1:{}/r/{}?k={}", info.port, id, info.token);
-    let mut opened = false;
-    if open_browser {
-        opened = server::open_url_in_browser(&url);
+pub fn review_html_file_url(store: &ReviewStore, id: &str) -> String {
+    let meta = store.get_meta(id).unwrap_or_else(|_| serde_json::json!({"id": id}));
+    let p = bundle::default_html_path(store, &meta);
+    path_to_file_url(&p)
+}
+
+pub fn path_to_file_url(p: &std::path::Path) -> String {
+    const PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'<')
+        .add(b'>')
+        .add(b'?')
+        .add(b'`')
+        .add(b'{')
+        .add(b'}');
+    let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let raw = canon.to_string_lossy().replace('\\', "/");
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw).to_string();
+    format!("file:///{}", percent_encoding::utf8_percent_encode(&stripped, PATH_ENCODE_SET))
+}
+
+pub fn open_review_view(store: &ReviewStore, id: &str, open_browser: bool, workbench: bool) -> Result<Value, String> {
+    if workbench {
+        let data_dir = &store.engine.cache.data_dir;
+        let info = server::ensure_review_server(data_dir)?;
+        let url = format!("http://127.0.0.1:{}/r/{}?k={}&workbench=1", info.port, id, info.token);
+        let mut opened = false;
+        if open_browser {
+            opened = server::open_url_in_browser(&url);
+        }
+        return Ok(json!({
+            "review_id": id,
+            "workbench_url": url,
+            "browser_opened": opened,
+            "server_running": true,
+            "server_port": info.port,
+            "workbench": true,
+        }));
     }
+    let hp = match store.get_meta(id).ok()
+        .and_then(|m| m.get("bundle_file_path").and_then(|v| v.as_str()).map(std::path::PathBuf::from))
+        .filter(|p| p.is_file())
+    {
+        Some(p) => p,
+        None => {
+            let hi = bundle::export_review_bundle_html(store, id, None)?;
+            let p = std::path::PathBuf::from(hi["review_html_path"].as_str().unwrap_or(""));
+            if let Ok(mut m) = store.get_meta(id) {
+                m["bundle_file_path"] = json!(p.to_string_lossy());
+                let _ = store.save_meta(&m);
+            }
+            p
+        }
+    };
+    let file_url = path_to_file_url(&hp);
+    let opened = if open_browser { server::open_file_in_browser(&hp) } else { false };
     Ok(json!({
         "review_id": id,
-        "review_url": url,
+        "review_url": file_url,
+        "review_html_path": hp.to_string_lossy(),
+        "file_url": file_url,
         "browser_opened": opened,
-        "server_running": true,
-        "server_port": info.port,
+        "self_contained_html": true,
+        "server_running": false,
     }))
 }
 
-fn post_process_review_created(store: &ReviewStore, res: Value, args: &Value) -> Result<Value, String> {
+pub fn post_process_review_created(store: &ReviewStore, res: Value, args: &Value) -> Result<Value, String> {
     let id = res.get("review_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let mut out = res;
+    let mut is_ro = args.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false);
     if let Ok(meta) = store.get_meta(&id) {
+        is_ro = is_ro || meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
+            || is_readonly_kind(meta.get("kind").and_then(|v| v.as_str()).unwrap_or(""));
         if let Some(obj) = out.as_object_mut() {
             obj.insert("has_conflicts".into(), meta.get("has_conflicts").cloned().unwrap_or(json!(false)));
             obj.insert("files_count".into(), meta.get("files").and_then(|v| v.as_array()).map(|a| json!(a.len())).unwrap_or(json!(0)));
             obj.insert("total_additions".into(), meta.get("total_additions").cloned().unwrap_or(json!(0)));
             obj.insert("total_deletions".into(), meta.get("total_deletions").cloned().unwrap_or(json!(0)));
             obj.insert("message".into(), meta.get("message").cloned().unwrap_or(json!("")));
+            obj.insert("readonly".into(), json!(is_ro));
         }
     }
     let want_open = open_flag(args, true);
+    let want_workbench = args.get("workbench").and_then(|v| v.as_bool()).unwrap_or(false);
     let review_json_path = store.reviews_dir().join(&id).join("review.json");
     // Always export a self-contained single-file HTML bundle so reviews are durable across sessions / Codex restarts.
     let html_out = args.get("html_out").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
-    let html_info = bundle::export_review_bundle_html(store, &id, html_out.as_deref()).ok();
+    let html_info = bundle::export_review_bundle_html(store, &id, html_out.as_deref())?;
+    let hp = html_info.get("review_html_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if let Ok(mut m) = store.get_meta(&id) {
+        m["bundle_file_path"] = json!(hp);
+        let _ = store.save_meta(&m);
+    }
+    let file_url = path_to_file_url(std::path::Path::new(&hp));
     if let Some(obj) = out.as_object_mut() {
         obj.insert("review_json_path".into(), json!(review_json_path));
-        if let Some(hi) = &html_info {
-            obj.insert("review_html_path".into(), hi.get("review_html_path").cloned().unwrap_or(Value::Null));
-            obj.insert("commit_sha256".into(), hi.get("commit_sha256").cloned().unwrap_or(Value::Null));
-            obj.insert("self_contained_html".into(), json!(true));
-        }
+        obj.insert("review_html_path".into(), json!(hp));
+        obj.insert("review_url".into(), json!(file_url));
+        obj.insert("file_url".into(), json!(file_url));
+        obj.insert("commit_sha256".into(), html_info.get("commit_sha256").cloned().unwrap_or(Value::Null));
+        obj.insert("self_contained_html".into(), json!(true));
+    }
+    out["server_running"] = json!(false);
+    out["browser_opened"] = json!(false);
+    if is_ro {
+        out["next_step"] = json!(format!(
+            "这是只读差异对比审阅单，不会提交到 SVN。请直接把 review_html_path（{}）作为本地文件路径发给用户审阅精简 diff（双击 file:// 离线打开即精简界面），不要引导用户去 HTTP 在线工作台。",
+            hp
+        ));
+    } else {
+        out["next_step"] = json!(format!(
+            "已生成精简 diff 审阅 HTML：{} 。请务必把 review_html_path（本地 .html 文件路径）发给用户审阅（双击 file:// 离线打开即精简 diff 界面，跨会话/Codex 重启均可用）；不要把 HTTP 在线工作台链接当审阅入口。页面无批准按钮：用户在对话中明确表示审阅通过并要提交后，调用 svn_review_commit(review_file=\"{}\", approve_first=true)（或传 review_id=\"{}\"）。",
+            hp, hp, id
+        ));
     }
     if !want_open {
-        // When caller explicitly passes open=false, persist artifacts (including standalone HTML) without forcing HTTP server startup.
-        if let Some(info) = server::probe_running_server(&store.engine.cache.data_dir) {
-            out["review_url"] = json!(format!("http://127.0.0.1:{}/r/{}?k={}", info.port, id, info.token));
-            out["server_running"] = json!(true);
-        } else {
-            out["review_url"] = Value::Null;
-            out["server_running"] = json!(false);
-        }
-        let hp = out.get("review_html_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let msg_next = format!(
-            "已生成跨会话可用的自包含 HTML 审阅包（无需 HTTP 服务在线，Codex 重启也不影响）：{} 。直接双击或发给用户审阅；用户确认后 Agent 可调用 svn_review_commit(review_file=..., approve_first=true) 提交（自动防重复提交）。",
-            hp
-        );
-        out["next_step"] = json!(msg_next);
         return Ok(out);
     }
-    let open_res = open_review_in_browser(store, &id, true);
-    let open_info = match open_res {
-        Ok(v) => v,
-        Err(e) => {
-            if let Some(hp) = out.get("review_html_path").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                out["open_fallback_error"] = json!(e);
-                out["note"] = json!(format!("本地 HTTP 审阅服务未启动，已生成可直接打开的自包含 HTML：{}", hp));
-                return Ok(out);
+    if want_workbench {
+        match open_review_view(store, &id, true, true) {
+            Ok(open_info) => {
+                if let Some(obj) = out.as_object_mut() {
+                    for (k, v) in open_info.as_object().unwrap() {
+                        if k != "review_id" {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
             }
-            return Err(e);
+            Err(e) => {
+                out["open_error"] = json!(e);
+            }
         }
-    };
-    if let Some(obj) = out.as_object_mut() {
-        for (k, v) in open_info.as_object().unwrap() {
-            obj.insert(k.clone(), v.clone());
-        }
+    } else {
+        out["browser_opened"] = json!(server::open_file_in_browser(std::path::Path::new(&hp)));
     }
     Ok(out)
 }
@@ -369,11 +432,7 @@ pub fn update_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
             build_args["kind"] = json!(kind_b);
             let fresh = create_review_tool(engine, &build_args)?;
             let mut res = store.rebuild_in_place(id, fresh)?;
-            if let Ok(hi) = bundle::export_review_bundle_html(&store, id, None) {
-                if let Some(obj) = res.as_object_mut() {
-                    obj.insert("review_html_path".into(), hi.get("review_html_path").cloned().unwrap_or(Value::Null));
-                }
-            }
+            sync_exported_bundle_fields(&store, id, &mut res);
             return Ok(res);
         }
     }
@@ -386,10 +445,30 @@ pub fn update_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
     // If action is approve/reject/reopen/discard, apply_client_patch handles it (fingerprint recorded on approve)
     let summary = store.apply_client_patch(id, &patch)?;
     let mut out = json!({"ok": true, "summary": summary});
-    if let Ok(hi) = bundle::export_review_bundle_html(&store, id, None) {
-        out["review_html_path"] = hi.get("review_html_path").cloned().unwrap_or(Value::Null);
+    sync_exported_bundle_fields(&store, id, &mut out);
+    if let Ok(m) = store.get_meta(id) {
+        out["message"] = m.get("message").cloned().unwrap_or(json!(""));
+        out["state"] = m.get("state").cloned().unwrap_or(json!("pending"));
     }
     Ok(out)
+}
+
+fn sync_exported_bundle_fields(store: &ReviewStore, id: &str, out: &mut Value) {
+    if let Ok(hi) = bundle::export_review_bundle_html(store, id, None) {
+        let hp = hi.get("review_html_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Ok(mut m) = store.get_meta(id) {
+            m["bundle_file_path"] = json!(hp);
+            let _ = store.save_meta(&m);
+        }
+        let furl = path_to_file_url(std::path::Path::new(&hp));
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("review_html_path".into(), json!(hp));
+            obj.insert("review_url".into(), json!(furl));
+            obj.insert("file_url".into(), json!(furl));
+            obj.insert("commit_sha256".into(), hi.get("commit_sha256").cloned().unwrap_or(Value::Null));
+            obj.insert("self_contained_html".into(), json!(true));
+        }
+    }
 }
 
 pub fn commit_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
@@ -472,7 +551,8 @@ pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, 
         }));
     }
     if let Some(id) = args.get("review_id").or_else(|| args.get("id")).and_then(|v| v.as_str()) {
-        let mut out = open_review_in_browser(&store, id, open_browser)?;
+        let workbench = args.get("workbench").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut out = open_review_view(&store, id, open_browser, workbench)?;
         let meta = store.get_meta(id).ok();
         if let Some(m) = meta {
             out["state"] = m.get("state").cloned().unwrap_or(json!("pending"));
@@ -480,9 +560,8 @@ pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, 
         }
         return Ok(out);
     }
-    let data_dir = &engine.cache.data_dir;
-    let info = server::ensure_review_server(data_dir)?;
+    let info = server::ensure_review_server(&engine.cache.data_dir)?;
     let base = format!("http://127.0.0.1:{}?k={}", info.port, info.token);
     let opened = if open_browser { server::open_url_in_browser(&base) } else { false };
-    Ok(json!({"review_url": base, "browser_opened": opened, "server_running": true, "port": info.port}))
+    Ok(json!({"review_url": base, "workbench_url": base, "browser_opened": opened, "server_running": true, "port": info.port}))
 }

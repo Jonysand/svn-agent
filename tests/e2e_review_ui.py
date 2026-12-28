@@ -111,6 +111,9 @@ def test_review_lifecycle():
         ])
         assert created["state"] == "pending" and created["files_count"] == 1
         rid = created["review_id"]
+        assert str(created.get("review_url", "")).startswith("file:///") and created["review_url"].endswith(".html"), created
+        assert os.path.isfile(created["review_html_path"]), created
+        assert not os.path.exists(os.path.join(data_dir, "review_server.json")), "open=False must not spawn HTTP review server"
         print(f"  created review {rid}: {created['review_url']}")
 
         _, cat_res = run_cli(data_dir, ["--repo-root", root_url, "cat", f_url])
@@ -131,6 +134,9 @@ def test_review_lifecycle():
         assert st == 403, f"expected 403 for cross-origin POST, got {st}"
         st, html = http_req(port, "GET", f"/r/{rid}?k={token}", token=token)
         assert st == 200 and "SVN" in html
+        assert 'id="svn-agent-review-data"' in html, "default /r/<id> must embed the simplified review bundle data"
+        st, wb_html = http_req(port, "GET", f"/r/{rid}?k={token}&workbench=1", token=token)
+        assert st == 200 and 'id="svn-agent-review-data"' not in wb_html, "workbench=1 must serve the interactive workbench UI"
         print("  security checks OK")
 
         print("=== [3] Agent cannot commit unapproved review; placeholder message rejected ===")
@@ -256,6 +262,12 @@ def test_review_lifecycle():
         for n in expected:
             assert n in names, f"missing MCP tool {n}"
         print(f"  MCP tools/list OK: {len(names)} tools total (all 8 svn_review_* tools present)")
+        init_msg = [x for x in lines if x.get("id") == 1][0]
+        instructions = init_msg["result"].get("instructions", "")
+        assert "review_html_path" in instructions and "approve_first=true" in instructions, instructions
+        rc_tool = [t for t in tools_resp["result"]["tools"] if t["name"] == "svn_review_create"][0]
+        assert "review_html_path" in rc_tool["description"] and "do NOT give them an http://" in rc_tool["description"]
+        print("  MCP initialize.instructions and tool descriptions carry simplified review_html_path contract OK")
 
         print("ALL REVIEW LIFECYCLE TESTS PASSED!")
     finally:
@@ -326,6 +338,25 @@ def test_sparse_and_local_wc_reviews():
         with open(lp, "r", encoding="utf-8") as f:
             assert "return 123" in f.read()
         print("  wc_local review committed & written back to local file OK!")
+
+        print("=== stale standalone review server graceful retirement keeps port & token ===")
+        old_info_path = os.path.join(data_dir, "review_server.json")
+        with open(old_info_path, "r", encoding="utf-8") as f:
+            old_info = json.load(f)
+        old_info["build_id"] = "stale_old_build_0000"
+        with open(old_info_path, "w", encoding="utf-8") as f:
+            json.dump(old_info, f)
+        rc, started = run_cli(data_dir, ["review", "server", "start"])
+        assert started["running"] and started["port"] == old_info["port"], (old_info, started)
+        with open(old_info_path, "r", encoding="utf-8") as f:
+            new_info = json.load(f)
+        assert new_info["token"] == old_info["token"], f"token must survive upgrade: {old_info['token']} vs {new_info['token']}"
+        assert new_info["build_id"] != "stale_old_build_0000"
+        st, health = http_req(new_info["port"], "GET", "/api/health", token=new_info["token"])
+        assert st == 200 and health["ok"] and health["build_id"] == new_info["build_id"]
+        st, served_html = http_req(new_info["port"], "GET", f"/r/{rid_w}?k={old_info['token']}", token=old_info["token"])
+        assert st == 200 and 'id="svn-agent-review-data"' in served_html
+        print("  stale server gracefully replaced on same port with persistent token; old link renders simplified bundle OK!")
     finally:
         subprocess.run([EXE, "--data-dir", data_dir, "review", "server", "stop"], capture_output=True, timeout=10)
         time.sleep(0.3)

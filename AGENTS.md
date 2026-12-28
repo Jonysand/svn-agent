@@ -38,6 +38,9 @@
 
 ## 提交前审阅工作流（人机协同约定）
 - **单文件 HTML 审阅包（跨会话 / Codex 重启提交首选）**：创建任何审阅单时会自动在 `src/review/bundle.rs` 导出 `review_html_path`（自包含 `.html`，内嵌文本 diff `hunks` 及文本字节 `old_b64`/`new_b64` + `base_rev` + `base_url`/`dst_url` + `content_sha256`/`commit_sha256`；**二进制文件绝不内嵌字节，只存 `binary: true`、`old_size`/`new_size`、可选 `new_md5`、`source_url`、`source_rev` 标记**），**双击 `file://` 直接离线打开即可审阅 diff，不依赖本地 HTTP 服务或 `review_server.json`**。
+  - **审阅入口统一铁律（适用于任意工作目录下的 Agent）**：默认审阅入口永远是 `review_html_path`（本地 `.html` 文件路径），`review_url` 字段固定返回该 HTML 的 `file://` URL，**绝不返回 `http://127.0.0.1/.../r/...` 作为默认 `review_url`**。给用户的最终回复里必须直接给出 `review_html_path`（或 `file://` 链接），不要引导用户去 `http://` 在线审阅页。
+  - **HTTP `/r/<id>` 默认也是精简视图**：即便有人手动访问 `http://127.0.0.1:<port>/r/<id>?k=...`，服务端也直接返回与本地 `.html` 完全一致的精简自包含 diff HTML；只有显式加 `?workbench=1`（或传 `workbench: true`）才进入旧的在线交互工作台。`/r/<id>` 复用已有 `.html` 时必须核对 `content_sha256`/`iteration`/`state` 与当前 `review.json` 一致，不一致先重新导出再返回。
+  - **全局提示一致性**：审阅契约不仅写在本仓库 `AGENTS.md`，还同步写在 MCP `initialize` 的 `result.instructions`、`tool_specs()` 的 `description` 以及 `post_process_review_created` 返回的 `next_step` 中——严禁在任何一处写「打开 review_url 点批准」「把在线链接发给用户」之类旧文案。
   - 用户确认后把 HTML 路径给 Agent：调用 `svn_review_commit` 传 `review_file` + `approve_first: true`（仅当用户明确要求提交时），或 CLI `svn-agent review commit --file <path> --approve-first`（可选 `--files` / `--message` 覆盖）。`svn_review_get`、`svn_review_dry_run`、`svn_review_open` 同样支持 `review_file`。
   - **离线页纯 diff 审阅**：不出现「待审阅」标签、复选框、已阅/未阅筛选、「提交说明」输入行、「选择一并提交此项」按钮、文件卡片内长段文字横幅或底部快捷键提示行；仅保留一行目标 URL 与「复制提交指令给 Agent」「复制文件路径」「打开其他 HTML」按钮 + 纯 diff 视图。部分文件/改说明/二进制覆盖由用户在对话中告知 Agent 通过参数透传（`included_files` / `message` / `binary_file_overrides`）。
   - **完整性铁律**：提交前必须同时校验 ① `content_sha256`（含展示用 hunks 与二进制标记字段 `new_md5`/`new_size`/`source_url`/`source_rev`）② 每个文本文件 `old_b64`/`new_b64` 的 SHA-1 等于 `old_blob`/`new_blob` key ③ 用 `old_b64`/`new_b64` 现场调用 `diff_strings` + `build_diff_model` 重算的行序列与内嵌 `hunks` **完全一致**。给 Agent 返回的 diff 也必须从原始字节现场重算，绝不信任展示字段。
@@ -50,19 +53,19 @@
   - CLI：顶层 `edit` / `commit` / `merge` 加 `--review`。
 - **零工作副本合并审阅（`kind: "merge"`, `mode: "zero_wc"`）性能与安全规则**：
   - 合并引擎 IO 架构：并行拉取各 revision 日志 → 汇总去重所有 `(url, rev)` 源版本与目标 HEAD → 先用 `shim_file_fingerprint`（`svn_ra_get_file(stream=NULL)` + `stat` 只取 size/created_rev/mime，**零 body 下载**，单次 ~100ms）预筛二进制 → 只并行下载 CAS 未命中的**文本**内容 → 纯内存按序三方合并（末尾比对目标初态直接复用预取内存缓存，**绝不重复拉取远端文件**）。
-  - 合并草稿按文件分三类：干净文本三方合并（默认 `included=true`, `conflicted=false`）；文本冲突带 `<<<<<<<` 标记（`conflicted=true` 硬阻断审批与提交，Agent 须用 `svn_review_update` 传 `resolved_overrides` 解决并自动重算 HTML）；二进制冲突与“源修改但目标缺失”的树冲突（默认 `included=false`、`conflicted=false` 的「待选择」项，二进制卡片只展示大小/来源版本标记供勾选，用户在离线 HTML 点「选择一并提交此项」或口头告诉 Agent 用 `included_files` 勾选即可，无需重新 merge）。
+  - 合并草稿按文件分三类：干净文本三方合并（默认 `included=true`, `conflicted=false`）；文本冲突带 `<<<<<<<` 标记（`conflicted=true` 硬阻断提交，Agent 须用 `svn_review_update` 传 `resolved_overrides` 或提交时透传解决并自动重算/校验 HTML）；二进制冲突与“源修改但目标缺失”的树冲突（默认 `included=false`、`conflicted=false` 的「待选择」项，二进制卡片只展示大小/来源版本标记，用户在对话中口头告诉 Agent 要一并提交哪些项，由 Agent 在提交时用 `included_files` 勾选即可，无需重新 merge）。
   - **禁止对二进制执行行级 `diff_strings` 或 `merge3`**，绝不把冲突标记写进二进制，**也绝不把二进制字节内嵌进 HTML / review blobs 目录**（二进制只存标记；提交时才按标记取一次字节）。
   - **按单号查提交（`find_revs_by_issue`）**：禁止传 `limit=N, end_rev=1` 让服务端按可读条数无限回溯（权限受限仓库服务端会扫上百万版本号导致 50s+ 超时）。必须用 `shim_log(message_only=1)` 只请求 `svn:log`、按固定版本号窗口（1500 rev/桶）**12 路并行**拉取并写入 SQLite 表 `log_msg_buckets`（不可变历史桶缓存 24h，HEAD 桶 30s）。`scan_limit` 参数语义为**最大扫描版本号跨度**（默认 12000）。
   - `extra.merge_backend` 只存摘要，**绝不存 `changed_files` 全量 base64**；部分合并（排除了部分冲突项）时默认 `record_mergeinfo=false`，避免整版 mergeinfo 掩盖漏合文件。
-- 创建后把 `review_url` 发给用户，不要自行立刻提交（未批准会被 `svn_review_commit` 拒绝）。
-- 用户驳回或提意见后，用 `svn_review_get` 读取 `review_note` 和 `files[].comments`；修改后用 `svn_review_update`（`file_id`+`content`、`resolved_overrides` 或 `rebuild`）**原地刷新同一 `review_id`**（保留评论和 URL，轮次递增）。
-- 仅当用户在浏览器点过「批准」、或在对话中明确指示直接提交时，才调用 `svn_review_commit`（后者可传 `approve_first=true`）。
+- 创建后把 **`review_html_path`**（本地 `.html` 文件路径）发给用户审阅 diff，不要自行立刻提交。
+- 用户提意见后，用 `svn_review_update`（`file_id`+`content`、`resolved_overrides` 或 `rebuild`）修改并原地刷新同一 `review_id` 与 HTML（保留评论，轮次递增），再把同一 `review_html_path` 发给用户。
+- 仅当用户在对话中明确表示已审阅并要求提交时，才调用 `svn_review_commit`（传 `review_file=<HTML路径>` + `approve_first=true`，可选 `message` / `included_files` / `resolved_overrides`）。
 
 ## 代码与测试位置
 - 核心模块：`src/engine.rs`（会话池/RA/提交）、`src/merge.rs`（合并）、`src/search.rs`（检索）、`src/review/`（审阅单存储、diff 解析、HTTP 服务、内嵌 UI）。
 - 前端内嵌在 `src/review/ui.html`；`build.rs` 会在有 `node` 时自动执行 `node --check` 校验其 JS 语法。
 - 离线审阅包前端逻辑位于独立的 `src/review/bundle_ui.js`（`review::ui_html()` 在运行时替换 `// __BUNDLE_UI_JS_PLACEHOLDER__` 并转义 `</script` 为 `<\/script`），保持独立 `.js` 文件方便 `node --check` 且避免多层字符串转义出错。
-- 审阅 HTTP 服务运行在**独立专用进程**（`review server run`），MCP/daemon 通过 `ensure_review_server` 后台预拉起独立进程，不在宿主进程内嵌监听。后台派生进程使用 Win32 `CreateProcessW(bInheritHandles=FALSE)`，**严禁改成继承句柄**（会导致调用者 stdout 管道 EOF 挂起）；停止服务只准走鉴权 `/api/shutdown` 优雅退出，**严禁 `TerminateProcess` 外部 PID**。
+- 审阅 HTTP 服务仅在显式 `workbench: true`、`review server start` 或手动打开工作台链接时按需拉起，运行在**独立专用进程**（`review server run`），不在宿主进程内嵌监听。`current_build_id()` 使用 `SVNAGENT_CODE_HASH`（全源码指纹），升级二进制后旧版本独立服务会通过鉴权 `/api/shutdown` 优雅退出并由新进程接管（token 持久化在 `<data_dir>/review_server.token`，保证旧 `?k=` 链接升级后仍有效）。后台派生进程使用 Win32 `CreateProcessW(bInheritHandles=FALSE)`，**严禁改成继承句柄**；停止服务只准走鉴权 `/api/shutdown` 优雅退出，**严禁 `TerminateProcess` 外部 PID**。
 
 ## 修改后自检
 - `py -3 build.py`（零警告编译）

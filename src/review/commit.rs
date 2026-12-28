@@ -225,7 +225,7 @@ impl ReviewStore {
             }
             if channel != "browser" && st != "approved" && !force_approve && !approve_first {
                 return Err(format!(
-                    "审阅单尚未经过人工批准（当前状态: {}）。请先让用户打开 {} 审阅 diff 并点击「批准」；若用户已在对话中明确授权直接提交，可传 approve_first=true。",
+                    "审阅单尚未经过人工批准（当前状态: {}）。请先把审阅 HTML（review_html_path 或 review_file）发给用户审阅 diff；用户已在对话中明确授权直接提交时，可传 approve_first=true（提交 HTML 请传 review_file=...）。当前审阅入口: {}",
                     st,
                     self.open_browser_url(id)
                 ));

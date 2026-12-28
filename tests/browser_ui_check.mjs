@@ -225,9 +225,15 @@ async function main() {
     await cdp.eval(`(async () => {
       const demoRoot = 'https://svn.example.com/demo';
       const cleanStr = (val) => {
-        if (typeof val !== 'string' || val.indexOf('file:') === -1) return val;
+        if (typeof val !== 'string') return val;
         const idx = val.indexOf('repo');
-        return idx !== -1 ? demoRoot + val.slice(idx + 4) : demoRoot;
+        if (val.indexOf('file:') !== -1) return idx !== -1 ? demoRoot + val.slice(idx + 4) : demoRoot;
+        if (val.indexOf('svn.example.com') !== -1) return val;
+        if (val.indexOf('http') === 0) {
+          const clean = val.split('/').filter(Boolean);
+          return demoRoot + '/' + clean.slice(-2).join('/');
+        }
+        return val;
       };
       if (typeof state !== 'undefined' && state.review) {
         if (state.review.extra) {
@@ -269,8 +275,24 @@ async function main() {
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '01_review_list.png'));
 
-    console.log('[2] Load review detail (split diff, inline comments, inline edit)...');
+    console.log('[1.5] Review URL contract: review_url is file:// to simplified HTML, and default /r/<id> is simplified too...');
+    if (!String(r1.review_url || '').startsWith('file:///') || !fs.existsSync(r1.review_html_path)) {
+      throw new Error('create review must return file:// review_url and existing review_html_path: ' + JSON.stringify({ review_url: r1.review_url, review_html_path: r1.review_html_path }));
+    }
+    await cdp.send('Page.navigate', { url: r1.review_url });
+    await sleep(1200);
+    const viaFileUrl = await cdp.eval(`({ bundle: !!(state.bundle && !state.bundle.readonly), pending: document.body.innerText.includes('待审阅'), copyPrompt: !!document.getElementById('btnBundleCopyPrompt') })`);
+    if (!viaFileUrl.bundle || viaFileUrl.pending || !viaFileUrl.copyPrompt) throw new Error('file:// review_url must show simplified diff view: ' + JSON.stringify(viaFileUrl));
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}` });
+    await sleep(1200);
+    const viaHttpDefault = await cdp.eval(`({ bundle: !!(state.bundle && !state.bundle.readonly), pending: document.body.innerText.includes('待审阅'), cardCheckboxes: document.querySelectorAll('#fileCards input[type="checkbox"]').length, copyPrompt: !!document.getElementById('btnBundleCopyPrompt') })`);
+    if (!viaHttpDefault.bundle || viaHttpDefault.pending || viaHttpDefault.cardCheckboxes !== 0 || !viaHttpDefault.copyPrompt) {
+      throw new Error('default http /r/<id> must render simplified bundle view (not pre-simplification workbench): ' + JSON.stringify(viaHttpDefault));
+    }
+    console.log('  review_url (file://) and default /r/<id> both render simplified diff HTML OK');
+
+    console.log('[2] Load review detail (split diff, inline comments, inline edit)...');
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}&workbench=1` });
     await sleep(1500);
     const wordSpans = await cdp.eval(`document.querySelectorAll('span.word-add, span.word-del').length`);
     if (wordSpans < 2) {
@@ -315,7 +337,7 @@ async function main() {
     await cdp.eval(`state.view='split'; renderDetail();`);
 
     console.log('[2.5] Font settings (default 14px, platform font, size/font switch, persistence, reset)...');
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${rNav.review_id}?k=${info.token}` });
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${rNav.review_id}?k=${info.token}&workbench=1` });
     await sleep(1200);
     const fontDefaults = await cdp.eval(`(() => {
       const cs = getComputedStyle(document.documentElement);
@@ -545,7 +567,7 @@ async function main() {
     console.log('  diff navigation + font persistence checks OK');
 
     console.log('[2.7] Horizontal scrolling (independent left/right split sliders + linked sync + auto jump + inline)...');
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}` });
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}&workbench=1` });
     await sleep(1200);
     const hsCheck = await cdp.eval(`(async () => {
       const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -730,7 +752,7 @@ async function main() {
     fs.copyFileSync(path.join(shotsDir, '10_horizontal_scrolled_split.png'), path.join(PROJ, 'docs', 'review_horizontal_scroll.png'));
 
     // Inline horizontal scroll check on fresh page
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}` });
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}&workbench=1` });
     await sleep(1000);
     const inlineHs = await cdp.eval(`(async () => {
       state.view = 'inline'; renderDetail();
@@ -752,7 +774,7 @@ async function main() {
     console.log('  horizontal scrolling OK:', JSON.stringify(hsCheck), 'inline:', JSON.stringify(inlineHs));
 
     console.log('[3] Server dry-run via real button click...');
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}&fresh=${Date.now()}` });
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r1.review_id}?k=${info.token}&workbench=1&fresh=${Date.now()}` });
     await sleep(1200);
     const dryOk = await cdp.eval(`(async () => {
       document.getElementById('btnDryRun').click();
@@ -788,7 +810,7 @@ async function main() {
     await cdp.screenshot(path.join(shotsDir, '05_committed.png'));
 
     console.log('[5] Conflict merge review: resolve conflict + dark theme screenshot...');
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r2.review_id}?k=${info.token}` });
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r2.review_id}?k=${info.token}&workbench=1` });
     await sleep(1500);
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '06_merge_conflict_light.png'));
@@ -814,7 +836,31 @@ async function main() {
 
     console.log('[6] Read-only cross-branch compare review (branch_compare) ...');
     const r3 = runCli(dataDir, ['compare', trunkDir, releaseDir, '--review', '--no-open'], rootUrl);
+    if (!String(r3.review_url || '').startsWith('file:///') || !String(r3.review_html_path || '').endsWith('.html') || !fs.existsSync(r3.review_html_path)) {
+      throw new Error('branch_compare default review_url must point to the exported .html file: ' + JSON.stringify({ review_url: r3.review_url, review_html_path: r3.review_html_path }));
+    }
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r3.review_id}?k=${info.token}` });
+    await sleep(1500);
+    const roSimple = await cdp.eval(`(() => {
+      const allText = document.body.innerText;
+      const vis = el => el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0;
+      return {
+        bundleMode: !!(state.bundle && state.bundle.readonly),
+        noPending: !allText.includes('待审阅'),
+        noApprove: !Array.from(document.querySelectorAll('button')).some(b => vis(b) && b.textContent.includes('批准')),
+        hasCopyPrompt: !!document.getElementById('btnBundleCopyPrompt'),
+      };
+    })()`);
+    if (!roSimple.bundleMode || !roSimple.noPending || !roSimple.noApprove || !roSimple.hasCopyPrompt) {
+      throw new Error('default /r/<id> branch_compare must render simplified diff view: ' + JSON.stringify(roSimple));
+    }
+    await cdp.eval(`document.documentElement.setAttribute('data-theme','dark'); renderDetail();`);
+    await sleep(80);
+    await cleanDomForScreenshot();
+    await cdp.eval(`document.getElementById('mainPane').scrollTop = 0;`);
+    await cdp.screenshot(path.join(shotsDir, '08_branch_compare_readonly.png'));
+    fs.copyFileSync(path.join(shotsDir, '08_branch_compare_readonly.png'), path.join(PROJ, 'docs', 'review_branch_compare.png'));
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${info.port}/r/${r3.review_id}?k=${info.token}&workbench=1` });
     await sleep(1500);
     const roCheck = await cdp.eval(`({
       readonlyBannerPresent: document.getElementById('bannerArea').innerText.includes('不会提交到 SVN'),
@@ -827,12 +873,7 @@ async function main() {
     if (!roCheck.readonlyBannerPresent || roCheck.hasApproveCommit || roCheck.hasApproveOnly || roCheck.hasDryRun || roCheck.hasEditCode || !roCheck.hasCopySummary) {
       throw new Error('branch_compare UI gate check failed: ' + JSON.stringify(roCheck));
     }
-    await cdp.eval(`document.documentElement.setAttribute('data-theme','dark'); state.dirtyForm = true; renderDetail();`);
-    await cleanDomForScreenshot();
-    await cdp.eval(`document.getElementById('mainPane').scrollTop = 0;`);
-    await cdp.screenshot(path.join(shotsDir, '08_branch_compare_readonly.png'));
-    fs.copyFileSync(path.join(shotsDir, '08_branch_compare_readonly.png'), path.join(PROJ, 'docs', 'review_branch_compare.png'));
-    console.log('  branch_compare read-only UI gates OK');
+    console.log('  branch_compare read-only UI gates OK (simplified default screenshot + workbench opt-in gates)');
 
     console.log('UI BROWSER E2E CHECK PASSED! Screenshots in:', shotsDir);
   } finally {

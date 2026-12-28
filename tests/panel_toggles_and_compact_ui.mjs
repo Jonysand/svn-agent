@@ -336,7 +336,7 @@ async function main() {
     if (bState.title !== '第二份审阅包' || bState.files !== 1 || !bState.noPending || !bState.verified) throw new Error('second bundle loaded incorrectly');
 
     console.log('[7] Online review UI toggles (left/right panels, unreviewed filter, mark reviewed, list-page button cleanup)...');
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${srvInfo.port}/r/${onlineRv.review_id}?k=${srvInfo.token}` });
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${srvInfo.port}/r/${onlineRv.review_id}?k=${srvInfo.token}&workbench=1` });
     await sleep(1300);
     const onlineToggleCheck = await cdp.eval(`(async () => {
       const sleep = ms => new Promise(r => setTimeout(r, ms));

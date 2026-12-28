@@ -213,13 +213,7 @@ pub fn default_html_filename(meta: &Value) -> String {
 
 pub fn default_html_path(store: &ReviewStore, meta: &Value) -> PathBuf {
     if let Some(p) = meta.get("bundle_file_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        let pb = PathBuf::from(p);
-        let default_dir = store
-            .reviews_dir()
-            .join(sanitize_file_part(meta.get("id").and_then(|v| v.as_str()).unwrap_or("review")));
-        if pb.parent().map(|par| par != default_dir).unwrap_or(false) {
-            return pb;
-        }
+        return PathBuf::from(p);
     }
     store
         .reviews_dir()
@@ -388,6 +382,15 @@ pub fn export_review_bundle_html(store: &ReviewStore, review_id: &str, out_path:
     }
     write_atomic(&path, html.as_bytes())?;
 
+    // Keep store metadata pointing at the canonical exported HTML path (without embedding base64 in review.json).
+    if let Ok(mut clean_meta) = store.get_meta(review_id) {
+        let pstr = long_path_string(&path);
+        if clean_meta.get("bundle_file_path").and_then(|v| v.as_str()) != Some(pstr.as_str()) {
+            clean_meta["bundle_file_path"] = json!(pstr);
+            let _ = store.save_meta(&clean_meta);
+        }
+    }
+
     Ok(json!({
         "ok": true,
         "review_id": review_id,
@@ -427,12 +430,18 @@ fn build_commit_instructions_summary(meta: &Value) -> Value {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}.{}", std::process::id(), seq));
     std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败 {:?}: {}", tmp, e))?;
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("重命名写入 {:?} 失败: {}", path, e))
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("重命名写入 {:?} 失败: {}", path, e));
+    }
+    Ok(())
 }
 
 // ---------------- HTML Parse / Verify / Import ----------------
@@ -654,7 +663,8 @@ pub fn lookup_receipt_for_meta(store: &ReviewStore, meta: &Value, commit_sha: &s
 }
 
 pub fn record_receipt_for_meta(store: &ReviewStore, commit_sha: &str, html_path: Option<&Path>, review_id: &str, commit_res: &Value) -> Value {
-    let default_hp = default_html_path(store, &json!({"id": review_id}));
+    let meta = store.get_meta(review_id).unwrap_or_else(|_| json!({"id": review_id}));
+    let default_hp = default_html_path(store, &meta);
     let rcp = record_receipt(store, commit_sha, html_path.unwrap_or(&default_hp), review_id, commit_res);
     if default_hp.is_file() {
         let _ = stamp_receipt_into_html(&default_hp, &rcp);
@@ -1033,6 +1043,13 @@ pub fn commit_review_from_file_tool(engine: &Arc<SvnEngine>, args: &Value) -> Re
             obj.insert("receipt".into(), rcp.clone());
             obj.insert("receipt_saved_at".into(), json!(companion_receipt_path(&b.html_path).to_string_lossy()));
             let _ = stamp_receipt_into_html(&b.html_path, &rcp);
+        }
+        if let Ok(m) = store.get_meta(&local_id) {
+            let alt_hp = default_html_path(&store, &m);
+            if alt_hp != b.html_path && alt_hp.is_file() {
+                let _ = write_atomic(&companion_receipt_path(&alt_hp), serde_json::to_string_pretty(&rcp).unwrap_or_default().as_bytes());
+                let _ = stamp_receipt_into_html(&alt_hp, &rcp);
+            }
         }
     } else if let Some(obj) = res.as_object_mut() {
         obj.insert("ok".into(), json!(true));

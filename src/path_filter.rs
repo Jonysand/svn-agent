@@ -398,7 +398,7 @@ mod tests {
     fn test_path_filter_prunes_irrelevant_dirs() {
         let pf = PathFilter::new("^(pkg_a|client/core|common_lib|BootLauncher)", false).unwrap().unwrap();
         assert!(pf.can_match_under_dir("pkg_a"));
-        assert!(pf.can_match_under_dir("other_lib"));
+        assert!(!pf.can_match_under_dir("other_lib"));
         assert!(pf.can_match_under_dir("client"));
         assert!(pf.can_match_under_dir("common_lib"));
         assert!(pf.can_match_under_dir("client/core"));

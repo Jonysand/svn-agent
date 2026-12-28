@@ -190,12 +190,9 @@ impl ReviewStore {
     }
 
     pub fn open_browser_url(&self, id: &str) -> String {
-        // Pure string construction: MUST NOT spawn an HTTP server just to compute a URL string (avoids zombie servers on open=false / offline exports).
-        let dd = &self.engine.cache.data_dir;
-        if let Some(info) = crate::review::server::read_server_info(dd) {
-            return format!("http://127.0.0.1:{}/r/{}?k={}", info.port, id, info.token);
-        }
-        format!("file:///{}", self.reviews_dir().join(sanitize_id(id)).join("review.html").to_string_lossy().replace('\\', "/"))
+        // Pure string construction: returns the self-contained simplified HTML review bundle file:// URL.
+        // Never spawns an HTTP server and never points Agents to the legacy workbench UI.
+        crate::review::review_html_file_url(self, id)
     }
 
     pub fn get_full_review(&self, id: &str, include_text: bool, only_file: Option<&str>) -> Result<Value, String> {
@@ -219,6 +216,7 @@ impl ReviewStore {
         meta["total_deletions"] = json!(totals_del);
         meta["summary"] = compute_review_summary(&meta);
         meta["review_url"] = json!(self.open_browser_url(id));
+        meta["review_html_path"] = meta.get("bundle_file_path").cloned().unwrap_or(Value::Null);
         meta["message_rule"] = crate::config::message_rule_json(&self.engine.config);
         Ok(meta)
     }
@@ -448,7 +446,7 @@ impl ReviewStore {
             "total_deletions": del_sum,
             "has_conflicts": has_conflict,
             "review_url": self.open_browser_url(&id),
-            "next_step": "打开 review_url 审阅 diff；审阅通过后页面可直接「批准并提交」，或由 AI 调用 svn_review_commit（前提是已在页面批准）。",
+            "next_step": "审阅产物为精简 diff 自包含 HTML（review_html_path，file:// 离线可开）。请把 review_html_path 发给用户审阅 diff；用户在对话中确认提交后，由 Agent 调用 svn_review_commit(review_file=..., approve_first=true) 提交。",
         }))
     }
 
@@ -958,6 +956,7 @@ pub fn summary_of_meta(m: &Value) -> Value {
         "id": m.get("id"),
         "title": m.get("title"),
         "kind": m.get("kind"),
+        "review_html_path": m.get("bundle_file_path"),
         "readonly": m.get("readonly").and_then(|v| v.as_bool()).unwrap_or_else(|| crate::review::is_readonly_kind(m.get("kind").and_then(|v| v.as_str()).unwrap_or(""))),
         "state": m.get("state"),
         "message": m.get("message"),

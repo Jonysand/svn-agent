@@ -24,11 +24,9 @@ pub struct ReviewServerInfo {
 }
 
 pub fn current_build_id() -> &'static str {
-    // FNV hash of embedded UI HTML + package version gives a deterministic build fingerprint
-    // for any binary, without needing hardcoded company info or timestamps.
-    let s = format!("{}:{}", env!("CARGO_PKG_VERSION"), crate::review::ui_html());
-    let h: u64 = s.bytes().fold(0xcbf29ce484222325u64, |acc, b| (acc ^ b as u64).wrapping_mul(0x100000001b3));
-    Box::leak(format!("{:x}", h).into_boxed_str())
+    // Use full source-code hash computed in build.rs so ANY Rust/C++/UI change invalidates stale servers.
+    static BID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BID.get_or_init(|| format!("{}-{}", env!("CARGO_PKG_VERSION"), env!("SVNAGENT_CODE_HASH"))).as_str()
 }
 
 pub fn server_info_path(data_dir: &Path) -> PathBuf {
@@ -44,6 +42,38 @@ fn write_server_info(data_dir: &Path, info: &ReviewServerInfo) -> Result<(), Str
     std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let s = serde_json::to_string_pretty(info).map_err(|e| e.to_string())?;
     std::fs::write(server_info_path(data_dir), s).map_err(|e| e.to_string())
+}
+
+fn persistent_server_token(data_dir: &Path, fallback_prev: Option<String>) -> String {
+    let token_path = data_dir.join("review_server.token");
+    if let Ok(s) = std::fs::read_to_string(&token_path) {
+        let t = s.trim().to_string();
+        if t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return t;
+        }
+    }
+    let candidate = fallback_prev
+        .filter(|t| t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| gen_random_hex(16));
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&token_path, &candidate);
+    candidate
+}
+
+fn seed_persistent_server_token(data_dir: &Path) {
+    let token_path = data_dir.join("review_server.token");
+    if let Ok(s) = std::fs::read_to_string(&token_path) {
+        let t = s.trim();
+        if t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return;
+        }
+    }
+    if let Some(info) = read_server_info(data_dir) {
+        let t = info.token;
+        if t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            let _ = std::fs::write(&token_path, &t);
+        }
+    }
 }
 
 fn remove_server_info_if_ours(data_dir: &Path) {
@@ -140,6 +170,8 @@ pub fn ensure_review_server(data_dir: &Path) -> Result<ReviewServerInfo, String>
     if let Some(info) = probe_running_server(data_dir) {
         return Ok(info);
     }
+    seed_persistent_server_token(data_dir);
+    retire_stale_standalone_server(data_dir);
     spawn_review_server_detached(data_dir)?;
     for _ in 0..60 {
         std::thread::sleep(Duration::from_millis(100));
@@ -148,6 +180,58 @@ pub fn ensure_review_server(data_dir: &Path) -> Result<ReviewServerInfo, String>
         }
     }
     Err("审阅服务启动超时".into())
+}
+
+/// If review_server.json points at an older-build STANDALONE server (`embedded == false`),
+/// gracefully shut it down via authenticated HTTP and wait for its port to be released so the
+/// replacement server can re-bind the SAME port (keeping old `http://...?k=<token>` links valid).
+/// NEVER touches embedded servers or any PID via TerminateProcess.
+fn retire_stale_standalone_server(data_dir: &Path) {
+    let info = match read_server_info(data_dir) {
+        Some(i) => i,
+        None => return,
+    };
+    if info.embedded || info.build_id == current_build_id() {
+        return;
+    }
+    let addr_str = format!("127.0.0.1:{}", info.port);
+    let addr: std::net::SocketAddr = match addr_str.parse() {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let alive = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok();
+    if !alive {
+        if read_server_info(data_dir).map(|c| c.pid == info.pid && c.token == info.token).unwrap_or(false) {
+            let _ = std::fs::remove_file(server_info_path(data_dir));
+        }
+        return;
+    }
+    // Only attempt graceful shutdown if it responds to OUR token's health check (i.e. it is an svn-agent review server).
+    if ping_server(&info, None).is_ok() {
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).map(|mut s| {
+            let body = "{}";
+            let req = format!(
+                "POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Review-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                info.port, info.token, body.len(), body
+            );
+            let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
+            let _ = s.set_write_timeout(Some(Duration::from_millis(800)));
+            let _ = s.write_all(req.as_bytes());
+        });
+    } else {
+        return;
+    }
+    // Remove the stale registration so the exiting server and the new server do not deadlock on coalesce.
+    // serve_loop_with_shutdown in the old process also exits when review_server.json disappears.
+    if read_server_info(data_dir).map(|c| c.pid == info.pid && c.token == info.token).unwrap_or(false) {
+        let _ = std::fs::remove_file(server_info_path(data_dir));
+    }
+    for _ in 0..50 {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn spawn_review_server_detached(data_dir: &Path) -> Result<(), String> {
@@ -318,10 +402,18 @@ fn run_http_listener_blocking(engine: Arc<SvnEngine>, data_dir: &Path, preferred
         let _ = existing;
         return Ok(());
     }
+    // Reuse the previous server's token (if valid) so already-issued http://127.0.0.1:<port>/r/...?k=... links
+    // continue to work after an automatic version upgrade.
+    seed_persistent_server_token(data_dir);
+    let prev_token = read_server_info(data_dir)
+        .map(|i| i.token)
+        .filter(|t| t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()));
+    // If an old server is still occupying our preferred port during upgrade, ask it to exit gracefully first.
+    retire_stale_standalone_server(data_dir);
     // Prefer a port outside REVIEW_PORT_START..END if an older/embedded server is still listening on 47960
     // so we don't even contend for ports. bind_listener already skips occupied ports.
     let (listener, port) = bind_listener(data_dir, preferred_port)?;
-    let token = gen_random_hex(16);
+    let token = persistent_server_token(data_dir, prev_token);
     let info = ReviewServerInfo {
         pid: std::process::id(),
         port,
@@ -565,12 +657,69 @@ fn handle_http(
     writer.flush()
 }
 
+fn ensure_bundle_file_for_serving(store: &ReviewStore, id: &str) -> Result<Vec<u8>, String> {
+    let meta = store.get_meta(id)?;
+    let existing = meta
+        .get("bundle_file_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(p) = &existing {
+        if p.is_file() {
+            if let Ok(html) = std::fs::read_to_string(p) {
+                if let Ok(payload) = crate::review::bundle::extract_json_from_html(&html) {
+                    let same_fp = payload
+                        .get("review")
+                        .and_then(|r| r.get("approved_fingerprint"))
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                        == meta.get("approved_fingerprint").cloned().unwrap_or(Value::Null);
+                    let same_rev = payload.get("review").and_then(|r| r.get("iteration")).and_then(|v| v.as_i64())
+                        == meta.get("iteration").and_then(|v| v.as_i64());
+                    let same_state = payload.get("review").and_then(|r| r.get("state")).and_then(|v| v.as_str())
+                        == meta.get("state").and_then(|v| v.as_str());
+                    let same_sha = payload.get("content_sha256").and_then(|v| v.as_str())
+                        == Some(crate::review::bundle::compute_content_sha256(&meta).as_str());
+                    if same_fp && same_rev && same_state && same_sha {
+                        return Ok(html.into_bytes());
+                    }
+                }
+            }
+        }
+    }
+    let mut meta_for_path = meta.clone();
+    if existing.is_none() {
+        meta_for_path["bundle_file_path"] = Value::Null;
+    }
+    let target = crate::review::bundle::default_html_path(store, &meta_for_path);
+    crate::review::bundle::export_review_bundle_html(store, id, Some(&target))?;
+    let mut m2 = store.get_meta(id)?;
+    m2["bundle_file_path"] = serde_json::json!(target.to_string_lossy());
+    let _ = store.save_meta(&m2);
+    std::fs::read(&target).map_err(|e| format!("读取审阅 HTML 失败: {}", e))
+}
+
 fn route_request(req: &HttpRequest, store: &Arc<ReviewStore>, running: &Arc<std::sync::atomic::AtomicBool>) -> Vec<u8> {
     let trimmed = req.path.trim_end_matches('/');
     let p = if trimmed.is_empty() { "/" } else { trimmed };
     match (req.method.as_str(), p) {
         ("GET", "/") | ("GET", "/index.html") => http_raw(200, "text/html; charset=utf-8", crate::review::ui_html().as_bytes(), &[]),
-        ("GET", p) if p.starts_with("/r/") => http_raw(200, "text/html; charset=utf-8", crate::review::ui_html().as_bytes(), &[]),
+        ("GET", p) if p.starts_with("/r/") => {
+            let id = percent_decode(p.trim_start_matches("/r/"));
+            let want_workbench = req.query.get("workbench").map(|s| s == "1" || s == "true").unwrap_or(false);
+            if want_workbench {
+                return http_raw(200, "text/html; charset=utf-8", crate::review::ui_html().as_bytes(), &[]);
+            }
+            // Serve the exact same self-contained simplified-diff HTML bundle as the on-disk .html file,
+            // so opening an http:// link never shows the pre-simplification review workbench.
+            if id.is_empty() || id.contains('/') || id.contains('\\') {
+                return json_resp(400, &json!({"ok": false, "error": "invalid review id"}));
+            }
+            match ensure_bundle_file_for_serving(store, &id) {
+                Ok(bytes) => http_raw(200, "text/html; charset=utf-8", &bytes, &[]),
+                Err(e) => http_raw(404, "text/html; charset=utf-8", format!("<meta charset=\"utf-8\"><h3>审阅单无法导出</h3><p>{}</p>", e.replace('<', "&lt;")).as_bytes(), &[]),
+            }
+        }
         ("GET", "/api/health") => json_resp(200, &json!({
             "ok": true, "pid": std::process::id(), "build_id": current_build_id(),
         })),

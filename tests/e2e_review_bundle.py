@@ -79,7 +79,17 @@ def main():
         ])
         html_path = create_res.get("review_html_path")
         assert html_path and os.path.isfile(html_path), f"review_html_path missing: {create_res}"
-        assert create_res.get("server_running") is False or True, "must not require running server"
+        assert create_res.get("server_running") is False, f"--no-open must NOT start HTTP server: {create_res}"
+        assert not os.path.exists(os.path.join(data_dir1, "review_server.json")), "review_server.json must not exist after --no-open"
+        rurl = str(create_res.get("review_url") or "")
+        assert rurl.startswith("file:///") and rurl.endswith(".html"), f"review_url must be a file:// URL to .html, got {rurl}"
+        from urllib.parse import unquote, urlparse
+        parsed_u = urlparse(rurl)
+        decoded_path = unquote(parsed_u.path)
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:", decoded_path):
+            decoded_path = decoded_path[1:]
+        assert os.path.isfile(decoded_path) and os.path.samefile(decoded_path, html_path), f"review_url path {decoded_path} != html_path {html_path}"
+        assert "review_html_path" in create_res.get("next_step", ""), "next_step must tell agents to hand off review_html_path"
         payload, html_txt = extract_payload(html_path)
         assert payload["schema"] == "svn-agent/review-bundle/v1"
         assert payload["readonly"] is False
