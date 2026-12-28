@@ -899,7 +899,7 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_review_create",
-            "description": "Create a persistent pre-commit review artifact BEFORE committing to SVN. Returns review_html_path: a self-contained single-file simplified-diff HTML bundle (pure diff view with file list, diff navigation, font/size controls and horizontal scroll; embeds exact diff + original bytes + SHA-256 integrity; works offline via file:// across sessions/Codex restarts with no background server). Present review_html_path (or its file:// review_url) to the user for review. After the user reviews and explicitly asks to commit in chat, call svn_review_commit(review_file=review_html_path, approve_first=true, ...). Supports kind='edit', 'ops', 'merge' (mode='zero_wc'|'sparse_wc'), 'wc_local', 'branch_compare' (read-only).",
+            "description": "Create a persistent pre-commit review artifact BEFORE committing to SVN. Returns review_html_path: a self-contained single-file simplified-diff HTML bundle. Present review_html_path to the user; after user confirms in chat, commit via svn_review_commit(review_file=review_html_path, approve_first=true) (or review_id + expected_content_sha256). IMPORTANT for multi-branch / multi-directory changes (e.g. branch A + branch B): prefer ONE kind='ops' review containing all desired changes (ops[].path may be full SVN URLs or paths relative to base_url like '/trunk/...', '/branches/...') — commit engine automatically opens authorized subtree transaction roots and splits into separate per-branch revisions ONLY when common parent dirs are authz-restricted, NEVER failing on unreadable '/branches' or '/'. No manual splitting into multiple wc_local reviews needed. For kind='wc_local', pass include_files to restrict which local modified files are included (avoids unrelated dirty files).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -913,8 +913,8 @@ pub fn tool_specs() -> Value {
                     "content": {"type": "string", "description": "Full new file text (kind='edit')"},
                     "content_base64": {"type": "string"},
                     "expected_rev": {"type": "integer"},
-                    "base_url": {"type": "string", "description": "For kind='ops': base URL of relative paths"},
-                    "ops": {"type": "array", "items": {"type": "object"}},
+                    "base_url": {"type": "string", "description": "For kind='ops': base URL for relative paths (repo root is fine even if unreadable; paths may also be absolute URLs or ^/repo paths)"},
+                    "ops": {"type": "array", "items": {"type": "object"}, "description": "Commit ops: put ({action:'put',path,content|content_base64,base_rev}), rm ({action:'rm',path,base_rev}), mkdir, cp, propset, propdel. Cross-branch absolute URLs supported."},
                     "src_url": {"type": "string", "description": "For merge"},
                     "dst_url": {"type": "string", "description": "For merge"},
                     "revs": {"type": "array", "items": {"type": "integer"}},
@@ -925,6 +925,7 @@ pub fn tool_specs() -> Value {
                     "exclude_regexes": {"type": "array", "items": {"type": "string"}},
                     "resolved_overrides": {"type": "object", "additionalProperties": {"type": "string"}},
                     "wc_path": {"type": "string", "description": "For kind='wc_local': local working copy directory"},
+                    "include_files": {"type": "array", "items": {"type": "string"}, "description": "For kind='wc_local': only include these local files (relative to wc_path, filenames, or glob patterns) so unrelated dirty files are never included"},
                     "open": {"type": "boolean", "default": true, "description": "Open review_html_path in the default browser via file://. Pass false to only export without opening."},
                     "html_out": {"type": "string", "description": "Optional custom output path for the self-contained .html review bundle"}
                 }

@@ -2,6 +2,7 @@
 #![allow(dead_code, unused_imports, non_snake_case)]
 mod cache;
 mod compare;
+mod commit_plan;
 mod config;
 mod daemon;
 mod engine;
@@ -358,6 +359,9 @@ enum ReviewAction {
         /// Custom output path for the self-contained HTML review bundle
         #[arg(long = "html-out")]
         html_out: Option<String>,
+        /// For wc_local: only include these local files (comma-separated relative paths or filenames)
+        #[arg(long = "include-files")]
+        include_files: Option<String>,
     },
     /// List review artifacts
     List {
@@ -755,7 +759,7 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
             Ok((static_name, obj))
         }
         Commands::Review { action } => match action {
-            ReviewAction::Create { kind, url, old, new, from_file, base_url, ops, src, dst, revs, issue, wc_path, mode, title, message, no_open, html_out } => {
+            ReviewAction::Create { kind, url, old, new, from_file, base_url, ops, src, dst, revs, issue, wc_path, mode, title, message, no_open, html_out, include_files } => {
                 let k = if kind.is_empty() {
                     if ops.is_some() { "ops" } else if dst.is_some() { "merge" } else if wc_path.is_some() { "wc_local" } else { "edit" }
                 } else { kind.as_str() };
@@ -763,6 +767,9 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                     "kind": k, "mode": mode, "open": !no_open,
                 });
                 if !title.is_empty() { v["title"] = json!(title); }
+                if let Some(inf) = include_files {
+                    v["include_files"] = json!(inf.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+                }
                 if let Some(m) = message { v["message"] = json!(m); }
                 if let Some(u) = url { v["url"] = json!(u); }
                 if let Some(o) = old { v["old_text"] = json!(o); }

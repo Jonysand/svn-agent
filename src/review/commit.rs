@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+fn bundle_export_best_effort(store: &ReviewStore, id: &str) {
+    let _ = crate::review::bundle::export_review_bundle_html(store, id, None);
+}
+
 impl ReviewStore {
     pub fn review_content_fingerprint(&self, id: &str, meta: &Value) -> String {
         use sha1::{Digest, Sha1};
@@ -63,9 +67,19 @@ impl ReviewStore {
             }
             let is_dir = f.get("is_dir").and_then(|v| v.as_bool()).unwrap_or(false);
             let rel = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            // Always use the file's absolute remote URL when available so ops resolve identically
+            // even when `base_url` is a repository root, a branch root, or a subdirectory.
+            let f_url = f.get("url").and_then(|v| v.as_str()).unwrap_or("").trim_end_matches('/');
             let clean_rel = if rel == "." { "" } else { rel.trim_end_matches('/') };
-            // Use absolute URLs in ops paths so resolution is unambiguous regardless of base_url
-            let path_for_op = clean_rel.to_string();
+            let path_for_op = if !f_url.is_empty() {
+                f_url.to_string()
+            } else if base_url.is_empty() {
+                clean_rel.to_string()
+            } else if clean_rel.is_empty() {
+                base_url.trim_end_matches('/').to_string()
+            } else {
+                format!("{}/{}", base_url.trim_end_matches('/'), clean_rel)
+            };
             let change = f.get("change").and_then(|v| v.as_str()).unwrap_or("modified");
             let _ = change;
             let new_key = f.get("new_blob").and_then(|v| v.as_str()).unwrap_or("");
@@ -281,21 +295,53 @@ impl ReviewStore {
         let mut final_meta = self.get_meta(id)?;
         match run_res {
             Ok(ci) => {
+                let mut ci_final = ci.clone();
+                if let Some(prev_partial) = final_meta.get("partial_commit_info").cloned().filter(|v| !v.is_null()) {
+                    if let Some(obj) = ci_final.as_object_mut() {
+                        obj.insert("earlier_partial_commit_info".into(), prev_partial);
+                    }
+                }
                 final_meta["state"] = json!("committed");
                 final_meta["committed_at"] = json!(crate::review::store::now_secs());
-                final_meta["commit_result"] = ci.clone();
+                final_meta["commit_result"] = ci_final.clone();
                 final_meta["commit_error"] = Value::Null;
                 self.save_meta(&final_meta)?;
                 Ok(json!({
                     "committed": true,
                     "review_id": id,
                     "state": "committed",
-                    "revision": ci.get("revision").or_else(|| ci.get("commit_info").and_then(|c| c.get("revision"))).cloned().unwrap_or(Value::Null),
-                    "commit_result": ci,
+                    "revision": ci_final.get("revision").or_else(|| ci_final.get("commit_info").and_then(|c| c.get("revision"))).cloned().unwrap_or(Value::Null),
+                    "revisions": ci_final.get("revisions").cloned().unwrap_or(Value::Null),
+                    "split_by_authz": ci_final.get("split_by_authz").cloned().unwrap_or(Value::Null),
+                    "commit_result": ci_final,
                     "review_url": self.open_browser_url(id),
                 }))
             }
             Err(e) => {
+                if let Some(rest) = e.strip_prefix("__PARTIAL_COMMIT__") {
+                    let json_line = rest.lines().next().unwrap_or("{}");
+                    let marker: Value = serde_json::from_str(json_line).unwrap_or_else(|_| json!({}));
+                    // Remove already-committed files from inclusion so re-running this review only submits remaining files.
+                    if let Some(committed_urls) = marker.get("committed_file_urls").and_then(|v| v.as_array()) {
+                        let set: std::collections::HashSet<&str> = committed_urls.iter().filter_map(|v| v.as_str()).collect();
+                        if let Some(fs) = final_meta.get_mut("files").and_then(|v| v.as_array_mut()) {
+                            for f in fs.iter_mut() {
+                                let fu = f.get("url").and_then(|v| v.as_str()).unwrap_or("").trim_end_matches('/').to_string();
+                                if set.contains(fu.as_str()) {
+                                    f["included"] = json!(false);
+                                    f["partial_committed"] = json!(true);
+                                }
+                            }
+                        }
+                    }
+                    final_meta["state"] = json!("approved");
+                    final_meta["partial_commit_info"] = marker.clone();
+                    final_meta["commit_error"] = json!(e);
+                    final_meta["last_commit_attempt_at"] = json!(crate::review::store::now_secs());
+                    let _ = self.save_meta(&final_meta);
+                    let _ = bundle_export_best_effort(self, id);
+                    return Err(format!("部分子树已提交成功，剩余子树提交失败（已自动将已提交文件从本审阅单后续提交中排除，直接重试只会提交剩余未提交部分，不会重复提交已入库部分）：\n{}", rest));
+                }
                 final_meta["state"] = json!("approved");
                 final_meta["commit_error"] = json!(e);
                 final_meta["last_commit_attempt_at"] = json!(crate::review::store::now_secs());
@@ -428,6 +474,7 @@ impl ReviewStore {
             self.engine
                 .commit_ops(&base_url, ops.clone(), msg, true)
                 .map_err(|e| format!("服务端预演未通过（已自动回滚，未提交）：{}", e))?;
+            return self.engine.commit_ops_preflighted(&base_url, ops, msg, false);
         }
         self.engine.commit_ops(&base_url, ops, msg, false)
     }

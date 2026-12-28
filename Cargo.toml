@@ -1,6 +1,6 @@
 [package]
 name = "svn-agent"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "High-speed zero-checkout SVN client, MCP server and pre-commit review UI for AI coding agents (native libsvn RA)"
 license = "MIT"

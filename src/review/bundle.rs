@@ -710,6 +710,9 @@ fn record_receipt(store: &ReviewStore, commit_sha: &str, html_path: &Path, revie
         .cloned()
         .or_else(|| commit_res.get("commit_result").and_then(|r| r.get("revision")).cloned())
         .unwrap_or(Value::Null);
+    let rev = if rev.is_null() {
+        commit_res.get("max_revision").cloned().filter(|v| v.as_i64().unwrap_or(-1) > 0).unwrap_or(rev)
+    } else { rev };
     let rcp = json!({
         "status": "committed",
         "commit_sha256": commit_sha,
@@ -1064,7 +1067,15 @@ pub fn commit_review_from_file_tool(engine: &Arc<SvnEngine>, args: &Value) -> Re
         "allow_placeholder_message": args.get("allow_placeholder_message").and_then(|v| v.as_bool()).unwrap_or(false),
         "by": args.get("by").and_then(|v| v.as_str()).unwrap_or("agent-html-bundle"),
     });
-    let mut res = store.commit_review(&local_id, "agent", &opts)?;
+    let commit_attempt = store.commit_review(&local_id, "agent", &opts);
+    if let Err(e) = &commit_attempt {
+        if e.contains("部分子树已提交成功") {
+            // Persist updated `included=false` flags for already-committed files into the HTML bundle as well,
+            // so retrying with the exact same review_file only commits the remaining uncommitted subset.
+            let _ = export_review_bundle_html(&store, &local_id, Some(&b.html_path));
+        }
+    }
+    let mut res = commit_attempt?;
     let committed_ok = res.get("committed").and_then(|v| v.as_bool()).unwrap_or(false);
     if committed_ok {
         let rcp = record_receipt(&store, &commit_sha, &b.html_path, &local_id, &res);

@@ -125,6 +125,10 @@ bool sh_resolve_url_to_relpaths(ShSession *s, const std::string &target, std::st
     const char *repos_root = NULL;
     if (svn_ra_get_repos_root2(s->ra, &repos_root, pool) != SVN_NO_ERROR || !repos_root) return false;
     std::string t = target;
+    if (t.find("://") != std::string::npos) {
+        const char *ct = svn_uri_canonicalize(t.c_str(), pool);
+        if (ct && svn_uri_is_canonical(ct, pool)) t = ct;
+    }
     while (!t.empty() && t.back() == '/') t.pop_back();
     std::string rr = repos_root;
     while (!rr.empty() && rr.back() == '/') rr.pop_back();
@@ -146,26 +150,34 @@ bool sh_resolve_url_to_relpaths(ShSession *s, const std::string &target, std::st
         full_url = sus + "/" + t;
     }
 
-    const char *rel_to_root = svn_uri_skip_ancestor(rr.c_str(), full_url.c_str(), pool);
-    if (!rel_to_root) return false;
-    out_repo_rel = rel_to_root;
-    while (!out_repo_rel.empty() && out_repo_rel.front() == '/') out_repo_rel.erase(out_repo_rel.begin());
-
     const char *su = NULL;
     if (svn_ra_get_session_url(s->ra, &su, pool) != SVN_NO_ERROR || !su) return false;
     std::string session_root_url = su;
     while (!session_root_url.empty() && session_root_url.back() == '/') session_root_url.pop_back();
+
     if (full_url == session_root_url) {
         out_session_rel = "";
+        const char *rel_to_root0 = svn_uri_skip_ancestor(rr.c_str(), full_url.c_str(), pool);
+        out_repo_rel = rel_to_root0 ? rel_to_root0 : "";
         return true;
     }
     const char *rel_to_sess = svn_uri_skip_ancestor(session_root_url.c_str(), full_url.c_str(), pool);
     if (rel_to_sess) {
         out_session_rel = rel_to_sess;
         while (!out_session_rel.empty() && out_session_rel.front() == '/') out_session_rel.erase(out_session_rel.begin());
+        const char *rel_to_root1 = svn_uri_skip_ancestor(rr.c_str(), full_url.c_str(), pool);
+        if (rel_to_root1) out_repo_rel = rel_to_root1;
+        else out_repo_rel = out_session_rel;
         return true;
     }
-    // Target is outside session URL: return false so caller can open/reparent session or use root session
+    // Not under session root: allow repo-relative addressing if repos_root prefix matches
+    const char *rel_to_root = svn_uri_skip_ancestor(rr.c_str(), full_url.c_str(), pool);
+    if (rel_to_root) {
+        out_repo_rel = rel_to_root;
+        while (!out_repo_rel.empty() && out_repo_rel.front() == '/') out_repo_rel.erase(out_repo_rel.begin());
+        out_session_rel = out_repo_rel;
+        return true;
+    }
     return false;
 }
 

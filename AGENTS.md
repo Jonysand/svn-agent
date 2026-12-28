@@ -16,6 +16,13 @@
    - 提交编辑器 `add_file`/`open_file`/`open_directory` 接收的 `path` 必须是**相对 commit session URL** 的路径。
    - `commit_ops` 将 session 开在 `base_url` 上，传 base_url 相对路径（`src/engine.rs` 会确保 ops 落在 `base_url` 内）。
    - 只读路径通过 `Engine::with_session_at` 按目标 URL 所属 `repos_root` 池化 session，shim 内 `sh_resolve_url_to_relpaths` 负责相对 session URL 的路径转换。
+   - **权限受限提交铁律（authz 父目录不可读场景）**：服务端常只授予 `/branches/branch_a`、`/trunk` 等子树读写权限，而不授予 `/branches` 或 `/` 本身的读权限。SVN 提交编辑器在事务根下执行 `open_directory("branches")` 会触发父目录读权限拒绝（`E175013`/`E170001`），但**直接把 session 开在可读子树 `A` 上（`open_root`）不会访问其父目录**。
+     - 所有零 WC 提交统一走 `engine.commit_ops` / `commit_native_ops_with_authz_plan` + `src/commit_plan.rs` 自动规划授权事务根：若所有目标目录及其到公共根之间的**中间祖先目录均可读**，合并为**单个原子 revision**；若公共祖先不可读（或分属不同授权子树），自动按最深可读祖先链**拆分为最小数量的授权事务根分组**分别提交（每个分组内部仍为原子 revision）。
+     - **禁止 Agent 为了绕开权限把 `base_url` 手工抬到 `/svn` 后失败后拆成多个 `wc_local` 审阅单**。跨分支改动直接建**一张 `kind="ops"` 审阅单**（`ops[].path` 传完整 URL 或相对 `base_url` 路径，HTML 统一展示 diff），提交引擎自动完成授权根拆分与汇总（返回 `split_by_authz: true`、`revisions: [...]`、`commit_base_urls`）。
+     - **预检全回滚保证**：`dry_run=true` 时对所有分组分别执行服务端事务预检并全部 `abort_edit`；任一分组失败则整体返回 `dry_run_ok: false`，远端零写入。
+     - **部分提交恢复**：正式提交时若前序子组成功、后续子组失败，引擎返回 `__PARTIAL_COMMIT__{...}` 结构化错误并附 `committed_file_urls`；`ReviewStore::commit_review`（含 `review_file` 渠道，自动重导出 HTML）会**自动将已提交成功的文件标记 `included=false`**，重试同一审阅单只会提交剩余未提交文件，绝不重复提交已入库内容。
+     - `build_commit_ops_with_binary_opts` 构造提交 ops 时**一律使用 `files[].url` 绝对 URL**，不再使用相对 `base_url` 的 `path`（跨分支 `base_url` 下 `path` 可能是 URL 或深层相对路径，避免前缀错位）。
+     - `merge.rs` 直接合并提交同样调用 `commit_native_ops_with_authz_plan`（以 `dst_url` 为基准），不得在 `repo_root` 直接开事务。
 4. **服务器权限与 SVN API 边界情况**：
    - 部分服务器限制根路径浏览，`svn_ra_get_log2` 的 `paths` 参数**必须传非空数组**（空字符串表示 session 根），传 `NULL` 会被解释为仓库根而触发权限拒绝（`Item is not readable`）。
    - 若仓库根本身无读权限，仅传非空 `paths` 仍可能报 `E175013 Access to '/svn/!svn/rvr/<rev>' forbidden`；此时使用 `with_session_anchored(url, |s| s.log("", ...))` 将 session reparent 到目标子树再请求。
@@ -69,6 +76,7 @@
 - `py -3 tests/e2e_review_ui.py`
 - `py -3 tests/e2e_compare_review.py`
 - `py -3 tests/e2e_grep_remote.py`（纯远端 `grep` 正则路径剪枝、零本地 WC 污染、增量目录缓存与大小保护）
+- `py -3 tests/e2e_authz_commit.py`（本地 `svnserve` + `authz-db` 权限受限仓库：跨分支授权根自动分组、预检全回滚、部分提交重试、`wc_local` `include_files`）
 - `node tests/browser_ui_check.mjs`（本机有 Edge/Chrome 时）
 - `py -3 tests/e2e_review_bundle.py`
 - `node tests/offline_bundle_browser_check.mjs`

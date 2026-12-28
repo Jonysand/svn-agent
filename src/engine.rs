@@ -784,50 +784,46 @@ impl SvnEngine {
         if files.is_empty() {
             return Err("no files to commit".into());
         }
-        // Open commit session at repository root so all repo-relative paths resolve unambiguously.
-        let root_url = self.rel_to_repo(&self.repo_root).0;
-        let sess = self.ctx.open_session(&root_url)?;
-        let mut ops = Vec::with_capacity(files.len());
-        for (u, content) in files {
-            let full_url = self.normalize_url(u);
-            let rel = full_url
-                .strip_prefix(&(root_url.clone() + "/"))
-                .map(|s| s.to_string())
-                .ok_or_else(|| format!("Target URL '{}' is not inside repository root '{}'", full_url, root_url))?;
-            ops.push(CommitOp::put(&rel, content.clone(), base_rev));
-        }
-        sess.commit_ops(log_msg, &ops, dry_run)
+        let ops: Vec<Value> = files.iter().map(|(u, content)| {
+            use base64::Engine;
+            json!({
+                "action": "put",
+                "path": self.normalize_url(u),
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(content),
+                "base_rev": base_rev,
+            })
+        }).collect();
+        let anchor = crate::commit_plan::common_ancestor_of_dirs(&files.iter().map(|(u, _)| crate::commit_plan::url_parent(&self.normalize_url(u))).collect::<Vec<_>>());
+        self.commit_ops(&anchor, ops, log_msg, dry_run)
     }
 
     pub fn commit_ops(&self, base_url: &str, ops: Vec<Value>, log_msg: &str, dry_run: bool) -> Result<Value, String> {
+        self.commit_ops_opts(base_url, ops, log_msg, dry_run, false)
+    }
+
+    pub fn commit_ops_preflighted(&self, base_url: &str, ops: Vec<Value>, log_msg: &str, dry_run: bool) -> Result<Value, String> {
+        self.commit_ops_opts(base_url, ops, log_msg, dry_run, true)
+    }
+
+    fn commit_ops_opts(&self, base_url: &str, ops: Vec<Value>, log_msg: &str, dry_run: bool, preflight_already_done: bool) -> Result<Value, String> {
+        use base64::Engine;
         let bu = self.normalize_url(base_url);
-        // Open commit session directly on base_url so paths are base-relative and never leak outside base_url.
-        // Discover repos_root dynamically from this session (supports local file:// repos and custom repo roots).
-        let sess = self.ctx.open_session(&bu)?;
-        let root_url = sess.repos_root().unwrap_or_else(|_| self.repo_root.clone());
-        let mut native_ops = Vec::new();
-        for op in ops {
+        if ops.is_empty() {
+            return Err("commit_ops called with 0 operations".into());
+        }
+        // Resolve root_url from repository root cache or a session; never require reading root contents.
+        let root_url = self.resolve_repos_root_for(&bu);
+
+        let mut native_ops: Vec<CommitOp> = Vec::with_capacity(ops.len());
+        let mut target_urls: Vec<String> = Vec::with_capacity(ops.len());
+
+        for op in &ops {
             let action = op.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let path_raw = op.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let full = if path_raw.contains("://") {
-                path_raw.to_string()
-            } else if path_raw.starts_with("^/") {
-                format!("{}{}", root_url, &path_raw[1..])
-            } else if path_raw.starts_with('/') {
-                format!("{}{}", root_url, path_raw)
-            } else if path_raw.trim().is_empty() || path_raw == "." {
-                bu.clone()
-            } else {
-                format!("{}/{}", bu.trim_end_matches('/'), path_raw.trim_matches('/'))
-            };
-            let full_norm = full.trim_end_matches('/');
-            let rel = if full_norm == bu {
-                String::new()
-            } else if let Some(r) = full_norm.strip_prefix(&(bu.clone() + "/")) {
-                r.to_string()
-            } else {
-                return Err(format!("Commit path '{}' resolves to '{}' which is outside base_url '{}'. Adjust base_url to a common ancestor.", path_raw, full_norm, bu));
-            };
+            let full_norm = crate::commit_plan::resolve_op_url(self, &bu, &root_url, path_raw);
+            target_urls.push(full_norm.clone());
+            // Keep absolute URLs in CommitOp so session rel resolution works from any authorized root.
+            let rel = full_norm.clone();
             let base_rev = op.get("base_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
             match action {
                 "put" => {
@@ -856,20 +852,11 @@ impl SvnEngine {
                 "mkdir" => native_ops.push(CommitOp::mkdir(&rel)),
                 "cp" => {
                     let src_raw = op.get("src_path").or_else(|| op.get("src_url")).and_then(|v| v.as_str()).unwrap_or("");
-                    let src_url = if src_raw.contains("://") {
-                        src_raw.to_string()
-                    } else if src_raw.starts_with("^/") {
-                        format!("{}{}", root_url, &src_raw[1..])
-                    } else if src_raw.starts_with('/') {
-                        format!("{}{}", root_url, src_raw)
-                    } else {
-                        format!("{}/{}", bu.trim_end_matches('/'), src_raw.trim_matches('/'))
-                    };
+                    let src_url = crate::commit_plan::resolve_op_url(self, &bu, &root_url, src_raw);
                     let src_rev = op.get("src_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
                     let eff_src_rev = if src_rev >= 0 {
                         src_rev
                     } else {
-                        // Commit editor add_file/copy requires an explicit source revision; resolve HEAD now (before opening transaction).
                         self.with_read_session_pub(&src_url, |s| s.stat(&src_url, -1))
                             .ok()
                             .and_then(|v| v.get("created_rev").and_then(|x| x.as_i64()))
@@ -893,7 +880,151 @@ impl SvnEngine {
                 _ => return Err(format!("unsupported commit action '{}' on '{}'", action, path_raw)),
             }
         }
-        sess.commit_ops(log_msg, &native_ops, dry_run)
+
+        self.commit_native_ops_with_authz_plan_opts(&bu, &native_ops, &target_urls, log_msg, dry_run, preflight_already_done)
+    }
+
+    pub(crate) fn resolve_repos_root_for(&self, sample_url: &str) -> String {
+        if let Some(r) = self.cached_root_for(sample_url) {
+            return r;
+        }
+        // Try opening session directly at sample_url (usually an authorized subtree)
+        if let Ok(s) = self.ctx.open_session(sample_url) {
+            if let Ok(rr) = s.repos_root() {
+                if !rr.is_empty() {
+                    let r = rr.trim_end_matches('/').to_string();
+                    self.roots_cache.lock().unwrap().push((sample_url.to_string(), r.clone()));
+                    return r;
+                }
+            }
+        }
+        // Walk up from sample_url until a session can open and report repos_root
+        let mut cur = crate::commit_plan::trim_url(sample_url);
+        loop {
+            let p = crate::commit_plan::url_parent(&cur);
+            if p.len() >= cur.len() || p.len() <= 8 { break; }
+            if let Ok(s) = self.ctx.open_session(&p) {
+                if let Ok(rr) = s.repos_root() {
+                    if !rr.is_empty() {
+                        return rr.trim_end_matches('/').to_string();
+                    }
+                }
+            }
+            cur = p;
+        }
+        self.repo_root.clone()
+    }
+
+    pub(crate) fn commit_native_ops_with_authz_plan(&self, base_url: &str, native_ops: &[CommitOp], target_urls: &[String], log_msg: &str, dry_run: bool) -> Result<Value, String> {
+        self.commit_native_ops_with_authz_plan_opts(base_url, native_ops, target_urls, log_msg, dry_run, false)
+    }
+
+    pub(crate) fn commit_native_ops_with_authz_plan_opts(&self, base_url: &str, native_ops: &[CommitOp], target_urls: &[String], log_msg: &str, dry_run: bool, preflight_already_done: bool) -> Result<Value, String> {
+        let groups = crate::commit_plan::plan_groups(self, base_url, target_urls)?;
+        if groups.is_empty() {
+            return Err("没有可提交的变更操作".into());
+        }
+        // Fast path: single group (most common — no behavior change, one atomic revision).
+        if groups.len() == 1 {
+            let g = &groups[0];
+            let sess = self.ctx.open_session(&g.root_url).map_err(|e| {
+                if crate::commit_plan::is_authz_error(&e) {
+                    format!("无法在事务根 '{}' 建立会话（权限受限）：{}", g.root_url, e)
+                } else { e }
+            })?;
+            let sub_ops: Vec<CommitOp> = g.indices.iter().map(|&i| rebase_commit_op_for_root(&native_ops[i], &g.root_url)).collect();
+            let mut res = sess.commit_ops(log_msg, &sub_ops, dry_run).map_err(|e| {
+                if crate::commit_plan::is_authz_error(&e) {
+                    format!("服务端事务权限拒绝（事务根 '{}'，可能缺少部分目录/文件写权限或 pre-commit 钩子限制）：{}", g.root_url, e)
+                } else { e }
+            })?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("commit_base_url".into(), json!(g.root_url));
+                obj.insert("split_by_authz".into(), json!(false));
+                obj.insert("total_ops".into(), json!(native_ops.len()));
+            }
+            return Ok(res);
+        }
+
+        // Multi-group plan: all groups are pre-planned against authorized roots.
+        // In dry_run mode: run ALL groups' dry-run preflights first; only if every group passes do we return success.
+        let mut succeeded_results: Vec<Value> = Vec::new();
+        let mut committed_urls_by_group: HashMap<usize, Vec<String>> = HashMap::new();
+        let target_urls_by_index: HashMap<usize, String> = target_urls.iter().enumerate().map(|(i, u)| (i, u.clone())).collect();
+
+        // All preflights are performed up-front with abort_edit (0 writes, 0 partial commits).
+        // Only after EVERY group passes server-side preflight do we execute real commits.
+        let preflight_results: Vec<Result<Value, String>> = if preflight_already_done { Vec::new() } else { groups.iter().map(|g| {
+            let sub_ops: Vec<CommitOp> = g.indices.iter().map(|&i| rebase_commit_op_for_root(&native_ops[i], &g.root_url)).collect();
+            self.ctx.open_session(&g.root_url).and_then(|sess| sess.commit_ops(log_msg, &sub_ops, true))
+        }).collect() };
+        let mut preflight_ok_results: Vec<Value> = Vec::new();
+        for (pos, r) in preflight_results.into_iter().enumerate() {
+            match r {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() { obj.insert("commit_base_url".into(), json!(groups[pos].root_url)); }
+                    preflight_ok_results.push(v);
+                }
+                Err(e) => {
+                    let msg = crate::commit_plan::format_group_failure_message(&preflight_ok_results, &groups, &groups[pos], &e, true);
+                    return Err(format!("多子组提交前置预检未通过（所有分组均未写入远端，0 提交）：\n{}", msg));
+                }
+            }
+        }
+        if dry_run {
+            let revisions: Vec<i64> = preflight_ok_results.iter().map(|r| r.get("revision").and_then(|v| v.as_i64()).unwrap_or(-1)).collect();
+            let committed_urls_flat: Vec<String> = target_urls.to_vec();
+            return Ok(json!({
+                "committed": false, "aborted": true, "dry_run": true,
+                "split_by_authz": true, "authz_group_count": groups.len(), "total_ops": native_ops.len(),
+                "revisions": revisions, "commits": preflight_ok_results,
+                "commit_base_urls": groups.iter().map(|g| g.root_url.clone()).collect::<Vec<_>>(),
+                "committed_file_urls": committed_urls_flat,
+            }));
+        }
+
+        for (pos, g) in groups.iter().enumerate() {
+            let sub_ops: Vec<CommitOp> = g.indices.iter().map(|&i| rebase_commit_op_for_root(&native_ops[i], &g.root_url)).collect();
+            let sub_urls: Vec<String> = g.indices.iter().map(|&i| target_urls[i].clone()).collect();
+            let r = self.ctx.open_session(&g.root_url).and_then(|sess| sess.commit_ops(log_msg, &sub_ops, dry_run));
+            match r {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("commit_base_url".into(), json!(g.root_url));
+                        obj.insert("ops_count".into(), json!(g.indices.len()));
+                    }
+                    committed_urls_by_group.insert(pos, sub_urls);
+                    succeeded_results.push(v);
+                }
+                Err(e) => {
+                    let msg = crate::commit_plan::format_group_failure_message(&succeeded_results, &groups, g, &e, dry_run);
+                    if !dry_run && !succeeded_results.is_empty() {
+                        let marker = crate::commit_plan::partial_commit_json_marker(&succeeded_results, g, &groups, pos, &committed_urls_by_group, &target_urls_by_index);
+                        return Err(format!("__PARTIAL_COMMIT__{}\n{}", marker, msg));
+                    }
+                    return Err(msg);
+                }
+            }
+        }
+
+        let revisions: Vec<i64> = succeeded_results.iter().map(|r| r.get("revision").and_then(|v| v.as_i64()).unwrap_or(-1)).collect();
+        let committed_urls_flat: Vec<String> = committed_urls_by_group.values().flatten().cloned().collect();
+        let max_rev = revisions.iter().copied().max().unwrap_or(-1);
+        Ok(json!({
+            "committed": !dry_run,
+            "aborted": dry_run,
+            "dry_run": dry_run,
+            "split_by_authz": true,
+            "authz_group_count": groups.len(),
+            "total_ops": native_ops.len(),
+            "revision": if revisions.len() == 1 { json!(revisions[0]) } else { Value::Null },
+            "max_revision": max_rev,
+            "revisions": revisions,
+            "commit_base_urls": groups.iter().map(|g| g.root_url.clone()).collect::<Vec<_>>(),
+            "commits": succeeded_results,
+            "committed_file_urls": committed_urls_flat,
+            "note": format!("因服务端目录权限限制，本次改动自动按 {} 个授权子树根分别事务处理（每个子树根内部仍为原子 revision）。", groups.len()),
+        }))
     }
 
     pub fn stats_snapshot(&self) -> Value {
@@ -927,4 +1058,16 @@ fn origin_of(url: &str) -> Option<String> {
     let rest = &url[i + 3..];
     let slash = rest.find('/').unwrap_or(rest.len());
     Some(url[..i + 3 + slash].to_string())
+}
+
+fn rebase_commit_op_for_root(op: &CommitOp, root_url: &str) -> CommitOp {
+    let mut c = op.clone();
+    let root = root_url.trim_end_matches('/');
+    let p = c.path.trim_end_matches('/');
+    if p == root {
+        c.path = String::new();
+    } else if let Some(rest) = p.strip_prefix(&(root.to_string() + "/")) {
+        c.path = rest.to_string();
+    }
+    c
 }

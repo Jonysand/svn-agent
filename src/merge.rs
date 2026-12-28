@@ -707,11 +707,17 @@ impl SvnEngine {
                 if let Some(mi_s) = &new_mi_str {
                     final_ops.push(CommitOp::prop_set(&dst_full, "svn:mergeinfo", mi_s, true));
                 }
-                let sess = self.ctx.open_session(&self.repo_root)?;
-                match sess.commit_ops(log_msg, &final_ops, false) {
+                let target_urls: Vec<String> = final_ops.iter().map(|o| {
+                    if o.path.contains("://") { crate::commit_plan::trim_url(&o.path) }
+                    else { crate::commit_plan::trim_url(&format!("{}/{}", dst_full.trim_end_matches('/'), o.path.trim_start_matches('/'))) }
+                }).collect();
+                match self.commit_native_ops_with_authz_plan(&dst_full, &final_ops, &target_urls, log_msg, false) {
                     Ok(res) => {
                         committed = res.get("committed").and_then(|b| b.as_bool()).unwrap_or(false);
                         commit_info = res;
+                    }
+                    Err(e) if e.starts_with("__PARTIAL_COMMIT__") => {
+                        return Err(format!("zero-WC merge 部分子组已提交（需人工核对剩余文件，勿全量重提）：\n{}", e));
                     }
                     Err(e) => return Err(format!("zero-WC merge commit failed (transaction aborted, remote unchanged): {}", e)),
                 }

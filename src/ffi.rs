@@ -200,11 +200,15 @@ impl SvnContext {
     pub fn new() -> Result<Self, String> {
         init_svn_env();
         let mut err: *mut c_char = std::ptr::null_mut();
+        let user = std::env::var("SVNAGENT_SVN_USERNAME").ok().filter(|s| !s.is_empty());
+        let pass = std::env::var("SVNAGENT_SVN_PASSWORD").ok().filter(|s| !s.is_empty());
+        let user_c = user.as_ref().and_then(|s| CString::new(s.as_str()).ok());
+        let pass_c = pass.as_ref().and_then(|s| CString::new(s.as_str()).ok());
         let ptr = unsafe {
             shim_context_create(
                 std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
+                user_c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
+                pass_c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
                 1,
                 1, // trust SSL cert failures (same as internal corporate CA setups; auth still enforced)
                 &mut err,

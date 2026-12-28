@@ -905,6 +905,7 @@ pub fn build_from_wc_local(store: &ReviewStore, args: &Value) -> Result<Value, S
     // Never touch user's WC: only read-only status + read files + read-only wc.db pristine via remote base rev
     let status_list = wc_status(&engine.ctx, &wc_path, 3)?;
     let canonical_wc = absolutize(&wc_path);
+    let include_files = str_vec(args.get("include_files")).into_iter().chain(str_vec(args.get("files_filter"))).collect::<Vec<_>>();
     let mut drafts = Vec::new();
     let mut root_url = String::new();
     for st in &status_list {
@@ -930,6 +931,9 @@ pub fn build_from_wc_local(store: &ReviewStore, args: &Value) -> Result<Value, S
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| pstr.to_string());
         let rel_clean = if rel == "." { String::new() } else { rel.clone() };
+        if !include_files.is_empty() && !matches_include_files(&rel_clean, &full_p.to_string_lossy(), &include_files) {
+            continue;
+        }
         if root_url.is_empty() && !rel_clean.is_empty() {
             let info = engine.info(pstr, -1);
             let _ = info;
@@ -983,11 +987,83 @@ pub fn build_from_wc_local(store: &ReviewStore, args: &Value) -> Result<Value, S
     store.create_from_drafts(
         &json!({"title": title, "message": msg, "kind": "wc_local", "base_url": root_url}),
         drafts,
-        json!({"wc_path": wc_path.to_string_lossy(), "wc_commit": true}),
+        json!({"wc_path": wc_path.to_string_lossy(), "wc_commit": true, "include_files": include_files}),
     )
 }
 
-fn local_wc_base_and_url(engine: &SvnEngine, full_p: &Path, _wc_root: &Path) -> (Option<Vec<u8>>, String, i64, bool) {
+fn matches_include_files(rel: &str, abs_local: &str, filters: &[String]) -> bool {
+    let rel_norm = rel.replace('\\', "/").trim_start_matches("./").to_string();
+    let rel_lower = rel_norm.to_ascii_lowercase();
+    let abs_norm = abs_local.replace('\\', "/");
+    let abs_lower = abs_norm.to_ascii_lowercase();
+    let base_name = rel_norm.rsplit('/').next().unwrap_or(&rel_norm).to_string();
+    for f in filters {
+        let ft = f.replace('\\', "/");
+        let ft_norm = ft.trim_start_matches("./").trim_end_matches('/');
+        if ft_norm.is_empty() { continue; }
+        let ftl = ft_norm.to_ascii_lowercase();
+        if rel_lower == ftl || rel_lower.ends_with(&format!("/{}", ftl)) || abs_lower.ends_with(&ftl) || base_name.eq_ignore_ascii_case(ft_norm) {
+            return true;
+        }
+        if ftl.contains('*') {
+            let pat = ftl.replace('.', "\\.").replace('*', ".*");
+            if let Ok(re) = regex::Regex::new(&format!("^{}$", pat)) {
+                if re.is_match(&rel_lower) || re.is_match(&abs_lower) { return true; }
+            }
+        }
+    }
+    false
+}
+
+fn pristine_lookup_direct(full_p: &Path, wc_root_hint: &Path) -> Option<(Option<Vec<u8>>, String, i64, bool)> {
+    use rusqlite::{params, Connection, OpenFlags};
+    let start = full_p.parent();
+    let mut cur = start.map(|p| p.to_path_buf()).or_else(|| wc_root_hint.parent().map(|p| p.to_path_buf()));
+    while let Some(d) = cur {
+        let wc_db = d.join(".svn").join("wc.db");
+        if wc_db.is_file() {
+            let real_uri = crate::cache::wc_db_uri(&wc_db);
+            if let Ok(conn) = Connection::open_with_flags(&real_uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
+                conn.busy_timeout(std::time::Duration::from_millis(150)).ok();
+                let rel_local = full_p.strip_prefix(&d).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+                let rel_q = if rel_local == "." { "".to_string() } else { rel_local };
+                let row: rusqlite::Result<(String, String, i64, String)> = conn.query_row(
+                    "SELECT kind, repos_path, revision, COALESCE(checksum, '') FROM NODES WHERE local_relpath=?1 AND op_depth=0 AND presence='normal' LIMIT 1",
+                    params![rel_q],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                );
+                let repo_root: String = conn.query_row("SELECT root FROM REPOSITORY LIMIT 1", [], |r| r.get(0)).unwrap_or_default();
+                if let Ok((kind, repos_path, revision, checksum)) = row {
+                    let url = if repos_path.is_empty() { repo_root.trim_end_matches('/').to_string() } else { format!("{}/{}", repo_root.trim_end_matches('/'), repos_path.trim_start_matches('/')) };
+                    if kind == "dir" {
+                        return Some((None, url, revision, true));
+                    }
+                    let sha1 = checksum.strip_prefix("$sha1$").unwrap_or(&checksum).to_string();
+                    if sha1.len() == 40 {
+                        let pristine = d.join(".svn").join("pristine").join(&sha1[..2]).join(format!("{}.svn-base", sha1));
+                        if let Ok(bytes) = std::fs::read(&pristine) {
+                            return Some((Some(bytes), url, revision, false));
+                        }
+                    }
+                    return Some((None, url, revision, false));
+                } else {
+                    let url = if !repo_root.is_empty() {
+                        format!("{}/{}", repo_root.trim_end_matches('/'), rel_q)
+                    } else { String::new() };
+                    return Some((None, url, -1, full_p.is_dir()));
+                }
+            }
+        }
+        cur = d.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
+fn local_wc_base_and_url(engine: &SvnEngine, full_p: &Path, wc_root: &Path) -> (Option<Vec<u8>>, String, i64, bool) {
+    // Direct, zero-network pristine lookup by walking up from full_p to the nearest .svn/wc.db.
+    if let Some(res) = pristine_lookup_direct(full_p, wc_root) {
+        return res;
+    }
     let _ = engine.wc_index.ensure_loaded(&[]);
     let wcs = engine.wc_index.list_wcs();
     for wc in &wcs {

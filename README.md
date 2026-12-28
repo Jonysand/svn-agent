@@ -153,7 +153,7 @@ args = ["mcp"]
 | 工具名 | 作用 |
 |---|---|
 | `svn_edit` | 零 WC 编辑单个文件（`old_text`/`new_text` 精确替换、`regex`、或 `content` 全文），支持 `expected_rev` 乐观锁与 `dry_run`；传 `review: true` 只生成审阅单 |
-| `svn_commit` | 多操作单次原子提交（`put`/`rm`/`mkdir`/`cp`/`propset`/`propdel`）；传 `review: true` 只生成审阅单 |
+| `svn_commit` | 多操作批量提交（`put`/`rm`/`mkdir`/`cp`/`propset`/`propdel`），**自动适配服务端目录权限（authz）**：同一授权子树内合并为单次原子提交；跨权限隔离子树时自动按可读子树根分组分别原子提交（`split_by_authz: true`），无需手工拆单；传 `review: true` 只生成审阅单 |
 | `svn_merge` | 分支合并（`mode='zero_wc'` 纯内存三方合并，零 checkout；`mode='sparse_wc'` 官方 merge 引擎隔离稀疏 WC）；传 `review: true` 只生成审阅单并自动导出跨会话可用的单文件 HTML。**二进制文件绝不内嵌进 HTML**：审阅页只展示二进制大小变化与精确源版本标记（如 `45.5 MB, r2610535`），合并预演阶段也不下载二进制 body（通过元数据指纹判断冲突）。确认一并提交后，Agent 提交时会按精确源版本拉取字节并校验大小/MD5 后写入；也可用 `binary_file_overrides` 指定本地二进制文件覆盖。对“源修改但目标缺失”不静默新建，以「待选择」卡片默认不勾选展示 |
 | `svn_sparse_wc_resolve` | 将稀疏 WC 中的冲突文件标记为已解决 |
 | `svn_sparse_wc_commit` | 提交稀疏 WC 中的合并结果 |
@@ -164,6 +164,14 @@ args = ["mcp"]
 
 详见 [第 6 节](#6-提交前代码审阅review-sheet)。
 
+#### 权限受限仓库的跨分支提交（服务端 authz 父目录不可读）
+很多仓库只授予账号 `/branches/branch_a`、`<trunk_name>` 等子树的读写权限，而**不授予** `/branches` 目录本身或仓库根 `/` 的读权限（访问父目录报 `E175013`/`E170001`）。
+- **工具层自动处理**：`svn_commit` 和 `svn_review_commit`（含零 WC merge 直接提交）会自动探测每个目标文件所在的可读目录祖先链：
+  - **同一可读子树内**的所有改动仍合并为**一个原子 revision**（即使中间目录名属于不可读分支下的深层子树，只要事务根直接开在该可读子树上，`open_root` 不会访问其父目录）。
+  - **跨权限隔离子树**（例如两个不同分支，且 `/branches` 不可读）自动拆分为**每个授权子树一笔原子提交**，共用同一提交说明并返回 `revisions` 列表与 `split_by_authz: true`。
+  - **预检（`dry_run`）对所有子组分别预演并全部回滚**，任何一组不通过都不会写入任何 revision。
+  - **部分提交安全恢复**：正式提交若前序子组已入库、后续子组因权限/冲突失败，审阅单会**自动把已提交的文件排除**（`included=false`）并回写 HTML，重试同一审阅单只会提交剩余未提交部分，绝不重复提交。
+- **Agent 推荐做法**：跨多分支/多目录需求**只建一张 `kind='ops'` 审阅单**（`ops[].path` 传完整 SVN URL，或相对 `base_url` 的路径），在一份 HTML 里统一审阅全部 diff，用户确认后一次 `svn_review_commit` 即可。不需要为了绕权限而手工拆成多个 `wc_local` 审阅单。如果确实要用 `wc_local` 审阅本地工作副本，传 `include_files` 指定精确文件列表，避免把工作副本里无关的脏文件带进审阅单。
 ---
 
 ## 6. 提交前代码审阅（Review Sheet）
@@ -359,6 +367,7 @@ node tests/browser_ui_check.mjs
 # 3.1 移动端视口/触控 E2E（iPhone 390x844、横屏 844x390、Android 360x740，含手势抽屉、底部跳转条、跨设备指令）
 node tests/mobile_ui_check.mjs
 py -3 tests/e2e_mobile_handoff.py
+py -3 tests/e2e_authz_commit.py
 
 # 4. 单文件 HTML 审阅包跨会话 / Codex 重启提交闭环 + 防重复 + 防篡改测试
 py -3 tests/e2e_review_bundle.py
