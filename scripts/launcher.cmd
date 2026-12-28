@@ -46,7 +46,7 @@ if errorlevel 1 (
 )
 
 set "ACTUAL_HASH="
-for /f "usebackq delims=" %%H in (`powershell.exe -NoProfile -Command "(Get-FileHash -LiteralPath '%ZIP%' -Algorithm SHA256).Hash"`) do set "ACTUAL_HASH=%%H"
+call :get_sha256 "%ZIP%" ACTUAL_HASH
 if /i not "%ACTUAL_HASH%"=="%PKG_SHA256%" (
   >&2 echo [svn-agent] SHA256 mismatch: expected %PKG_SHA256% got %ACTUAL_HASH%
   goto :cleanup_fail
@@ -87,3 +87,14 @@ if "%~1"=="" (
   call "%EXE%" %*
 )
 exit /b %errorlevel%
+
+:get_sha256
+rem Uses native certutil.exe (no PowerShell dependency)
+setlocal EnableDelayedExpansion
+set "HASH_LINE="
+for /f "skip=1 delims=" %%L in ('certutil.exe -hashfile "%~1" SHA256 2^>nul') do (
+  if not defined HASH_LINE set "HASH_LINE=%%L"
+)
+set "HASH_LINE=!HASH_LINE: =!"
+endlocal & set "%~2=%HASH_LINE%"
+goto :eof
