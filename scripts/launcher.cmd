@@ -5,8 +5,8 @@ rem Self-updating stdio launcher for svn-agent.
 rem - Keeps stdout pure for MCP JSON-RPC (all download/log output goes to stderr or NUL).
 rem - Installs into %LOCALAPPDATA%\SvnCliForAgent\bin (override with SVNAGENT_INSTALL_DIR).
 
-set "PKG_VERSION=0.1.0"
-set "PKG_SHA256=BB04A39ACEF5C2536C572555660E11FB0134A54BC78752F6F3912D1927105C24"
+set "PKG_VERSION=0.1.1"
+set "PKG_SHA256=3FB03C833B349EFE756B36219961538814FBB7655B05D77F5EA466D77B6589EB"
 set "PKG_URL=https://github.com/Jonysand/svn-agent/releases/download/v%PKG_VERSION%/svn-agent-%PKG_VERSION%-windows-x64.zip"
 
 if "%SVNAGENT_INSTALL_DIR%"=="" (

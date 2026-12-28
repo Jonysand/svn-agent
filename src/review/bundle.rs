@@ -176,6 +176,38 @@ pub fn compute_content_sha256(meta: &Value) -> String {
     sha256_hex(content_digest_input(meta).as_bytes())
 }
 
+/// Compute the exact same `content_sha256` as an exported HTML bundle for a local store review.
+/// Store `review.json` omits `hunks` (rebuilt from blobs at export time), so we hydrate them identically here.
+pub fn content_sha256_for_store_meta(store: &ReviewStore, meta: &Value) -> String {
+    compute_content_sha256(&hydrate_meta_hunks(store, meta))
+}
+
+pub fn hydrate_meta_hunks(store: &ReviewStore, meta: &Value) -> Value {
+    let id = meta.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let mut enriched = meta.clone();
+    if let Some(files) = enriched.get_mut("files").and_then(|v| v.as_array_mut()) {
+        for f in files.iter_mut() {
+            let is_bin = f.get("binary").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_bin {
+                f["hunks"] = json!([]);
+            } else {
+                let ok = f.get("old_blob").and_then(|v| v.as_str()).unwrap_or("");
+                let nk = f.get("new_blob").and_then(|v| v.as_str()).unwrap_or("");
+                let ob = if ok.is_empty() { Vec::new() } else { store.load_blob(id, ok).unwrap_or_default() };
+                let nb = if nk.is_empty() { Vec::new() } else { store.load_blob(id, nk).unwrap_or_default() };
+                let rel = f.get("path").and_then(|v| v.as_str()).unwrap_or("file");
+                let ch = f.get("change").and_then(|v| v.as_str()).unwrap_or("modified");
+                let la = if ch == "added" { format!("a/{} (nonexistent)", rel) } else { format!("a/{}", rel) };
+                let lb = if ch == "deleted" { format!("b/{} (deleted)", rel) } else { format!("b/{}", rel) };
+                let dt = crate::ffi::diff_strings(&ob, &nb, &la, &lb).unwrap_or_default();
+                let (hunks, _, _) = crate::review::diff::build_diff_model(&dt);
+                f["hunks"] = json!(hunks);
+            }
+        }
+    }
+    enriched
+}
+
 pub fn commit_digest_input(meta: &Value) -> String {
     // Commits are bound to content digest + exact message + exact ordered list of included file IDs.
     let mut included_ids: Vec<String> = Vec::new();

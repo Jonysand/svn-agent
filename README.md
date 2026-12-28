@@ -178,6 +178,11 @@ args = ["mcp"]
 2. **确认后把 HTML 路径交给 Agent**，说一句话：
    > 「提交这个审阅 HTML 文件：`D:\...\svn-review-commit-rv-xxx.html`」
 
+#### 手机端审阅 → 电脑端提交（跨设备接力）
+- 把生成的 `.html` 发到手机（微信文件传输助手 / 邮件 / 网盘等），用手机浏览器打开即可离线审阅（自动切换为**行内 Diff + 自动换行**，底部悬浮「↑ 上一处 / 下一处 ↓」跳转条，侧滑关闭文件抽屉）。
+- 审阅确认后点击顶部「**复制指令给 Agent**」：在手机上会自动复制 **`review_id` + `content_sha256`**（而不是手机沙箱路径）+ 文件清单 + 提交说明。
+- 把这段指令粘贴回电脑上的任意 Codex 会话发送即可：Agent 会按 `review_id` 在本机定位原审阅单，校验 `expected_content_sha256` 与手机上审阅的内容完全一致后执行提交（提交说明、`included_files` 均支持透传）。指令里也附带了可直接执行的 CLI（`--expect-sha256` 参数）。
+
 Agent 调用 `svn_review_commit`（传 `review_file`），或直接运行 CLI：
 ```bash
 # 查看 HTML 里有什么变更（从原始字节重算 diff）
@@ -222,6 +227,9 @@ svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve
 - **字体与字号自定义**：默认字号 **14px**（支持 `11–24px` 步进、滑块、数字输入与常用尺寸预设）；默认字体 **Windows 为微软雅黑（Microsoft YaHei）**、**macOS 为 SF Mono**；内置 Consolas / Cascadia / JetBrains Mono / Fira Code / Menlo 等预设，并支持输入任意本机字体名实时预览，配置持久化在 `localStorage`。
 - **「上一处 diff / 下一处 diff」快速跳转**：工具栏常驻按钮与位置计数，按连续变更块分组跨 hunk、跨文件跳转并循环；每个文件头也有「N 处 diff」直达按钮；快捷键 `n` / `p`（或 `Alt+↓` / `Alt+↑`、`Ctrl+]` / `Ctrl+[`）。
 - **面板显隐与过滤**：左侧文件列表可隐藏/展开（窄屏自动抽屉化）、支持文件名搜索与「全部 / 冲突」过滤、全部折叠/展开、右侧详情面板按需开关、字符级高亮与键盘快捷键（`j`/`k` 切文件、`s` 切视图、`t` 字体面板、`/` 聚焦搜索、`Esc` 关闭弹层）。
+- **移动端阅览优化**：支持 `viewport-fit=cover` 刘海/底部安全区与 `100dvh` 动态视口高度；触屏手机首次打开默认**行内 Diff + 自动换行**、抽屉收起首屏直接看 diff；行号列紧凑（32px）且 sticky 不重叠；底部常驻悬浮「上一处 / 计数 / 下一处」胶囊条，手动滚动时计数与当前变更框自动跟随；文件抽屉支持侧滑关闭、点文件自动收起；字体设置面板为底部抽屉样式；搜索框/自定义字体输入框字号 ≥16px（防止 iOS Safari 聚焦自动放大）；横屏自动切换紧凑顶栏；手机上复制指令自动改为 `review_id` + `expected_content_sha256` 跨设备接力模式。
+
+![移动端竖屏审阅效果](docs/review_mobile.png)
 
 ### 6.3 安全机制
 1. **授权确认门禁**：Agent 调 `svn_review_commit` 需传 `approve_first=true`（代表用户已在对话中明确要求提交）。
@@ -347,6 +355,10 @@ py -3 tests/e2e_compare_review.py
 
 # 3. 真实浏览器无头点击回归 + 截图（需要本机安装 Edge 或 Chrome，Node.js 18+）
 node tests/browser_ui_check.mjs
+
+# 3.1 移动端视口/触控 E2E（iPhone 390x844、横屏 844x390、Android 360x740，含手势抽屉、底部跳转条、跨设备指令）
+node tests/mobile_ui_check.mjs
+py -3 tests/e2e_mobile_handoff.py
 
 # 4. 单文件 HTML 审阅包跨会话 / Codex 重启提交闭环 + 防重复 + 防篡改测试
 py -3 tests/e2e_review_bundle.py

@@ -61,6 +61,7 @@
 - 核心模块：`src/engine.rs`（会话池/RA/提交）、`src/merge.rs`（合并）、`src/search.rs`（检索）、`src/review/`（审阅包导出与校验、diff 解析、提交与本地存储、内嵌 HTML 前端）。
 - 前端内嵌在 `src/review/ui.html`；`build.rs` 会在有 `node` 时自动执行 `node --check` 校验其 JS 语法。
 - 审阅包前端纯 diff 逻辑位于独立的 `src/review/bundle_ui.js`（`review::ui_html()` 在运行时替换 `// __BUNDLE_UI_JS_PLACEHOLDER__` 并转义 `</script` 为 `<\/script`），保持独立 `.js` 文件方便 `node --check` 且避免多层字符串转义出错。
+- 移动端与跨设备约定：`store.get_meta()` 不含 `hunks`（只在导出 HTML 时重建），因此按 `review_id` 校验 `expected_content_sha256` 或计算跨渠道防重 `commit_sha256` 时**必须**使用 `bundle::content_sha256_for_store_meta` / `bundle::hydrate_meta_hunks`，保证与 HTML 内嵌哈希一致。行号列宽由 CSS 变量 `--gut-w`/`--sign-w` 与 `.gut-col`/`.sign-col` 统一驱动，修改断点时保持 `gut-sticky` 偏移与 `computeDiffTableMetrics` 一致。
 
 ## 修改后自检
 - `py -3 build.py`（零警告编译）
@@ -72,4 +73,6 @@
 - `py -3 tests/e2e_review_bundle.py`
 - `node tests/offline_bundle_browser_check.mjs`
 - `node tests/panel_toggles_and_compact_ui.mjs`
+- `node tests/mobile_ui_check.mjs`（移动端 iPhone/Android 视口、安全区、底部跳转条、抽屉手势、字体面板）
+- `py -3 tests/e2e_mobile_handoff.py`（手机 HTML 复制 `review_id` + `expected_content_sha256` 跨设备提交闭环）
 - `py -3 tests/verify_remote_https_abort_and_mcp.py`（默认仅测 MCP stdio 协议；设 `SVNAGENT_TEST_REMOTE_URL` 后追加远端 dry-run 验证）

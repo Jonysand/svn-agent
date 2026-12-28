@@ -375,6 +375,9 @@ enum ReviewAction {
         /// Omit diffs and only show summary
         #[arg(long, default_value = "false")]
         brief: bool,
+        /// Verify review content_sha256 matches what was reviewed on screen
+        #[arg(long = "expect-sha256")]
+        expect_sha256: Option<String>,
     },
     /// Open the self-contained diff HTML for a review (file://); omit id/file to list pending reviews on stdout
     Open {
@@ -391,6 +394,10 @@ enum ReviewAction {
         file: Option<String>,
         #[arg(long)]
         message: Option<String>,
+        #[arg(long = "expect-sha256")]
+        expect_sha256: Option<String>,
+        #[arg(long)]
+        files: Option<String>,
     },
     /// Export a self-contained single-file HTML review bundle
     Export {
@@ -418,6 +425,9 @@ enum ReviewAction {
         allow_placeholder_message: bool,
         #[arg(long, default_value = "false")]
         force_recommit: bool,
+        /// Expected content_sha256 from a reviewed HTML page
+        #[arg(long = "expect-sha256")]
+        expect_sha256: Option<String>,
     },
     /// Check or stop legacy standalone review HTTP servers from older versions (no server can be started)
     Server {
@@ -776,10 +786,11 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 Ok(("review_create", v))
             }
             ReviewAction::List { limit, state } => Ok(("review_list", json!({"limit": limit, "state": state}))),
-            ReviewAction::Show { id, file, brief } => {
+            ReviewAction::Show { id, file, brief, expect_sha256 } => {
                 let mut v = json!({"with_diff": !brief});
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
+                if let Some(s) = expect_sha256 { v["expected_content_sha256"] = json!(s); }
                 Ok(("review_get", v))
             }
             ReviewAction::Open { id, file } => {
@@ -788,10 +799,14 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(f) = file { v["review_file"] = json!(f); }
                 Ok(("review_open", v))
             }
-            ReviewAction::DryRun { id, file, message } => {
+            ReviewAction::DryRun { id, file, message, expect_sha256, files } => {
                 let mut v = json!({"message": message});
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
+                if let Some(s) = expect_sha256 { v["expected_content_sha256"] = json!(s); }
+                if let Some(fl) = files {
+                    v["included_files"] = json!(fl.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
+                }
                 Ok(("review_dry_run", v))
             }
             ReviewAction::Export { id, file, out } => {
@@ -801,10 +816,11 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(o) = out { v["out"] = json!(o); }
                 Ok(("review_export", v))
             }
-            ReviewAction::Commit { id, file, message, files, approve_first, allow_placeholder_message, force_recommit } => {
+            ReviewAction::Commit { id, file, message, files, approve_first, allow_placeholder_message, force_recommit, expect_sha256 } => {
                 let mut v = json!({"approve_first": approve_first, "allow_placeholder_message": allow_placeholder_message, "force_recommit": force_recommit});
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
+                if let Some(s) = expect_sha256 { v["expected_content_sha256"] = json!(s); }
                 if let Some(m) = message { v["message"] = json!(m); }
                 if let Some(fl) = files {
                     v["included_files"] = json!(fl.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());

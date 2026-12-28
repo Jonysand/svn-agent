@@ -2,7 +2,9 @@
 <html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f3f5f9" id="metaThemeColor">
+<meta name="color-scheme" content="light dark">
 <title>SVN 代码审阅 · svn-agent</title>
 <style>
 :root {
@@ -38,19 +40,22 @@
   --shadow-pop: 0 20px 50px rgba(0,0,0,0.55), 0 6px 18px rgba(0,0,0,0.35);
 }
 * { box-sizing: border-box; }
-html { font-size: var(--font-size); }
-html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: var(--font-family); font-size: 1rem; line-height: 1.5; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+html { font-size: 14px; }
+html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: var(--bg); color: var(--fg); font-family: var(--font-ui); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; -webkit-text-size-adjust: 100%; }
+body { font-size: 14px; }
+button, input, select, textarea { touch-action: manipulation; -webkit-tap-highlight-color: rgba(37, 99, 235, 0.12); }
 button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 kbd { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; padding: 0 4px; height: 18px; border-radius: 4px; border: 1px solid var(--border); border-bottom-width: 2px; background: var(--panel2); color: var(--muted); font-family: var(--font-family); font-size: 0.72rem; font-weight: 600; line-height: 1; }
 
 /* ---------- Top bar ---------- */
-.topbar { position: sticky; top: 0; z-index: 50; display: flex; align-items: center; gap: 10px; height: 58px; padding: 0 18px; background: var(--glass); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border-bottom: 1px solid var(--border); }
-.brand { font-weight: 700; font-size: 1.02rem; letter-spacing: 0.01em; white-space: nowrap; display: flex; align-items: center; gap: 9px; color: var(--fg); }
+.topbar { position: relative; z-index: 50; display: flex; align-items: center; gap: 10px; height: var(--topbar-safe-h, 58px); flex-shrink: 0; padding: env(safe-area-inset-top, 0px) max(18px, env(safe-area-inset-right, 0px)) 0 max(18px, env(safe-area-inset-left, 0px)); background: var(--glass); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border-bottom: 1px solid var(--border); }
+.brand { font-weight: 700; font-size: 1.02rem; letter-spacing: 0.01em; white-space: nowrap; display: flex; align-items: center; gap: 9px; color: var(--fg); flex-shrink: 0; }
+.brand-name { white-space: nowrap; }
 .brand-mark { width: 26px; height: 26px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; background: linear-gradient(135deg, #3b82f6, #2563eb); color: #fff; box-shadow: 0 3px 8px rgba(37,99,235,0.28); flex-shrink: 0; }
 .brand-sub { font-size: 0.72rem; font-weight: 600; color: var(--muted); background: var(--panel2); border: 1px solid var(--border-light); border-radius: 5px; padding: 1px 6px; letter-spacing: 0.04em; }
-.top-title { font-weight: 600; font-size: 0.95rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 34vw; color: var(--fg); }
+.top-title { font-weight: 600; font-size: 0.95rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 34vw; color: var(--fg); flex-shrink: 1; min-width: 0; }
 .spacer { flex: 1; }
 
 /* ---------- Badges & buttons ---------- */
@@ -87,7 +92,8 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .seg button.active { background: var(--panel); color: var(--accent); font-weight: 600; box-shadow: 0 1px 3px rgba(15,23,42,0.1); }
 
 /* ---------- Layout & sidebars (flex-based so show/hide is immediate & exact at any width) ---------- */
-.layout { display: flex; align-items: stretch; width: 100%; height: calc(100vh - 58px); position: relative; }
+body { --gut-w: 52px; --sign-w: 22px; --topbar-h: 58px; --topbar-safe-h: calc(var(--topbar-h, 58px) + env(safe-area-inset-top, 0px)); display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+.layout { display: flex; align-items: stretch; width: 100%; min-height: 0; flex: 1 1 auto; height: auto; position: relative; }
 .layout.list-mode { display: block; }
 .sidebar-left { width: 272px; flex: 0 0 272px; }
 .sidebar-right { width: 312px; flex: 0 0 312px; }
@@ -96,8 +102,11 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .main { flex: 1 1 auto; min-width: 0; overflow-y: auto; overflow-x: hidden; padding: 0 20px 96px; scroll-behavior: smooth; position: relative; }
 .layout.list-mode .sidebar-left, .layout.list-mode .sidebar-right { display: none !important; }
 .btn.is-on { background: var(--accent-bg); color: var(--accent); border-color: var(--accent-border); font-weight: 600; }
-.drawer-backdrop { display: none; position: fixed; inset: 58px 0 0 0; background: rgba(15,23,42,0.32); z-index: 48; }
+.drawer-backdrop { display: none; position: fixed; top: var(--topbar-safe-h, 58px); right: 0; bottom: 0; left: 0; background: rgba(15,23,42,0.32); z-index: 48; }
 .drawer-backdrop.show { display: block; }
+.drawer-close { display: none; }
+.diff-nav-floating { display: none; }
+.diff-nav-floating.nav-empty { display: none !important; }
 
 /* Diff-only bundle (pure read & handoff to Agent): clean toolbar & compact context strip */
 .bundle-mode #lblOnlyUnreviewed, .bundle-mode .filter-pills .btn[data-f="unreviewed"],
@@ -116,6 +125,7 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .sidebar-right { background: var(--panel); border-left: 1px solid var(--border); overflow-y: auto; padding: 16px 15px 28px; }
 .main { overflow-y: auto; overflow-x: hidden; padding: 0 20px 96px; scroll-behavior: smooth; position: relative; }
 .side-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; font-weight: 700; font-size: 0.88rem; color: var(--fg); }
+.side-head > span:first-child { flex: 1; }
 .side-head .count-pill { font-size: 0.76rem; font-weight: 600; color: var(--accent); background: var(--accent-bg); padding: 0 7px; border-radius: 999px; margin-left: 4px; }
 .side-sticky { position: sticky; top: -12px; z-index: 8; background: var(--panel); padding: 10px 0 8px; margin-top: -10px; border-bottom: 1px solid var(--border-light); margin-bottom: 8px; }
 .search { width: 100%; padding: 6px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); font-size: 0.86rem; margin-bottom: 8px; outline: none; transition: border-color .14s, box-shadow .14s, background .14s; }
@@ -179,13 +189,13 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .hunk-sep { background: transparent; height: auto; min-height: 0 !important; border: 0; padding: 0; overflow: visible; margin: 0; }
 .hunk-sep + .diff-row { border-top: 1px solid var(--border-light); }
 .diff-row:not(.diff-start) { box-shadow: none; }
-.hunk-hdr { position: sticky; left: 0; width: 960px; box-sizing: border-box; background: var(--hunk-bg); color: var(--hunk-fg); font-family: var(--font-family); font-size: calc(var(--font-size) * 0.86); padding: 4px 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-variant-numeric: tabular-nums; font-weight: 600; letter-spacing: 0.01em; }
+.hunk-hdr { position: sticky; left: 0; width: 960px; box-sizing: border-box; background: var(--hunk-bg); color: var(--hunk-fg); font-family: var(--font-ui); font-size: calc(var(--font-size) * 0.86); padding: 4px 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-variant-numeric: tabular-nums; font-weight: 600; letter-spacing: 0.01em; }
 .hunk-hdr .hunk-label { opacity: 0.78; font-weight: 400; font-size: calc(var(--font-size) * 0.82); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.diff-wrap { overflow-x: auto; overflow-y: hidden; position: relative; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }
+.diff-wrap { overflow-x: auto; overflow-y: hidden; position: relative; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; touch-action: pan-x pan-y; }
 .diff-wrap:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent-border); }
 .wrap-on .diff-wrap { overflow-x: hidden; }
 .diff-wrap.is-scrollable-x:not(:hover) { scrollbar-color: rgba(128,138,155,0.42) var(--panel2); }
-.diff-table { font-family: var(--font-family); font-size: var(--font-size); line-height: 1.62; font-variant-ligatures: none; font-variant-numeric: tabular-nums; width: 100%; display: flex; flex-direction: column; }
+.diff-table { font-family: var(--font-family); font-size: var(--font-size); line-height: 1.62; font-variant-ligatures: none; font-variant-numeric: tabular-nums; tab-size: 4; width: 100%; display: flex; flex-direction: column; }
 .drow { display: flex; align-items: stretch; flex: none; min-height: calc(var(--font-size) * 1.62); width: 100%; }
 .drow.hunk-sep { min-height: 0; display: block; }
 .dcell { flex: none; padding: 0 10px; white-space: pre; overflow: hidden; box-sizing: border-box; position: relative; min-width: 0; }
@@ -193,13 +203,15 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .wrap-on .dcell.code-flex { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; flex: 1 1 0 !important; width: 0 !important; }
 .wrap-on .dcell.code-flex-1 { flex: 1 1 0 !important; width: 0 !important; }
 .wrap-on .dcell.code-flex-2 { flex: 1.0001 1 0 !important; width: 0 !important; }
-.gut { color: var(--muted); text-align: right; user-select: none; background: var(--gut-bg); border-right: 1px solid var(--border-light); font-size: calc(var(--font-size) * 0.88); padding: 0 7px !important; }
+.gut { color: var(--muted); text-align: right; user-select: none; -webkit-user-select: none; background: var(--gut-bg); border-right: 1px solid var(--border-light); font-size: calc(var(--font-size) * 0.88); padding: 0 7px !important; }
+.gut-col, .gut-col-1, .gut-col-2 { width: var(--gut-w, 52px) !important; flex: 0 0 var(--gut-w, 52px) !important; }
+.sign-col { width: var(--sign-w, 22px) !important; flex: 0 0 var(--sign-w, 22px) !important; }
 .gut-sticky { position: sticky; z-index: 5; background: var(--gut-bg); }
 .gut-sticky-1 { left: 0; }
-.gut-sticky-2 { left: 52px; }
-.sign-sticky { position: sticky; left: 104px; z-index: 4; box-shadow: 3px 0 6px rgba(15,23,42,0.06); border-right: 1px solid var(--border-light); }
+.gut-sticky-2 { left: var(--gut-w); }
+.sign-sticky { position: sticky; left: calc(var(--gut-w) * 2); z-index: 4; box-shadow: 3px 0 6px rgba(15,23,42,0.06); border-right: 1px solid var(--border-light); }
 .split-gut-sticky { position: sticky; left: 0; z-index: 4; }
-.split-sign-sticky { position: sticky; left: 52px; z-index: 4; box-shadow: 3px 0 6px rgba(15,23,42,0.06); }
+.split-sign-sticky { position: sticky; left: var(--gut-w); z-index: 4; box-shadow: 3px 0 6px rgba(15,23,42,0.06); }
 .split-panes { display: flex; align-items: stretch; width: 100%; }
 .split-pane { flex: 1 1 50%; width: 50%; min-width: 0; }
 .split-pane.pane-a { border-right: 1px solid var(--border); }
@@ -217,7 +229,7 @@ kbd { display: inline-flex; align-items: center; justify-content: center; min-wi
 .gut:hover { opacity: 1; }
 .gut:hover .add-comment-btn { display: inline-flex; }
 .add-comment-btn { display: none; position: absolute; left: 3px; top: 3px; background: var(--accent); color: #fff; border: 0; border-radius: 4px; font-size: 12px; font-weight: 700; width: 16px; height: 17px; align-items: center; justify-content: center; line-height: 1; padding: 0; box-shadow: 0 1px 3px rgba(37,99,235,0.35); z-index: 2; }
-.sign { text-align: center; user-select: none; padding: 0 !important; color: var(--muted); font-weight: 600; background: var(--gut-bg); }
+.sign { text-align: center; user-select: none; -webkit-user-select: none; padding: 0 !important; color: var(--muted); font-weight: 600; background: var(--gut-bg); }
 .ln-del { background: var(--red-bg); }
 .ln-add { background: var(--green-bg); }
 .sign-del { background: var(--red-bg) !important; color: var(--red); }
@@ -347,16 +359,160 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
 }
 @media (max-width: 980px) {
   /* Narrow screens: sidebars become overlay drawers so toggle buttons ALWAYS work. */
+  body { --gut-w: 36px; --sign-w: 20px; }
+  .btn.has-short-label { font-size: 0 !important; }
+  .btn.has-short-label::after { content: attr(data-short); font-size: 0.86rem; line-height: 1.2; }
   .sidebar-left, .sidebar-right {
-    position: fixed; top: 58px; bottom: 0; z-index: 52;
+    position: fixed; top: var(--topbar-safe-h, 58px); bottom: 0; z-index: 52;
     width: min(320px, 86vw); flex: 0 0 auto; box-shadow: var(--shadow-pop);
+    padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+    overscroll-behavior: contain;
   }
-  .sidebar-left { left: 0; border-right: 1px solid var(--border); }
-  .sidebar-right { right: 0; border-left: 1px solid var(--border); }
+  .sidebar-left { left: 0; border-right: 1px solid var(--border); padding-left: max(10px, env(safe-area-inset-left, 0px)); }
+  .sidebar-right { right: 0; border-left: 1px solid var(--border); padding-right: max(15px, env(safe-area-inset-right, 0px)); }
   .layout:not(.hide-left) .sidebar-left { display: block !important; }
   .layout:not(.hide-right) .sidebar-right { display: block !important; }
   .layout.hide-left .sidebar-left, .layout.hide-right .sidebar-right, .layout.list-mode .sidebar-left, .layout.list-mode .sidebar-right { display: none !important; }
   .top-title { max-width: 30vw; }
+
+  /* Drawer compact gutters & line numbers */
+  .gut { padding: 0 4px !important; font-size: calc(var(--font-size) * 0.82); }
+  .sign { font-size: calc(var(--font-size) * 0.88); }
+  .dcell { padding: 0 8px; }
+  .wrap-on .dcell.code-flex { word-break: normal; overflow-wrap: anywhere; }
+
+  /* Topbar: compact touch-friendly controls */
+  .topbar { gap: 6px; padding-left: max(10px, env(safe-area-inset-left, 0px)); padding-right: max(10px, env(safe-area-inset-right, 0px)); }
+  .brand { gap: 6px; }
+  .brand-name, .brand-sub { display: none; }
+  .top-title { display: none; }
+  #topStats { min-width: 0; }
+  .topbar .btn { min-height: 38px; padding: 5px 10px; font-size: 0.85rem; }
+  .topbar .btn-icon { min-width: 38px; }
+
+  /* Main area & context strip */
+  .main { padding: 0 10px calc(96px + env(safe-area-inset-bottom, 0px)); -webkit-overflow-scrolling: touch; }
+  .toolbar { margin: 0 -10px 10px; padding: 8px 10px; gap: 6px; }
+  .toolbar-row { gap: 6px; }
+  .toolbar .seg button { padding: 5px 10px; font-size: 0.82rem; min-height: 32px; }
+  .toolbar label.chk { min-height: 32px; padding: 3px 5px; font-size: 0.8rem; }
+  .toolbar label.chk input[type=checkbox] { width: 16px; height: 16px; }
+  .toolbar .diff-nav { display: none; }
+  #btnExpandAll { margin-left: auto; }
+
+  .bundle-context-bar { margin: 8px 0 0; border-radius: 9px; }
+  .bundle-context-main { padding: 8px 10px; gap: 8px; }
+  .bundle-url { font-size: 0.78rem; line-height: 1.45; flex: 1 1 100%; max-height: 3.6em; overflow-y: auto; }
+  .bundle-context-main .spacer { display: none; }
+  .bundle-actions-bar { display: grid; grid-template-columns: 1fr 1fr; width: 100%; gap: 6px; }
+  .bundle-actions-bar .btn { width: 100%; min-height: 38px; padding: 6px 8px; font-size: 0.8rem; white-space: normal; text-align: center; line-height: 1.3; }
+  .bundle-actions-bar .btn.has-short-label::after { font-size: 0.82rem; }
+  .bundle-actions-bar #btnBundleCopyPrompt { grid-column: 1 / -1; }
+
+  /* File cards */
+  .file-card { border-radius: 8px; margin-bottom: 12px; scroll-margin-top: 110px; }
+  .fc-head { padding: 8px; gap: 6px 8px; }
+  .fc-collapse-btn { width: 30px !important; height: 30px !important; flex-shrink: 0; }
+  .fc-path-wrap { flex: 1 1 calc(100% - 110px) !important; min-width: 0; }
+  .fc-path { font-size: 0.88rem; word-break: break-word; overflow-wrap: anywhere; }
+  .fc-head .diff-chip { margin-left: 0; }
+  .fc-head .tag { flex-shrink: 0; }
+  .h-scroll-hint { padding: 2px 7px !important; font-size: 0.72rem !important; }
+  .props-box { padding: 8px; }
+  .conflict-banner { padding: 8px 10px; font-size: 0.82rem; }
+
+  /* Floating bottom diff navigation bar */
+  .diff-nav-floating {
+    display: flex; align-items: center; gap: 6px;
+    position: fixed;
+    left: 50%; transform: translateX(-50%);
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    z-index: 60;
+    max-width: calc(100vw - 24px);
+    padding: 5px;
+    border-radius: 999px;
+    background: var(--glass);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-pop);
+  }
+  .diff-nav-floating button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    height: 38px; min-width: 76px; padding: 0 14px;
+    border: 0; border-radius: 999px;
+    background: var(--accent-bg); color: var(--accent);
+    font-size: 0.88rem; font-weight: 600; white-space: nowrap;
+    touch-action: manipulation;
+  }
+  .diff-nav-floating button:active:not(:disabled) { filter: brightness(0.92); transform: scale(0.97); }
+  .diff-nav-floating button:disabled { opacity: 0.42; }
+  .diff-nav-floating .fn-count { min-width: 58px; padding: 0 8px; text-align: center; font-size: 0.82rem; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--fg-soft); user-select: none; }
+  .diff-nav-floating .fn-count.none { color: var(--muted); font-weight: 500; }
+
+  /* Left drawer file items & close button */
+  .drawer-close { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border-radius: 7px; border: 1px solid var(--border); background: var(--panel2); color: var(--fg-soft); font-size: 0.9rem; flex-shrink: 0; }
+  .file-item { padding: 10px 8px; }
+  .fi-name { font-size: 0.9rem; }
+  .filter-pills .btn-sm { min-height: 32px; padding: 4px 12px; font-size: 0.82rem; }
+  .search { min-height: 38px; font-size: 16px; }
+
+  /* Font popover as safe-area-aware bottom sheet */
+  .font-popover {
+    left: 8px; right: 8px; top: auto;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    width: auto; max-width: none; max-height: calc(100dvh - var(--topbar-safe-h, 58px) - 16px);
+    padding: 14px; padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px) * 0.5);
+    border-radius: 14px;
+  }
+  .fp-stepper button { width: 42px; height: 40px; font-size: 1.15rem; }
+  .fp-stepper input { width: 50px; height: 40px; font-size: 16px; }
+  .fp-chips button { min-height: 34px; padding: 4px 12px; font-size: 0.82rem; }
+  .font-opt { min-height: 44px; padding: 8px 11px; }
+  .font-custom-row input { font-size: 16px; min-height: 38px; }
+  .font-custom-row .btn { min-height: 38px; }
+
+  /* Modal dialog touch layout */
+  .modal-mask { padding: 12px; align-items: flex-end; }
+  .modal { width: 100%; max-width: 100%; max-height: calc(100dvh - var(--topbar-safe-h, 58px) - 20px); padding: 16px; border-radius: 14px; }
+  .modal textarea.mono { font-size: 16px !important; height: 44dvh !important; }
+  .toast-wrap { top: auto; bottom: calc(68px + env(safe-area-inset-bottom, 0px)); left: 12px; right: 12px; max-width: none; align-items: center; }
+  .toast { font-size: 0.84rem; padding: 8px 12px; max-width: 100%; }
+
+  /* Touch devices: wider, easier-to-grab horizontal scrollbar */
+  .diff-wrap::-webkit-scrollbar { height: 12px; width: 10px; }
+}
+
+/* Phones (portrait <= 640px) */
+@media (max-width: 640px) {
+  body { --gut-w: 32px; --sign-w: 18px; --topbar-h: 50px; }
+  #lblSyncHScroll { display: none !important; }
+  .stats-pill { padding: 2px 6px; gap: 4px; }
+  .stat-add, .stat-del { font-size: 0.8rem; }
+  .topbar .btn { padding: 5px 8px; }
+  #btnFontLabel { display: none; }
+  .toolbar .seg button { padding: 5px 8px; }
+  .toolbar label.chk { padding: 3px 3px; font-size: 0.78rem; }
+  .hunk-hdr { padding: 3px 8px; font-size: calc(var(--font-size) * 0.8); }
+  .dcell { padding: 0 6px; }
+  .fc-head { flex-wrap: wrap; }
+  .fc-head .diff-chip { order: 5; }
+  .h-scroll-hint { order: 6; }
+}
+
+/* Compact landscape phones (width <= 980px and height <= 520px) */
+@media (max-width: 980px) and (max-height: 520px) {
+  body { --topbar-h: 44px; }
+  .topbar { padding-top: 0; }
+  .topbar .btn { min-height: 32px; padding: 3px 8px; }
+  .bundle-context-main { flex-wrap: nowrap; padding: 6px 10px; }
+  .bundle-url { flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-height: none; }
+  .bundle-actions-bar { display: flex; flex: 0 0 auto; width: auto; }
+  .bundle-actions-bar .btn { min-height: 32px; padding: 3px 8px; }
+  .bundle-actions-bar #btnBundleCopyPrompt { grid-column: auto; }
+  .toolbar { padding: 4px 10px; }
+  .toolbar .seg button, .toolbar label.chk { min-height: 28px; }
+  .diff-nav-floating button { height: 32px; min-width: 64px; }
+  .font-popover { max-height: calc(100dvh - 10px); bottom: 5px; }
 }
 </style>
 </head>
@@ -366,12 +522,12 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
     <span class="brand-mark" aria-hidden="true">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M8 21H3v-5"/><path d="M21 3l-7.5 7.5"/><path d="M3 21l7.5-7.5"/></svg>
     </span>
-    <span>SVN 代码审阅</span>
+    <span class="brand-name">SVN 代码审阅</span>
     <span class="brand-sub">ZERO-CO</span>
   </div>
   <button class="btn btn-sm" id="btnToggleLeft" title="显示/隐藏文件列表">
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h16"/></svg>
-    文件
+    <span id="btnToggleLeftLabel">文件</span>
   </button>
   <div class="top-title" id="topTitle">加载中…</div>
   <span id="topStats"></span>
@@ -429,6 +585,7 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
     <div class="side-sticky">
       <div class="side-head">
         <span>变更文件<span class="count-pill" id="fileCnt">0</span></span>
+        <button type="button" class="drawer-close" id="btnCloseLeftDrawer" aria-label="关闭文件列表" title="关闭文件列表">✕</button>
       </div>
       <input class="search" id="fileSearch" placeholder="过滤文件名… ( / )">
       <div class="filter-pills">
@@ -468,6 +625,11 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
   </main>
   <aside class="sidebar-right" id="sideRight"></aside>
 </div>
+<div class="diff-nav-floating" id="diffNavFloating" role="group" aria-label="Diff 快速跳转">
+  <button type="button" id="btnPrevDiffFloat" aria-label="上一处 diff">↑ 上一处</button>
+  <span class="fn-count none" id="diffNavCounterFloat">0 / 0</span>
+  <button type="button" id="btnNextDiffFloat" aria-label="下一处 diff">下一处 ↓</button>
+</div>
 <div class="toast-wrap" id="toastWrap"></div>
 <div class="modal-mask" id="modalMask"><div class="modal" id="modalBody"></div></div>
 <script>
@@ -490,7 +652,8 @@ function esc(s) {
 const FONT_PREFS_KEY = 'svnAgentFontPrefsV1';
 const FONT_MIN = 11, FONT_MAX = 24, FONT_DEFAULT_SIZE = 14;
 const isMacPlatform = () => /mac/i.test((navigator.platform || '') + ' ' + (navigator.userAgent || ''));
-function defaultFontPresetId() { return isMacPlatform() ? 'sfmono' : 'yahei'; }
+const isTouchMobileDevice = () => /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '') || (/mac/i.test(navigator.platform || '') && navigator.maxTouchPoints > 1);
+function defaultFontPresetId() { return isTouchMobileDevice() ? 'system-mono' : (isMacPlatform() ? 'sfmono' : 'yahei'); }
 
 const FONT_PRESETS = [
   { id: 'yahei', name: '微软雅黑 (Microsoft YaHei)', desc: 'Windows 默认 · 中文清晰易读', stack: '"Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif' },
@@ -500,7 +663,7 @@ const FONT_PRESETS = [
   { id: 'jetbrains', name: 'JetBrains Mono', desc: '现代开发者字体（需本机已安装）', stack: '"JetBrains Mono", "Cascadia Code", "Microsoft YaHei", monospace' },
   { id: 'fira', name: 'Fira Code', desc: '连字编程字体（需本机已安装）', stack: '"Fira Code", Consolas, "Microsoft YaHei", monospace' },
   { id: 'menlo', name: 'Menlo', desc: 'macOS 经典等宽', stack: 'Menlo, Monaco, "PingFang SC", "Microsoft YaHei", monospace' },
-  { id: 'system-mono', name: '系统等宽 (ui-monospace)', desc: '跟随系统首选等宽字体', stack: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Microsoft YaHei", monospace' },
+  { id: 'system-mono', name: '系统等宽 (ui-monospace)', desc: 'iOS/Android 默认 · 跟随系统原生等宽字体', stack: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Microsoft YaHei", monospace' },
 ];
 
 const fontPrefs = { size: FONT_DEFAULT_SIZE, preset: defaultFontPresetId(), custom: '' };
@@ -547,8 +710,6 @@ function applyFontPrefs(save=true, syncInputValue=true) {
   const root = document.documentElement;
   root.style.setProperty('--font-size', fontPrefs.size + 'px');
   root.style.setProperty('--font-family', currentFontStack());
-  root.style.fontSize = fontPrefs.size + 'px';
-  root.style.fontFamily = currentFontStack();
   if (save) saveFontPrefs();
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { if (typeof syncDiffTableWidths === 'function') syncDiffTableWidths(); });
 
@@ -625,8 +786,15 @@ function openFontPopover() {
   const pop = document.getElementById('fontPopover');
   const btn = document.getElementById('btnFontSettings');
   if (!pop) return;
+  if (isDrawerViewport()) {
+    const ly = document.getElementById('layout');
+    if (ly && (!ly.classList.contains('hide-left') || !ly.classList.contains('hide-right'))) {
+      ly.classList.add('hide-left', 'hide-right');
+      syncPanelToggleUi();
+    }
+  }
   const chip = document.getElementById('fpPlatformHint');
-  if (chip) chip.textContent = isMacPlatform() ? '默认: SF Mono' : '默认: 微软雅黑';
+  if (chip) chip.textContent = isTouchMobileDevice() ? '默认: 系统等宽' : (isMacPlatform() ? '默认: SF Mono' : '默认: 微软雅黑');
   pop.classList.add('show');
   if (btn) btn.setAttribute('aria-expanded', 'true');
   renderFontPresetList();
@@ -735,13 +903,16 @@ function setActiveFile(fid, doScroll=true) {
   }
 }
 
-function scrollToFile(fid) {
+function scrollToFile(fid, closeDrawerAfter=false) {
   lockScrollSync(700);
   const wasCollapsed = state.collapsed.has(fid);
   state.collapsed.delete(fid);
   if (wasCollapsed) renderFileCards();
   setActiveFile(fid, true);
   syncDiffIndexToFile(fid);
+  if (closeDrawerAfter && isDrawerViewport()) {
+    setLeftPanelOpen(false, false);
+  }
 }
 
 function renderWordSpans(text, spans, cls) {
@@ -820,6 +991,18 @@ function measureCodeLinePx(text) {
   return w;
 }
 
+function currentGutterWidths() {
+  let gut = 52, sign = 22;
+  try {
+    const cs = getComputedStyle(document.body);
+    const g = parseFloat(cs.getPropertyValue('--gut-w'));
+    const s = parseFloat(cs.getPropertyValue('--sign-w'));
+    if (Number.isFinite(g) && g > 0) gut = g;
+    if (Number.isFinite(s) && s > 0) sign = s;
+  } catch (_) {}
+  return { gut, sign, splitSticky: gut + sign, inlineSticky: 2 * gut + sign };
+}
+
 function computeDiffTableMetrics(f, availablePx) {
   let maxAll = 0, maxL = 0, maxR = 0;
   for (const h of (f.hunks || [])) {
@@ -835,19 +1018,22 @@ function computeDiffTableMetrics(f, availablePx) {
   const pad = 28;
   const avail = (availablePx && availablePx > 300) ? availablePx
     : (document.getElementById('fileCards') ? document.getElementById('fileCards').clientWidth || 1000 : 1000);
-  const halfPanePx = Math.max(220, Math.floor(avail / 2) - 2);
-  const halfCodeW = Math.max(120, halfPanePx - 74);
+  const gw = currentGutterWidths();
+  const splitSticky = gw.splitSticky;
+  const inlineSticky = gw.inlineSticky;
+  const halfPanePx = Math.max(120, Math.floor(avail / 2) - 2);
+  const halfCodeW = Math.max(100, halfPanePx - splitSticky);
   const leftCodePx = Math.max(halfCodeW, Math.ceil(Math.min(maxL, maxPx)) + pad);
   const rightCodePx = Math.max(halfCodeW, Math.ceil(Math.min(maxR, maxPx)) + pad);
-  const inlineCodePx = Math.max(Math.max(200, avail - 126), Math.ceil(Math.min(maxAll, maxPx)) + pad);
+  const inlineCodePx = Math.max(Math.max(120, avail - inlineSticky - 16), Math.ceil(Math.min(maxAll, maxPx)) + pad);
   return {
     inlineCodeWidth: inlineCodePx + 'px',
-    inlineTotalWidth: (126 + inlineCodePx) + 'px',
+    inlineTotalWidth: (inlineSticky + inlineCodePx) + 'px',
     halfPanePx,
     leftCodeWidth: leftCodePx + 'px',
     rightCodeWidth: rightCodePx + 'px',
-    leftTotalWidth: (74 + leftCodePx) + 'px',
-    rightTotalWidth: (74 + rightCodePx) + 'px',
+    leftTotalWidth: (splitSticky + leftCodePx) + 'px',
+    rightTotalWidth: (splitSticky + rightCodePx) + 'px',
   };
 }
 
@@ -1029,6 +1215,7 @@ function animateHorizontalScroll(wrap, targetLeft, duration=200) {
 
 function ensureVisibleHorizontally(tr) {
   if (!tr || state.wrap) return;
+  const gw = currentGutterWidths();
   if (state.view === 'split') {
     // Handle all split rows belonging to same diff group (left and right panes separately)
     const groupIdx = tr.getAttribute('data-g');
@@ -1042,11 +1229,11 @@ function ensureVisibleHorizontally(tr) {
       if (!byPane.has(pane)) byPane.set(pane, []);
       byPane.get(pane).push(r);
     });
-    for (const [pane, rows] of byPane.entries()) ensurePaneRowsVisibleHorizontally(pane, rows, 74);
+    for (const [pane, rows] of byPane.entries()) ensurePaneRowsVisibleHorizontally(pane, rows, gw.splitSticky);
     return;
   }
   const pane = tr.closest('.diff-wrap');
-  if (pane) ensurePaneRowsVisibleHorizontally(pane, [tr], 126);
+  if (pane) ensurePaneRowsVisibleHorizontally(pane, [tr], gw.inlineSticky);
 }
 
 function ensurePaneRowsVisibleHorizontally(pane, rows, stickyW) {
@@ -1181,6 +1368,17 @@ function updateDiffNavUI() {
   }
   if (prev) prev.disabled = n === 0;
   if (next) next.disabled = n === 0;
+  const fPrev = document.getElementById('btnPrevDiffFloat');
+  const fNext = document.getElementById('btnNextDiffFloat');
+  const fCount = document.getElementById('diffNavCounterFloat');
+  const fBar = document.getElementById('diffNavFloating');
+  if (fPrev) fPrev.disabled = n === 0;
+  if (fNext) fNext.disabled = n === 0;
+  if (fCount) {
+    fCount.textContent = (idx >= 0 && n ? (idx + 1) : 0) + ' / ' + n;
+    fCount.classList.toggle('none', n === 0);
+  }
+  if (fBar) fBar.classList.toggle('nav-empty', n === 0);
 }
 
 function renderDiffNavigation() {
@@ -1353,15 +1551,19 @@ function syncPanelToggleUi() {
   const rightOpen = !ly.classList.contains('hide-right');
   const bl = document.getElementById('btnToggleLeft');
   const br = document.getElementById('btnToggleRight');
+  const drawer = isDrawerViewport();
   if (bl) {
     bl.classList.toggle('is-on', leftOpen);
     bl.setAttribute('aria-expanded', leftOpen ? 'true' : 'false');
     bl.title = leftOpen ? '隐藏文件列表' : '显示文件列表';
+    const lbl = document.getElementById('btnToggleLeftLabel');
+    if (lbl) lbl.textContent = drawer ? (leftOpen ? '关闭' : '文件') : '文件';
   }
   if (br) {
     br.classList.toggle('is-on', rightOpen);
     br.setAttribute('aria-expanded', rightOpen ? 'true' : 'false');
-    br.textContent = rightOpen ? '详情面板 ⇥' : '⇤ 详情面板';
+    if (drawer) br.textContent = rightOpen ? '收起 ✕' : '详情';
+    else br.textContent = rightOpen ? '详情面板 ⇥' : '⇤ 详情面板';
     br.title = rightOpen ? '隐藏右侧详情面板' : '显示右侧详情面板';
   }
   const backdrop = document.getElementById('drawerBackdrop');
@@ -1376,6 +1578,7 @@ function setLeftPanelOpen(open, persist=true) {
   if (isDrawerViewport() && open && !ly.classList.contains('hide-right')) {
     ly.classList.add('hide-right');
   }
+  if (isDrawerViewport() && open) closeFontPopover();
   ly.classList.toggle('hide-left', !open);
   if (persist) {
     try { localStorage.setItem('svnAgentLeftOpen', open ? '1' : '0'); } catch (_) {}
@@ -1390,6 +1593,7 @@ function setRightPanelOpen(open, persist=true) {
   if (isDrawerViewport() && open && !ly.classList.contains('hide-left')) {
     ly.classList.add('hide-left');
   }
+  if (isDrawerViewport() && open) closeFontPopover();
   ly.classList.toggle('hide-right', !open);
   if (persist) {
     try { localStorage.setItem('svnAgentRightOpen', open ? '1' : '0'); } catch (_) {}
@@ -1419,18 +1623,29 @@ function alignSplitPanesOnce() {
 
 function syncFromViewportNow() {
   if (!state.review || isListPage) return;
+  const targets = state.diffTargets || [];
   const pane = document.getElementById('mainPane');
   if (!pane) return;
   const pr = pane.getBoundingClientRect();
   const toolbar = pane.querySelector('.toolbar');
   const anchorY = pr.top + (toolbar ? toolbar.offsetHeight : 90) + 24;
+  let liveDiffIdx = -1;
+  let nextDiffIdx = -1;
   let best = -1;
   const ys = [];
   for (let i = 0; i < targets.length; i++) {
     const card = document.getElementById('card-' + targets[i].fid);
     const row = card && card.querySelector('.diff-row[data-g="' + targets[i].groupIdx + '"]');
-    if (!row) { ys.push(null); continue; }
-    ys.push(row.getBoundingClientRect().top);
+    if (!row || row.style.display === 'none') { ys.push(null); continue; }
+    const top = row.getBoundingClientRect().top;
+    ys.push(top);
+    if (top <= anchorY) liveDiffIdx = i;
+    else if (nextDiffIdx < 0) nextDiffIdx = i;
+  }
+  if (nextDiffIdx >= 0) {
+    const cardNext = document.getElementById('card-' + targets[nextDiffIdx].fid);
+    const rowNext = cardNext && cardNext.querySelector('.diff-row[data-g="' + targets[nextDiffIdx].groupIdx + '"]');
+    if (rowNext && rowNext.getBoundingClientRect().top - anchorY < 160) liveDiffIdx = nextDiffIdx;
   }
   for (let i = 0; i < ys.length; i++) {
     if (ys[i] === null) continue;
@@ -1451,6 +1666,11 @@ function syncFromViewportNow() {
     state.activeFileId = bestFid;
     syncActiveFileHighlight();
     scrollSidebarToActive();
+  }
+  if (liveDiffIdx >= 0 && liveDiffIdx !== state.diffIndex) {
+    state.diffIndex = liveDiffIdx;
+    state.lastDiffKey = targets[liveDiffIdx] ? targets[liveDiffIdx].key : null;
+    paintDiffTarget(targets[liveDiffIdx] || null, false);
   }
   updateDiffNavUI();
 }
@@ -1501,7 +1721,7 @@ function renderFileList() {
   const html = list.map(f => {
     const parts = splitFilePath(f.path);
     const nmHtml = parts.dir ? `<span class="fi-dir">${esc(parts.dir)}</span><span class="fi-base">${esc(parts.base)}</span>` : `<span class="fi-base">${esc(parts.base)}</span>`;
-    return `<div class="file-item ${state.activeFileId === f.id ? 'active' : ''}" data-fid="${esc(f.id)}" onclick="scrollToFile('${esc(f.id)}')" title="${esc(f.path)}">
+    return `<div class="file-item ${state.activeFileId === f.id ? 'active' : ''}" data-fid="${esc(f.id)}" onclick="scrollToFile('${esc(f.id)}', true)" title="${esc(f.path)}">
       <div class="fi-body">
         <div class="fi-name">${changeTag(f.change, f.conflicted)}<span class="fi-text">${nmHtml}</span></div>
         <div class="fi-meta">
@@ -1554,13 +1774,13 @@ function renderSplitDiff(f, metrics) {
     const clsRow = 'drow diff-row diff-tr ' + (isChange ? 'is-change' : '');
     const rowSeq = seq++;
     lHtml += '<div class="' + clsRow + '" data-side="a" data-seq="' + rowSeq + '"' + gAttr + ' style="width:' + wA + '">' +
-      '<div class="dcell gut split-gut-sticky" style="width:52px">' + (l && l.old ? l.old : '') + '</div>' +
-      '<div class="dcell sign split-sign-sticky ' + lSCls + '" style="width:22px">' + lSign + '</div>' +
+      '<div class="dcell gut gut-col split-gut-sticky">' + (l && l.old ? l.old : '') + '</div>' +
+      '<div class="dcell sign sign-col split-sign-sticky ' + lSCls + '">' + lSign + '</div>' +
       '<div class="dcell code-flex ' + lCls + '" style="width:' + cwA + '">' + lBody + (l && l.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
     '</div>';
     rHtml += '<div class="' + clsRow + '" data-side="b" data-seq="' + rowSeq + '"' + gAttr + ' style="width:' + wB + '">' +
-      '<div class="dcell gut split-gut-sticky" style="width:52px">' + (r && r.new ? r.new : '') + '</div>' +
-      '<div class="dcell sign split-sign-sticky ' + rSCls + '" style="width:22px">' + rSign + '</div>' +
+      '<div class="dcell gut gut-col split-gut-sticky">' + (r && r.new ? r.new : '') + '</div>' +
+      '<div class="dcell sign sign-col split-sign-sticky ' + rSCls + '">' + rSign + '</div>' +
       '<div class="dcell code-flex ' + rCls + '" style="width:' + cwB + '">' + rBody + (r && r.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
     '</div>';
   }
@@ -1591,9 +1811,9 @@ function renderInlineDiff(f, metrics) {
     const scls = row.t === 'add' ? 'sign-add' : (row.t === 'del' ? 'sign-del' : '');
     const body = row.t === 'ctx' ? esc(row.s) : renderWordSpans(row.s, row.spans, row.t === 'add' ? 'word-add' : 'word-del');
     html += '<div class="drow diff-row diff-tr ' + (isChg ? 'is-change' : '') + '"' + (isChg ? ' data-g="' + grp + '"' : '') + ' style="width:' + w + '">' +
-      '<div class="dcell gut gut-sticky gut-sticky-1" style="width:52px">' + o + '</div>' +
-      '<div class="dcell gut gut-sticky gut-sticky-2" style="width:52px">' + n + '</div>' +
-      '<div class="dcell sign sign-sticky ' + scls + '" style="width:22px">' + sign + '</div>' +
+      '<div class="dcell gut gut-col-1 gut-sticky gut-sticky-1">' + o + '</div>' +
+      '<div class="dcell gut gut-col-2 gut-sticky gut-sticky-2">' + n + '</div>' +
+      '<div class="dcell sign sign-col sign-sticky ' + scls + '">' + sign + '</div>' +
       '<div class="dcell code-flex ' + cls + '" style="width:' + cw + '">' + body + (row.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
     '</div>';
   }
@@ -1642,7 +1862,7 @@ function renderFileCards() {
       <div class="fc-head ${collapsed ? 'collapsed' : ''}">
         <button class="btn btn-sm fc-collapse-btn" onclick="toggleCollapse('${esc(f.id)}')" title="${collapsed ? '展开文件' : '折叠文件'}">${collapsed ? '▸' : '▾'}</button>
         ${changeTag(f.change, f.conflicted)}
-        <div style="min-width:0;flex:1"><div class="fc-path" title="${esc(f.url || f.path)}">${esc(f.path)}</div></div>
+        <div class="fc-path-wrap" style="min-width:0;flex:1"><div class="fc-path" title="${esc(f.url || f.path)}">${esc(f.path)}</div></div>
         ${changeBlocks ? `<button class="diff-chip" onclick="jumpToFileDiff('${esc(f.id)}')" title="跳到本文件第 1 处 diff（共 ${changeBlocks} 处）">◈ ${changeBlocks} 处 diff</button>` : ''}
         <span class="h-scroll-hint" style="display:none;align-items:center;gap:4px;font-size:0.74rem;color:var(--muted);background:var(--panel3);padding:2px 8px;border-radius:999px;cursor:pointer;user-select:none;white-space:nowrap" onclick="scrollFileWrapStep('${esc(f.id)}')" title="存在超宽代码行：底部有横向滑块；点击向右翻一屏，Shift+点击向左翻">⇄ 可横滑</span>
         ${f.is_dir || f.change === 'props' ? '' : `<span style="font-size:0.76rem;color:var(--muted);white-space:nowrap">${f.change === 'added' && (f.base_rev === -1 || !f.base_rev) ? '新增' : 'base r' + (f.base_rev || '-')}</span>`}
@@ -1669,6 +1889,8 @@ document.getElementById('btnTheme').onclick = () => {
   const next = cur === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', next);
   try { localStorage.setItem('svnAgentTheme', next); } catch (_) {}
+  const mtc = document.getElementById('metaThemeColor');
+  if (mtc) mtc.setAttribute('content', next === 'dark' ? '#0d1118' : '#f3f5f9');
 };
 (function initTheme() {
   let t = 'light';
@@ -1676,12 +1898,31 @@ document.getElementById('btnTheme').onclick = () => {
   document.documentElement.setAttribute('data-theme', t);
   try { state.wrap = localStorage.getItem('svnAgentWrap') === '1'; } catch (_) {}
   try { state.syncHScroll = localStorage.getItem('svnAgentSyncHScroll') !== '0'; } catch (_) {}
+  const mtc = document.getElementById('metaThemeColor');
+  if (mtc) mtc.setAttribute('content', t === 'dark' ? '#0d1118' : '#f3f5f9');
 })();
 initFontControls();
 try { state.view = localStorage.getItem('svnAgentView') || 'split'; } catch (_) {}
 
+// Coarse pointer (touch-first) device preference: default to inline + wrap for comfortable phone reading,
+// unless the user already made an explicit choice on this device.
+(function initTouchReadingDefaults() {
+  let coarse = false;
+  try { coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches); } catch (_) {}
+  const small = Math.min(window.innerWidth || 1024, window.innerHeight || 800) <= 640;
+  if (!coarse && !(small && isDrawerViewport())) return;
+  try {
+    if (localStorage.getItem('svnAgentView') === null) state.view = 'inline';
+    if (localStorage.getItem('svnAgentWrap') === null) state.wrap = true;
+  } catch (_) { state.view = 'inline'; state.wrap = true; }
+})();
+
 document.getElementById('btnToggleLeft').onclick = () => setLeftPanelOpen(document.getElementById('layout').classList.contains('hide-left'));
 document.getElementById('btnToggleRight').onclick = () => setRightPanelOpen(document.getElementById('layout').classList.contains('hide-right'));
+const closeLeftDrawerBtn = document.getElementById('btnCloseLeftDrawer');
+if (closeLeftDrawerBtn) closeLeftDrawerBtn.onclick = () => setLeftPanelOpen(false, false);
+document.getElementById('btnPrevDiffFloat').onclick = () => prevDiff();
+document.getElementById('btnNextDiffFloat').onclick = () => nextDiff();
 const drawerBackdropEl = document.getElementById('drawerBackdrop');
 if (drawerBackdropEl) {
   drawerBackdropEl.onclick = () => {
@@ -1689,11 +1930,23 @@ if (drawerBackdropEl) {
     setRightPanelOpen(false, false);
   };
 }
-window.addEventListener('resize', () => {
+let _lastViewportW = window.innerWidth, _lastViewportH = window.innerHeight;
+let _resizeRaf = null;
+function handleViewportResize() {
   const backdrop = document.getElementById('drawerBackdrop');
   if (!isDrawerViewport() && backdrop) backdrop.classList.remove('show');
   syncPanelToggleUi();
-});
+  if (Math.abs((window.innerWidth || 0) - _lastViewportW) > 2 || Math.abs((window.innerHeight || 0) - _lastViewportH) > 2) {
+    _lastViewportW = window.innerWidth; _lastViewportH = window.innerHeight;
+    if (_resizeRaf) cancelAnimationFrame(_resizeRaf);
+    _resizeRaf = requestAnimationFrame(() => {
+      _resizeRaf = null;
+      if (state.review) syncDiffTableWidths();
+    });
+  }
+}
+window.addEventListener('resize', handleViewportResize, { passive: true });
+window.addEventListener('orientationchange', () => setTimeout(handleViewportResize, 120), { passive: true });
 syncPanelToggleUi();
 
 document.getElementById('viewSeg').onclick = (e) => {
@@ -1814,6 +2067,32 @@ document.getElementById('mainPane').addEventListener('scroll', () => {
   if (performance.now() < (window._progScrollUntil || 0)) return;
   scheduleViewportSync();
 }, { passive: true });
+
+document.getElementById('modalMask').addEventListener('click', (e) => {
+  if (e.target && e.target.id === 'modalMask') closeModal();
+});
+
+// Swipe-to-close gesture inside narrow-screen side drawers.
+(function initDrawerSwipeClose() {
+  let sx = 0, sy = 0, tracking = false, dir = 0;
+  document.querySelectorAll('.sidebar-left, .sidebar-right').forEach(sb => {
+    sb.addEventListener('touchstart', (e) => {
+      if (!isDrawerViewport() || !e.touches || e.touches.length !== 1) { tracking = false; return; }
+      if (e.target && e.target.closest && e.target.closest('input, textarea, select')) { tracking = false; return; }
+      sx = e.touches[0].clientX; sy = e.touches[0].clientY; tracking = true;
+      dir = sb.classList.contains('sidebar-left') ? -1 : 1;
+    }, { passive: true });
+    sb.addEventListener('touchmove', (e) => {
+      if (!tracking || !e.touches || !e.touches.length) return;
+      const dx = e.touches[0].clientX - sx, dy = e.touches[0].clientY - sy;
+      if (Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.8 && dx * dir > 0) {
+        tracking = false;
+        if (dir === -1) setLeftPanelOpen(false, false); else setRightPanelOpen(false, false);
+      }
+    }, { passive: true });
+    sb.addEventListener('touchend', () => { tracking = false; }, { passive: true });
+  });
+})();
 
 // __BUNDLE_UI_JS_PLACEHOLDER__
 

@@ -950,7 +950,8 @@ pub fn tool_specs() -> Value {
                     "review_id": {"type": "string"},
                     "review_file": {"type": "string", "description": "Path to a self-contained .html review bundle (alternative to review_id)"},
                     "with_diff": {"type": "boolean", "default": false, "description": "Include unified diff text per file"},
-                    "file_id": {"type": "string", "description": "Return only a specific file (e.g. 'f3') with full diff"}
+                    "file_id": {"type": "string", "description": "Return only a specific file (e.g. 'f3') with full diff"},
+                    "expected_content_sha256": {"type": "string", "description": "Optional content_sha256 to verify review content was not modified before inspection"}
                 }
             }
         },
@@ -981,7 +982,8 @@ pub fn tool_specs() -> Value {
                     "review_id": {"type": "string"},
                     "review_file": {"type": "string"},
                     "included_files": {"type": "array", "items": {"type": "string"}},
-                    "message": {"type": "string"}
+                    "message": {"type": "string"},
+                    "expected_content_sha256": {"type": "string", "description": "Optional content_sha256 check when inspecting by review_id"}
                 }
             }
         },
@@ -1008,6 +1010,7 @@ pub fn tool_specs() -> Value {
                     "approve_first": {"type": "boolean", "default": false, "description": "Set true only when user explicitly instructed to commit this content"},
                     "message": {"type": "string", "description": "Optional commit message override (user-specified)"},
                     "included_files": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of file IDs or paths to commit (e.g. ['f1','f3'])"},
+                    "expected_content_sha256": {"type": "string", "description": "Optional content_sha256 shown on the reviewed HTML; when review_id is used, reject if local review content differs"},
                     "allow_placeholder_message": {"type": "boolean", "default": false},
                     "force_recommit": {"type": "boolean", "default": false, "description": "Override duplicate-commit receipt protection (dangerous; only on explicit user instruction)"}
                 }

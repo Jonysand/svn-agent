@@ -168,9 +168,9 @@ function renderBundleBanners() {
           : `<span class="bundle-url" title="${esc(targetUrl)}">${esc(targetUrl)}</span>`}
         <span class="spacer"></span>
         <div class="bundle-actions-bar">
-          <button class="btn btn-sm btn-accent" id="btnBundleCopyPrompt" title="复制可直接发给任意 Agent 的指令">${ro ? '复制差异说明给 Agent' : '复制提交指令给 Agent'}</button>
-          <button class="btn btn-sm" id="btnBundleCopyPath" title="复制本 HTML 文件的本地磁盘路径">${location.protocol === 'file:' ? '复制文件路径' : '复制文件路径'}</button>
-          <button class="btn btn-sm" id="btnBundleOpenOther" title="打开或拖入另一份审阅 HTML">打开其他 HTML</button>
+          <button class="btn btn-sm btn-accent has-short-label" data-short="${ro ? '复制差异说明' : '复制指令给 Agent'}" id="btnBundleCopyPrompt" title="${ro ? '复制差异说明给 Agent' : '复制提交指令给 Agent'}">${ro ? '复制差异说明给 Agent' : '复制提交指令给 Agent'}</button>
+          <button class="btn btn-sm has-short-label" data-short="复制 ID" id="btnBundleCopyPath" title="电脑端复制 HTML 路径；手机端复制审阅单 review_id">复制文件路径</button>
+          <button class="btn btn-sm has-short-label" data-short="打开 HTML" id="btnBundleOpenOther" title="打开或拖入另一份审阅 HTML">打开其他 HTML</button>
           <input type="file" accept=".html,text/html" id="bundleOpenFileInput" style="display:none">
         </div>
       </div>
@@ -267,10 +267,23 @@ function copyTextFallback(text, okMsg) {
   }
 }
 function openBundleCopyModal(text) {
-  openModalHtml('<h3>复制给 Agent</h3><textarea class="mono" style="width:100%;height:280px" onclick="this.select()">' + esc(text) + '</textarea><div style="text-align:right;margin-top:8px"><button class="btn" onclick="closeModal()">关闭</button></div>');
+  openModalHtml('<h3>复制给 Agent</h3><textarea readonly class="mono" id="bundleCopyTextarea" style="width:100%;height:280px;user-select:all;-webkit-user-select:all">' + esc(text) + '</textarea><div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px"><button type="button" class="btn" id="btnModalCopyAgain">复制文本</button><button type="button" class="btn" onclick="closeModal()">关闭</button></div>');
+  const ta = document.getElementById('bundleCopyTextarea');
+  if (ta) {
+    setTimeout(() => { try { ta.focus(); ta.setSelectionRange(0, ta.value.length); } catch (_) {} }, 40);
+    ta.addEventListener('click', () => { try { ta.focus(); ta.setSelectionRange(0, ta.value.length); } catch (_) {} });
+  }
+  const copyAgain = document.getElementById('btnModalCopyAgain');
+  if (copyAgain) copyAgain.onclick = () => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast('已复制到剪贴板', 'ok')).catch(() => { if (ta) { ta.focus(); ta.select(); } });
+    } else if (ta) { ta.focus(); ta.select(); }
+  };
 }
 
 function localPathFromFileUrl() {
+  // On a phone opening a shared HTML file, the local sandbox path belongs to the phone and is not visible to desktop agents.
+  if (typeof isTouchMobileDevice === 'function' && isTouchMobileDevice()) return '';
   if (state.review && state.review.bundle_file_path) return state.review.bundle_file_path;
   try {
     if (location.protocol !== 'file:') return state.bundle.filePathHint || '';
@@ -281,24 +294,35 @@ function localPathFromFileUrl() {
 }
 
 function copyBundlePath() {
-  const p = localPathFromFileUrl() || state.bundle.filePathHint;
-  if (!p) {
-    openBundleCopyModal(location.href);
+  const mobileViewer = typeof isTouchMobileDevice === 'function' && isTouchMobileDevice();
+  if (mobileViewer) {
+    copyTextFallback(String(state.review.id || ''), '已复制审阅单 review_id：' + (state.review.id || ''));
     return;
   }
-  copyTextFallback(p, '已复制 HTML 文件路径：' + p);
+  const p = localPathFromFileUrl() || state.bundle.filePathHint;
+  if (p) copyTextFallback(p, '已复制 HTML 文件路径：' + p);
+  else openBundleCopyModal(location.href);
 }
 
 function copyBundleAgentPrompt() {
   const ro = isBundleReadonly();
   const b = state.bundle;
-  const diskPath = localPathFromFileUrl() || b.filePathHint || '';
+  const mobileViewer = typeof isTouchMobileDevice === 'function' && isTouchMobileDevice();
+  const diskPath = localPathFromFileUrl() || (!mobileViewer ? (b.filePathHint || '') : '');
+  const contentSha = b.payload.content_sha256 || (b.payload.review && b.payload.review.content_sha256) || '';
+  const rid = state.review.id || '';
   const lines = [];
   if (ro) {
     lines.push('请阅读这份 SVN 差异对比 HTML 文件并帮我分析差异（只读，不要提交）：');
-    lines.push(diskPath ? ('文件路径：' + diskPath) : ('文件 URL：' + location.href));
+    if (diskPath) {
+      lines.push('文件路径：' + diskPath);
+    } else {
+      lines.push('审阅单 review_id：' + rid);
+      if (contentSha) lines.push('审阅内容指纹 content_sha256：' + contentSha);
+      lines.push('提示：我正在手机上查看这份对比 HTML。请用 svn_review_get(review_id=' + JSON.stringify(rid) + (contentSha ? (', expected_content_sha256=' + JSON.stringify(contentSha)) : '') + ', with_diff=true) 在你所在电脑本地读取完整 diff；若本地找不到该 review_id，请告诉我把 HTML 文件发到电脑上再分析。');
+    }
     lines.push('标题：' + (state.review.title || ''));
-    lines.push('可用 svn_review_get(review_file="<HTML路径>", with_diff=true) 读取完整 diff，或直接把该 HTML 拖进工作目录读取。');
+    if (diskPath) lines.push('可用 svn_review_get(review_file="<HTML路径>", with_diff=true) 读取完整 diff，或直接把该 HTML 拖进工作目录读取。');
   } else {
     const msg = (state.review.message || '').trim();
     const files = state.review.files || [];
@@ -307,7 +331,13 @@ function copyBundleAgentPrompt() {
     const conflicted = files.filter(x => x.conflicted);
     const ids = incFiles.map(x => x.id);
     lines.push('请把这份 HTML 审阅包里的改动提交到 SVN（我已审阅 diff）：');
-    lines.push(diskPath ? ('HTML 文件路径：' + diskPath) : ('HTML 文件路径（file URL）：' + location.href));
+    if (diskPath) {
+      lines.push('HTML 文件路径：' + diskPath);
+    } else {
+      lines.push('审阅单 review_id：' + rid);
+      if (contentSha) lines.push('审阅内容指纹 content_sha256：' + contentSha);
+      lines.push('说明：我正在手机上查看这份 HTML，请在你所在电脑本地按 review_id 定位同一份审阅单，并用 content_sha256 确认与我审阅的内容完全一致后再提交；若本地找不到该 review_id，请停下告诉我把 HTML 文件发到电脑上。');
+    }
     lines.push('提交说明 message：' + msg);
     lines.push('本次要提交的文件（共 ' + ids.length + ' 个）：' + incFiles.map(x => x.id + '=' + x.path).join('；'));
     const binInc = incFiles.filter(x => x.binary);
@@ -319,8 +349,10 @@ function copyBundleAgentPrompt() {
     }
     if (conflicted.length) {
       lines.push('注意：以下文件仍有未解决的冲突标记：' + conflicted.map(x => x.path).join('；') + '。请先帮我列出冲突并解决，不要直接提交。');
+    } else if (!diskPath) {
+      lines.push('请调用 MCP 工具 svn_review_commit 并传 review_id=' + JSON.stringify(rid) + '、expected_content_sha256=' + JSON.stringify(contentSha) + '、approve_first=true、included_files=' + JSON.stringify(ids) + '、message=' + JSON.stringify(msg) + '。若本地 MCP 尚未重启支持 expected_content_sha256，可运行 CLI：svn-agent review commit "' + rid + '" --expect-sha256 "' + contentSha + '" --approve-first --files "' + ids.join(',') + '" --message ' + JSON.stringify(msg) + '。');
     } else {
-      lines.push('请调用 MCP 工具 svn_review_commit 并传 review_file="<HTML路径>"、approve_first=true、included_files=' + JSON.stringify(ids) + '、message=' + JSON.stringify(msg) + '。若本地 MCP 尚未重启不支持 review_file，可运行 CLI：svn-agent review commit --file "<HTML路径>" --approve-first --files "' + ids.join(',') + '" --message ' + JSON.stringify(msg) + '。');
+      lines.push('请调用 MCP 工具 svn_review_commit 并传 review_file="<HTML路径>"、approve_first=true、included_files=' + JSON.stringify(ids) + '、message=' + JSON.stringify(msg) + '。也可运行 CLI：svn-agent review commit --file "' + diskPath + '" --approve-first --files "' + ids.join(',') + '" --message ' + JSON.stringify(msg) + '。');
     }
     lines.push('要求：必须先通过哈希完整性校验和 base_rev 乐观锁检查，若远端有并发修改冲突请停止并告诉我，不要强行覆盖；本次只需执行一次提交。');
   }
@@ -381,10 +413,14 @@ function initBundleMode(payload, originalHtmlText, filePathHint) {
   const linkAll = document.getElementById('linkAllReviews');
   if (linkAll) linkAll.style.display = 'none';
   document.getElementById('layout').classList.remove('list-mode');
-  // Pure diff focus: left file list open by default, right panel closed by default (user can toggle with top-right button).
+  // Pure diff focus: desktop opens left file list (right closed); narrow/drawer screens open with both closed so diff is immediately visible.
   const ly = document.getElementById('layout');
-  ly.classList.remove('hide-left');
-  if (!state.bundle.readonly) ly.classList.add('hide-right');
+  if (isDrawerViewport()) {
+    ly.classList.add('hide-left', 'hide-right');
+  } else {
+    ly.classList.remove('hide-left');
+    if (!state.bundle.readonly) ly.classList.add('hide-right');
+  }
   if (typeof syncPanelToggleUi === 'function') syncPanelToggleUi();
 
   state.review = JSON.parse(JSON.stringify(payload.review));

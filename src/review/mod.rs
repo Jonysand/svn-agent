@@ -277,6 +277,13 @@ pub fn get_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, S
         .and_then(|v| v.as_str())
         .ok_or("svn_review_get 需要 review_id")?;
     let with_diff = args.get("with_diff").and_then(|v| v.as_bool()).unwrap_or(true);
+    if let Some(exp) = args.get("expected_content_sha256").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let meta = store.get_meta(id)?;
+        let actual = bundle::content_sha256_for_store_meta(&store, &meta);
+        if !exp.eq_ignore_ascii_case(&actual) {
+            return Err(format!("审阅内容指纹不匹配：期望 content_sha256={}，实际为 {}。审阅单已被修改过，请重新生成后再审阅。", exp, actual));
+        }
+    }
     let full = store.get_full_review(id, with_diff, args.get("file_id").and_then(|v| v.as_str()))?;
     // If not including text, keep hunks omitted and give a concise structured summary for LLM context efficiency
     if !with_diff {
@@ -447,11 +454,52 @@ pub fn commit_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
         .and_then(|v| v.as_str())
         .ok_or("svn_review_commit 需要 review_id（或改用 review_file 提交 HTML 审阅包）")?;
     let cur_meta = store.get_meta(id)?;
-    let content_sha_for_rcp = bundle::compute_content_sha256(&cur_meta);
-    let commit_sha_for_rcp = bundle::compute_commit_sha256(&cur_meta);
+    let content_sha_for_rcp = bundle::content_sha256_for_store_meta(&store, &cur_meta);
+    if let Some(exp) = args.get("expected_content_sha256").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !exp.eq_ignore_ascii_case(&content_sha_for_rcp) {
+            return Err(format!(
+                "审阅单内容指纹不匹配：手机/当前查看的审阅 content_sha256={}，本机存储的审阅 content_sha256={}。审阅单可能在查看后被修改过，已拒绝提交，请重新生成并审阅最新 diff。",
+                exp, content_sha_for_rcp
+            ));
+        }
+    }
     let force_recommit = args.get("force_recommit").and_then(|v| v.as_bool()).unwrap_or(false);
+    let opts = json!({
+        "approve_first": args.get("approve_first").and_then(|v| v.as_bool()).unwrap_or(false),
+        "force_approve": args.get("force_approve").and_then(|v| v.as_bool()).unwrap_or(false),
+        "allow_placeholder_message": args.get("allow_placeholder_message").and_then(|v| v.as_bool()).unwrap_or(false),
+        "by": args.get("by").and_then(|v| v.as_str()).unwrap_or("agent"),
+    });
+    let mut patch = serde_json::Map::new();
+    if let Some(m) = args.get("message").and_then(|v| v.as_str()) {
+        patch.insert("message".into(), json!(m));
+    }
+    if let Some(inc) = args.get("included_files") {
+        patch.insert("included_files".into(), inc.clone());
+    }
+    if let Some(bov) = args.get("binary_file_overrides") {
+        patch.insert("binary_file_overrides".into(), bov.clone());
+    }
+    let mut eff_meta = cur_meta.clone();
+    if let Some(m) = patch.get("message").and_then(|v| v.as_str()) {
+        eff_meta["message"] = json!(m);
+    }
+    if let Some(inc) = patch.get("included_files").and_then(|v| v.as_array()) {
+        let want: std::collections::HashSet<&str> = inc.iter().filter_map(|v| v.as_str()).collect();
+        if let Some(files) = eff_meta.get_mut("files").and_then(|v| v.as_array_mut()) {
+            for f in files.iter_mut() {
+                let fid = f.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let fp = f.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                f["included"] = json!(want.contains(fid.as_str()) || want.contains(fp.as_str()));
+            }
+        }
+    }
+    if let Some(bov) = patch.get("binary_file_overrides") {
+        eff_meta["binary_file_overrides"] = bov.clone();
+    }
+    let commit_sha_for_rcp = bundle::compute_commit_sha256(&bundle::hydrate_meta_hunks(&store, &eff_meta));
     if !force_recommit {
-        if let Some(rcp) = bundle::lookup_receipt_for_meta(&store, &cur_meta, &commit_sha_for_rcp, None) {
+        if let Some(rcp) = bundle::lookup_receipt_for_meta(&store, &eff_meta, &commit_sha_for_rcp, None) {
             return Ok(json!({
                 "ok": true, "committed": false, "already_committed": true, "duplicate_blocked": true,
                 "review_id": id, "revision": rcp.get("revision"), "receipt": rcp,
@@ -459,23 +507,13 @@ pub fn commit_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
             }));
         }
     }
-    let _ = content_sha_for_rcp;
-    let opts = json!({
-        "approve_first": args.get("approve_first").and_then(|v| v.as_bool()).unwrap_or(false),
-        "force_approve": args.get("force_approve").and_then(|v| v.as_bool()).unwrap_or(false),
-        "allow_placeholder_message": args.get("allow_placeholder_message").and_then(|v| v.as_bool()).unwrap_or(false),
-        "by": args.get("by").and_then(|v| v.as_str()).unwrap_or("agent"),
-    });
-    if let Some(m) = args.get("message").and_then(|v| v.as_str()) {
-        let _ = m;
-    }
-    if let Some(m) = args.get("message").and_then(|v| v.as_str()) {
-        store.apply_client_patch(id, &json!({"message": m}))?;
+    if !patch.is_empty() {
+        store.apply_client_patch(id, &Value::Object(patch))?;
     }
     let mut res = store.commit_review(id, "agent", &opts)?;
     if res.get("committed").and_then(|v| v.as_bool()).unwrap_or(false) && !res.get("already_committed").and_then(|v| v.as_bool()).unwrap_or(false) {
         let fresh_meta = store.get_meta(id).unwrap_or(cur_meta);
-        let final_sha = bundle::compute_commit_sha256(&fresh_meta);
+        let final_sha = bundle::compute_commit_sha256(&bundle::hydrate_meta_hunks(&store, &fresh_meta));
         let _ = bundle::record_receipt_for_meta(&store, &final_sha, None, id, &res);
         res["commit_sha256"] = json!(final_sha);
     }
@@ -492,6 +530,13 @@ pub fn dry_run_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Valu
         .or_else(|| args.get("id"))
         .and_then(|v| v.as_str())
         .ok_or("svn_review_dry_run 需要 review_id")?;
+    if let Some(exp) = args.get("expected_content_sha256").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let meta = store.get_meta(id)?;
+        let actual = bundle::content_sha256_for_store_meta(&store, &meta);
+        if !exp.eq_ignore_ascii_case(&actual) {
+            return Err(format!("审阅内容指纹不匹配：期望 content_sha256={}，实际为 {}。已拒绝预演。", exp, actual));
+        }
+    }
     store.dry_run_review(id, Some(args))
 }
 
