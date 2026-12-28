@@ -374,16 +374,14 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
     文件
   </button>
   <div class="top-title" id="topTitle">加载中…</div>
-  <span class="badge b-muted" id="topState">…</span>
   <span id="topStats"></span>
   <span class="spacer"></span>
-  <a class="btn btn-sm" id="linkAllReviews" href="#">全部审阅单</a>
   <button class="btn btn-sm" id="btnFontSettings" title="字体与字号设置 (t)" aria-haspopup="true" aria-expanded="false">
     <span style="font-weight:700;font-size:0.9rem;letter-spacing:-0.02em">Aa</span>
     <span id="btnFontLabel" style="font-weight:500">14px</span>
   </button>
   <button class="btn btn-sm btn-icon" id="btnTheme" title="切换深浅色主题" aria-label="切换深浅色主题">🌓</button>
-  <button class="btn btn-sm" id="btnToggleRight" title="显示/隐藏审阅面板">审阅面板 ⇥</button>
+  <button class="btn btn-sm" id="btnToggleRight" title="显示/隐藏审阅面板">详情 ⇥</button>
 </header>
 <div class="drawer-backdrop" id="drawerBackdrop"></div>
 
@@ -431,12 +429,10 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
     <div class="side-sticky">
       <div class="side-head">
         <span>变更文件<span class="count-pill" id="fileCnt">0</span></span>
-        <button class="btn btn-sm" id="btnToggleAllChk" title="全选/取消">全选</button>
       </div>
       <input class="search" id="fileSearch" placeholder="过滤文件名… ( / )">
       <div class="filter-pills">
         <button class="btn btn-sm active" data-f="all">全部</button>
-        <button class="btn btn-sm" data-f="unreviewed">未阅</button>
         <button class="btn btn-sm" data-f="conflict">冲突</button>
       </div>
     </div>
@@ -457,7 +453,6 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
           </button>
         </div>
         <label class="chk"><input type="checkbox" id="chkWrap"> 自动换行</label>
-        <label class="chk" id="lblOnlyUnreviewed"><input type="checkbox" id="chkOnlyUnreviewed"> 只看未阅</label>
         <label class="chk" id="lblSyncHScroll" title="并排视图下拖动任意一侧横向滑块，另一侧按比例同步滚动" style="display:none"><input type="checkbox" id="chkSyncHScroll" checked> 联动横滑</label>
         <span class="spacer"></span>
         <div class="diff-nav" role="group" aria-label="Diff 快速跳转">
@@ -465,21 +460,9 @@ input[type=range].fp-range { flex: 1; accent-color: var(--accent); cursor: point
           <span class="diff-count none" id="diffNavCounter">0 / 0</span>
           <button id="btnNextDiff" title="下一处 diff (n 或 Alt+↓)" disabled>下一处 diff ↓</button>
         </div>
-        <button class="btn btn-sm" id="btnRefresh" title="重新拉取审阅单">↻ 刷新</button>
         <button class="btn btn-sm" id="btnExpandAll">全部折叠</button>
       </div>
-      <div class="toolbar-row sub">
-        <div class="kbd-hints">
-          <span><kbd>n</kbd> 下一处 diff</span>
-          <span><kbd>p</kbd> 上一处 diff</span>
-          <span><kbd>j</kbd><kbd>k</kbd> 切文件</span>
-          <span><kbd>s</kbd> 切视图</span>
-          <span><kbd>t</kbd> 字体</span>
-          <span><kbd>←</kbd><kbd>→</kbd> 横滑代码</span>
-        </div>
-        <span style="flex:1"></span>
-        <span id="tbHintRight" style="font-size:0.76rem">长行直接左右拖底部滑块（或 Shift+滚轮）· 点行号左侧 <b>+</b> 写意见</span>
-      </div>
+
     </div>
     <div id="fileCards"><div class="empty-box">正在加载审阅内容…</div></div>
   </main>
@@ -494,57 +477,13 @@ const state = {
   activeFileId: null, openCommentAt: null, dirtyForm: false, listFilter: '',
   diffTargets: [], diffIndex: -1, bundle: null, syncHScroll: true,
 };
-const TOKEN = new URLSearchParams(location.search).get('k') || '';
-const isListPage = location.pathname === '/' || location.pathname === '/index.html';
+const isListPage = false;
+let _measureState = null;
+let _rowHeightSyncRaf = null;
+let _scrollSyncTimer = null;
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
-function withToken(url) {
-  const sep = url.includes('?') ? '&' : '?';
-  return url + sep + 'k=' + encodeURIComponent(TOKEN);
-}
-async function api(path, method='GET', body=null) {
-  if (state.bundle) throw new Error('当前为离线自包含 HTML 审阅包（不依赖本地 HTTP 服务）');
-  const opts = { method, headers: { 'X-Review-Token': TOKEN } };
-  if (body !== null) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
-  const r = await fetch(path, opts);
-  const data = await r.json();
-  if (!r.ok && data.ok !== false) throw new Error(data.error || ('HTTP ' + r.status));
-  return data;
-}
-function toast(msg, kind='') {
-  const el = document.createElement('div');
-  el.className = 'toast ' + kind;
-  el.textContent = msg;
-  document.getElementById('toastWrap').appendChild(el);
-  setTimeout(() => el.remove(), kind === 'err' ? 9000 : 4500);
-}
-function fmtTime(sec) {
-  if (!sec) return '-';
-  const d = new Date(sec * 1000);
-  return d.toLocaleString('zh-CN', { hour12: false });
-}
-function stateBadge(st) {
-  const map = { pending: ['待审阅', 'b-pending'], approved: ['已批准 · 待提交', 'b-approved'], committed: ['已提交', 'b-committed'], rejected: ['已驳回', 'b-rejected'], discarded: ['已丢弃', 'b-discarded'], committing: ['提交中…', 'b-pending'] };
-  const [txt, cls] = map[st] || [st || '未知', 'b-muted'];
-  return `<span class="badge ${cls}">${txt}</span>`;
-}
-function changeTag(c, conflicted) {
-  if (conflicted) return '<span class="tag tag-D" title="有冲突">!</span>';
-  const m = { added: 'A', modified: 'M', modified_or_added: 'M', deleted: 'D', props: 'P', mkdir: 'A', copied: 'A' };
-  return `<span class="tag tag-${m[c] || 'M'}">${m[c] || 'M'}</span>`;
-}
-
-function kindLabel(k) {
-  const m = { ops: '零Checkout批量提交', edit: '单文件修改', zero_wc_merge: '内存三方合并 (zero_wc)', sparse_wc_merge: '稀疏工作副本官方合并 (sparse_wc)', wc_local: '本地工作副本改动', branch_compare: '跨分支只读对比' };
-  return m[k] || k;
-}
-
-function isReadonlyReview(r) {
-  if (!r) return false;
-  if (state.bundle) return true; // Offline HTML bundles never mutate server state via browser checkboxes; handoff is done via Agent prompt.
-  return r.readonly === true || r.kind === 'branch_compare';
 }
 
 // ---------------- FONT & SIZE PREFERENCES ----------------
@@ -740,162 +679,27 @@ function initFontControls() {
   applyFontPrefs(false);
 }
 
-
-// ---------------- LIST PAGE ----------------
-async function renderListPage() {
-  document.getElementById('topTitle').textContent = '审阅单列表';
-  document.getElementById('topState').outerHTML = '';
-  document.getElementById('linkAllReviews').href = withToken('/');
-  const ly = document.getElementById('layout');
-  ly.classList.add('list-mode');
-  ly.classList.remove('hide-left', 'hide-right');
-  document.getElementById('btnToggleLeft').style.display = 'none';
-  document.getElementById('btnToggleRight').style.display = 'none';
-  const db = document.getElementById('drawerBackdrop');
-  if (db) db.classList.remove('show');
-  const main = document.getElementById('mainPane');
-  const r = await api('/api/reviews', 'GET');
-  const items = r.reviews || [];
-  const rows = items.map(it => `
-    <tr>
-      <td><a href="${withToken('/r/' + encodeURIComponent(it.id))}" style="color:var(--accent);text-decoration:none;font-weight:600">${esc(it.title)}</a>
-        <div class="mono" style="color:var(--muted);font-size:0.78rem;margin-top:3px">${esc(it.id)} · ${esc(kindLabel(it.kind))}</div></td>
-      <td>${stateBadge(it.state)}</td>
-      <td>${it.files_count} 文件<br><span class="stat-add">+${it.total_additions || 0}</span> <span class="stat-del">-${it.total_deletions || 0}</span></td>
-      <td style="max-width:340px;word-break:break-all">${esc(it.message)}${it.commit_revision ? `<div class="mono" style="color:var(--green);font-weight:600;margin-top:2px">r${it.commit_revision}</div>` : ''}</td>
-      <td style="color:var(--muted);font-size:0.84rem">${fmtTime(it.updated_at)}</td>
-      <td><a class="btn btn-sm" href="${withToken('/r/' + encodeURIComponent(it.id))}">打开审阅</a></td>
-    </tr>`).join('');
-  main.style.padding = '20px';
-  main.innerHTML = `
-    <div class="list-wrap">
-      <div style="display:flex;align-items:center;gap:10px;margin:0 0 16px">
-        <div>
-          <h2 style="margin:0;font-size:1.3rem;letter-spacing:-0.01em">审阅单工作台</h2>
-          <div style="color:var(--muted);font-size:0.84rem;margin-top:2px">提交前审阅代码改动，或查看跨分支只读对比 · 所有改动需经你确认才会写入 SVN</div>
-        </div>
-        <span class="spacer"></span>
-        <button class="btn" onclick="renderListPage()">↻ 刷新</button>
-        <button class="btn btn-accent" id="btnNewReview">+ 新建审阅单</button>
-      </div>
-      <div class="list-card">
-        <table class="list-table">
-          <thead><tr>
-            <th style="padding:9px 8px">标题 / ID / 类型</th><th style="padding:9px 8px">状态</th><th style="padding:9px 8px">规模</th><th style="padding:9px 8px">提交说明</th><th style="padding:9px 8px">更新时间</th><th style="padding:9px 8px"></th>
-          </tr></thead>
-          <tbody>${rows || '<tr><td colspan="6" class="empty-box">暂无审阅单。让 Agent 用 svn_review_create / svn_edit(review=true) / svn_merge(review=true) 创建，或点右上角「新建审阅单」。</td></tr>'}</tbody>
-        </table>
-      </div>
-    </div>`;
-  document.getElementById('btnNewReview').onclick = openCreateModal;
+function changeTag(c, conflicted) {
+  if (conflicted) return '<span class="tag tag-D" title="有冲突">!</span>';
+  const m = { added: 'A', modified: 'M', modified_or_added: 'M', deleted: 'D', props: 'P', mkdir: 'A', copied: 'A' };
+  return `<span class="tag tag-${m[c] || 'M'}">${m[c] || 'M'}</span>`;
 }
 
-function openCreateModal() {
-  const m = document.getElementById('modalBody');
-  m.innerHTML = `
-    <h3>新建代码审阅单</h3>
-    <div class="stack">
-      <div><label>类型</label><select id="crKind" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px">
-        <option value="edit">修改单个远程文件（old_text → new_text 或全文）</option>
-        <option value="ops">批量远程操作 JSON（ops 数组）</option>
-        <option value="merge">跨分支合并预演（zero_wc 内存合并）</option>
-      </select></div>
-      <div id="crFieldsEdit">
-        <div style="margin-bottom:8px"><label>文件 URL</label><input type="text" id="crUrl" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px" placeholder="https://svn.example.com/repo/trunk/src/main.py"></div>
-        <div style="margin-bottom:8px"><label>要替换的原内容 old_text（留空则需直接填下方全文）</label><textarea id="crOld" rows="3" style="width:100%;border:1px solid var(--border);border-radius:6px"></textarea></div>
-        <div style="margin-bottom:8px"><label>新内容 new_text（或完整文件内容）</label><textarea id="crNew" rows="5" style="width:100%;border:1px solid var(--border);border-radius:6px"></textarea></div>
-      </div>
-      <div id="crFieldsOps" style="display:none">
-        <label>ops JSON 数组（相对 base_url 或绝对 URL）</label>
-        <input type="text" id="crBaseUrl" placeholder="base_url（可选）" style="width:100%;padding:6px;margin:4px 0;border:1px solid var(--border);border-radius:6px">
-        <textarea id="crOps" rows="7" placeholder='[{"action":"put","path":"a.py","content":"print(1)\n"}]' style="width:100%;border:1px solid var(--border);border-radius:6px"></textarea>
-      </div>
-      <div id="crFieldsMerge" style="display:none">
-        <div style="margin-bottom:6px"><label>源分支 src_url</label><input id="crSrc" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px"></div>
-        <div style="margin-bottom:6px"><label>目标分支 dst_url</label><input id="crDst" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px"></div>
-        <div style="margin-bottom:6px"><label>版本号 revs（逗号分隔）或 issue 关键字</label><input id="crRevs" placeholder="101,102 或 issue:12345" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px"></div>
-      </div>
-      <div><label>提交说明（Commit Message）</label><input type="text" id="crMsg" value="" placeholder="提交说明（按仓库要求填写）" style="width:100%;padding:6px;border:1px solid var(--border);border-radius:6px"></div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
-        <button class="btn" id="crCancel">取消</button>
-        <button class="btn btn-accent" id="crSubmit">生成审阅单</button>
-      </div>
-    </div>`;
-  document.getElementById('modalMask').classList.add('show');
-  const toggle = () => {
-    const k = document.getElementById('crKind').value;
-    document.getElementById('crFieldsEdit').style.display = k === 'edit' ? '' : 'none';
-    document.getElementById('crFieldsOps').style.display = k === 'ops' ? '' : 'none';
-    document.getElementById('crFieldsMerge').style.display = k === 'merge' ? '' : 'none';
-  };
-  document.getElementById('crKind').onchange = toggle;
-  document.getElementById('crCancel').onclick = closeModal;
-  document.getElementById('crSubmit').onclick = async () => {
-    try {
-      const k = document.getElementById('crKind').value;
-      const msg = document.getElementById('crMsg').value.trim();
-      const payload = { kind: k === 'edit' ? 'edit' : (k === 'merge' ? 'merge' : 'ops'), message: msg || undefined };
-      if (k === 'edit') {
-        payload.url = document.getElementById('crUrl').value.trim();
-        const o = document.getElementById('crOld').value;
-        const n = document.getElementById('crNew').value;
-        if (o) { payload.old_text = o; payload.new_text = n; } else { payload.content = n; }
-      } else if (k === 'ops') {
-        payload.ops = JSON.parse(document.getElementById('crOps').value);
-        payload.base_url = document.getElementById('crBaseUrl').value.trim() || undefined;
-      } else {
-        payload.src_url = document.getElementById('crSrc').value.trim();
-        payload.dst_url = document.getElementById('crDst').value.trim();
-        const rv = document.getElementById('crRevs').value.trim();
-        if (rv.startsWith('issue:') || /^#?\d{5,6}$/.test(rv) && rv.replace('#','').length < 7 && !rv.includes(',')) {
-          payload.issue = rv.replace('issue:', '');
-        } else {
-          payload.revs = rv.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
-        }
-      }
-      const r = await api('/api/review/create', 'POST', payload);
-      closeModal();
-      location.href = withToken('/r/' + encodeURIComponent(r.result.review_id));
-    } catch (e) { toast('创建失败：' + e.message, 'err'); }
-  };
+function isReadonlyReview(r) {
+  if (!r) return false;
+  if (state.bundle) return true; // Offline HTML bundles never mutate server state via browser checkboxes; handoff is done via Agent prompt.
+  return r.readonly === true || r.kind === 'branch_compare';
 }
+
+function toast(msg, kind='') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  document.getElementById('toastWrap').appendChild(el);
+  setTimeout(() => el.remove(), kind === 'err' ? 9000 : 4500);
+}
+
 function closeModal() { document.getElementById('modalMask').classList.remove('show'); }
-
-// ---------------- DETAIL PAGE ----------------
-async function loadReview(initial=false) {
-  if (state.bundle) return;
-  try {
-    const r = await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=1', 'GET');
-    if (!r.ok || !r.review) { document.getElementById('fileCards').innerHTML = `<div class="empty-box">${esc(r.error || '审阅单不存在')}</div>`; return; }
-    const incoming = r.review;
-    if (!initial && state.review) {
-      if (state.dirtyForm || state.editing.size > 0 || state.openCommentAt) {
-        // Local unsaved changes: only update if remote iteration didn't conflict
-        if (incoming.iteration !== state.review.iteration && !state.lastWarnedIter) {
-          state.lastWarnedIter = incoming.iteration;
-          toast('提示：Agent 或另一个窗口更新了审阅单。保存当前编辑后点「刷新」即可同步最新版本。');
-        }
-        return;
-      }
-      if (incoming.iteration === state.review.iteration && incoming.state === state.review.state &&
-          incoming.message === state.review.message && incoming.files.length === state.review.files.length &&
-          JSON.stringify(incoming.files.map(f=>[f.id,f.included,f.reviewed,f.comments&&f.comments.length,f.new_blob])) === JSON.stringify(state.review.files.map(f=>[f.id,f.included,f.reviewed,f.comments&&f.comments.length,f.new_blob]))) {
-        return;
-      }
-    }
-    const prevIter = state.review ? state.review.iteration : null;
-    if (prevIter !== null && incoming.iteration !== prevIter && state.review && incoming.iteration > prevIter) {
-      setTimeout(() => toast(`审阅内容已更新到第 ${incoming.iteration} 轮（代码已按意见刷新）`, 'ok'), 50);
-    }
-    const hadId = state.review && state.review.id === incoming.id;
-    if (!hadId) { state.collapsed = new Set(); }
-    state.review = incoming;
-    state.dirtyForm = false;
-    renderDetail();
-  } catch (e) {
-    if (initial) document.getElementById('fileCards').innerHTML = `<div class="empty-box">加载失败：${esc(e.message)}</div>`;
-  }
-}
 
 function visibleFiles() {
   if (!state.review) return [];
@@ -908,91 +712,6 @@ function visibleFiles() {
     if (state.onlyUnreviewed && f.reviewed) return false;
     return true;
   });
-}
-
-function renderDetail() {
-  const r = state.review;
-  if (!r) return;
-  const ly0 = document.getElementById('layout');
-  if (ly0) ly0.classList.remove('list-mode');
-  if (typeof syncPanelToggleUi === 'function') syncPanelToggleUi();
-  document.getElementById('topTitle').textContent = r.title || r.id;
-  if (state.bundle) {
-    document.getElementById('topState').outerHTML = `<span id="topState" style="display:none"></span>`;
-  } else {
-    document.getElementById('topState').outerHTML = `<span id="topState">${stateBadge(r.state)}</span>`;
-  }
-  document.getElementById('topStats').innerHTML = `<span class="stats-pill"><span class="stat-add">+${r.total_additions || 0}</span><span class="stat-del">-${r.total_deletions || 0}</span></span>`;
-  document.getElementById('fileCnt').textContent = String(r.files.length);
-  document.getElementById('linkAllReviews').href = withToken('/');
-  document.querySelectorAll('#viewSeg button').forEach(b => b.classList.toggle('active', b.dataset.v === state.view));
-  document.getElementById('chkWrap').checked = state.wrap;
-  document.getElementById('chkOnlyUnreviewed').checked = state.onlyUnreviewed;
-  document.querySelectorAll('.filter-pills .btn').forEach(b => b.classList.toggle('active', b.dataset.f === state.filter));
-  document.getElementById('mainPane').classList.toggle('wrap-on', state.wrap);
-  const isRo = isReadonlyReview(r);
-  const roBox = document.querySelector('.layout');
-  if (roBox) roBox.classList.toggle('is-readonly', isRo);
-
-  renderBanners();
-  renderFileList();
-  renderFileCards();
-  renderSidePanel();
-  syncExpandAllButton();
-  syncDiffTableWidths();
-  scheduleRowHeightSync();
-}
-
-function renderBanners() {
-  const r = state.review;
-  if (state.bundle) { renderBundleBanners(); return; }
-  let html = '';
-  if (isReadonlyReview(r)) {
-    const u1 = (r.extra && r.extra.url1) || r.url1 || r.base_url || '';
-    const u2 = (r.extra && r.extra.url2) || r.url2 || '';
-    const r1 = (r.extra && r.extra.rev1) || r.url1_rev || '';
-    const r2 = (r.extra && r.extra.rev2) || r.url2_rev || '';
-    const tms = (r.extra && r.extra.timing_ms) ? (Math.round(r.extra.timing_ms * 10) / 10) + ' ms' : '';
-    html += `<div class="info-banner">
-      <div style="font-weight:700;color:var(--accent);margin-bottom:4px">🔍 远端只读对比（Zero-Checkout，不会提交到 SVN）${tms ? ` · 对比耗时 <span class="mono">${esc(tms)}</span>` : ''}</div>
-      <div style="word-break:break-all"><b>左 / 基准 (A)：</b><span class="mono">${esc(u1)}</span> ${r1 ? `<span style="color:var(--muted)">r${esc(r1)}</span>` : ''}</div>
-      <div style="word-break:break-all"><b>右 / 对比 (B)：</b><span class="mono">${esc(u2)}</span> ${r2 ? `<span style="color:var(--muted)">r${esc(r2)}</span>` : ''}</div>
-      <div style="color:var(--muted);margin-top:2px">可点击任意代码行添加评论、标记已阅，然后点右侧「复制对比结论给 Agent」。${(r.extra && r.extra.compare_note) ? ' ' + esc(r.extra.compare_note) : ''}</div>
-    </div>`;
-  } else if (r.state === 'committed') {
-    const rev = (r.commit_result && (r.commit_result.revision || (r.commit_result.commit_result && r.commit_result.commit_result.revision))) || (r.commit_result && r.commit_result.revision);
-    html += `<div class="commit-banner"><b>✅ 已提交到 SVN</b> ${rev ? `Revision <span class="mono" style="font-weight:700">r${esc(rev)}</span>` : ''} · 提交时间 ${fmtTime(r.committed_at)} · 提交人 ${esc((r.commit_result && r.commit_result.author) || r.approved_by || '')}
-      ${r.commit_error ? '' : ''}</div>`;
-  } else if (r.state === 'rejected') {
-    html += `<div class="reject-banner"><b>已驳回此审阅单。</b><div style="margin-top:4px">原因：${esc(r.review_note || '未填写')}</div><div style="margin-top:6px;font-size:12px;color:var(--muted)">你可以直接修改下方代码或让 Agent 按意见修改后重新提交到审阅，再点击「重新打开并批准」。</div></div>`;
-  }
-  if (r.commit_error) {
-    html += `<div class="reject-banner" style="background:var(--red-bg)"><b>上一次提交未成功（远端未写入部分修改，可修正后重试）：</b><div class="mono" style="margin-top:5px;white-space:pre-wrap">${esc(r.commit_error)}</div></div>`;
-  }
-  document.getElementById('bannerArea').innerHTML = html;
-}
-
-function renderFileList() {
-  const list = visibleFiles();
-  const html = list.map(f => {
-    const inc = f.included !== false;
-    const parts = splitFilePath(f.path);
-    const nmHtml = parts.dir ? `<span class="fi-dir">${esc(parts.dir)}</span><span class="fi-base">${esc(parts.base)}</span>` : `<span class="fi-base">${esc(parts.base)}</span>`;
-    return `<div class="file-item ${state.activeFileId === f.id ? 'active' : ''}" data-fid="${esc(f.id)}" onclick="scrollToFile('${esc(f.id)}')" title="${esc(f.path)}">
-      ${isReadonlyReview(state.review) ? '' : `<input type="checkbox" ${inc ? 'checked' : ''} onclick="event.stopPropagation(); toggleInclude('${esc(f.id)}', this.checked)" title="勾选则包含在本次提交中">`}
-      <div class="fi-body">
-        <div class="fi-name">${changeTag(f.change, f.conflicted)}<span class="fi-text">${nmHtml}</span></div>
-        <div class="fi-meta">
-          ${f.is_dir ? '<span class="badge b-muted" style="padding:0 5px;font-size:0.7rem">目录/属性</span>' : f.binary ? '<span class="badge b-muted" style="padding:0 5px;font-size:0.7rem">二进制</span>' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
-          ${f.conflicted ? '<span class="badge b-conflict" style="padding:0 5px;font-size:0.7rem">冲突</span>' : ''}
-          ${f.reviewed ? '<span class="reviewed-dot" title="已标记审阅通过"></span>' : ''}
-          ${(f.comments && f.comments.length) ? `<span title="评论">💬${f.comments.length}</span>` : ''}
-          <span>${f.change === 'added' && (!f.base_rev || f.base_rev < 0) ? '新增' : 'base r' + (f.base_rev || 0)}</span>
-        </div>
-      </div>
-    </div>`;
-  }).join('');
-  document.getElementById('fileList').innerHTML = html || '<div class="empty-box" style="padding:20px 6px;font-size:12px">没有匹配的文件</div>';
 }
 
 function splitFilePath(p) {
@@ -1025,36 +744,6 @@ function scrollToFile(fid) {
   syncDiffIndexToFile(fid);
 }
 
-function toggleInclude(fid, val) {
-  const f = state.review.files.find(x => x.id === fid);
-  if (f) { f.included = val; sendPatch({ included_files: state.review.files.filter(x => x.included !== false).map(x => x.id) }, false); renderFileList(); renderSidePanel(); }
-}
-
-async function sendPatch(patch, reload=true, silent=false) {
-  if (state.bundle) {
-    applyBundlePatchLocal(patch);
-    renderDetail();
-    if (!silent) toast('已在当前页面生效（点右侧「导出确认版 HTML」或「复制提交指令」交给 Agent）', 'ok');
-    return true;
-  }
-  patch.id = state.id;
-  try {
-    const r = await api('/api/review/patch', 'POST', patch);
-    if (!r.ok) { toast(r.error || '保存失败', 'err'); return false; }
-    if (reload && r.review) {
-      state.review = r.review;
-      state.dirtyForm = false;
-      renderDetail();
-    }
-    if (!silent) toast('已保存', 'ok');
-    return true;
-  } catch (e) {
-    toast('保存失败：' + e.message, 'err');
-    return false;
-  }
-}
-
-// ---------------- DIFF RENDER ----------------
 function renderWordSpans(text, spans, cls) {
   if (!spans || !spans.length || !text) return esc(text);
   const chars = Array.from(text);
@@ -1100,9 +789,6 @@ function pairSplitRows(flat) {
   return pairs;
 }
 
-// Pixel-accurate measurement via an offscreen DOM span styled with the exact table CSS font.
-// Avoids canvas ctx.font shorthand parsing quirks with quoted CJK font stacks.
-let _measureState = null;
 function getMeasureSpan() {
   const key = (fontPrefs.size || 14) + '|' + currentFontStack();
   if (!_measureState || _measureState.key !== key) {
@@ -1121,6 +807,7 @@ function getMeasureSpan() {
   }
   return _measureState;
 }
+
 function measureCodeLinePx(text) {
   const ms = getMeasureSpan();
   const s = String(text == null ? '' : text);
@@ -1203,132 +890,10 @@ function syncDiffTableWidths() {
   syncScrollableHints();
 }
 
-function openInlineCommentRow() {
-  const fid = state.openCommentAt.fid;
-  return `<div class="drow comment-input-tr full-span-row"><div class="full-span-td"><div class="comment-box-inline full-span-box"><div style="margin-bottom:4px;color:var(--muted);font-size:0.86rem">对 ${state.openCommentAt.side === 'new' ? '新版' : '旧版'} 第 ${esc(state.openCommentAt.line)} 行写意见：</div>
-    <textarea id="cmInput" placeholder="写下问题、建议或需要 Agent 修改的地方…（Ctrl+Enter 发表）" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();submitInlineComment('${esc(fid)}');}else if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeInlineComment();}"></textarea><div style="margin-top:6px;display:flex;gap:6px;justify-content:flex-end"><button class="btn btn-sm" onclick="closeInlineComment()">取消 (Esc)</button><button class="btn btn-sm btn-accent" onclick="submitInlineComment('${esc(fid)}')">发表评论 (Ctrl+Enter)</button></div></div></div></div>`;
-}
-
-function renderHunkHeader(h) {
-  const label = h.header.replace(/^@@.*?@@\s*/, '');
-  return `<div class="drow hunk-sep full-span-row"><div class="hunk-hdr" title="${esc(h.header)}"><span>${esc(h.header)}</span><span class="hunk-label">${esc(label)}</span></div></div>`;
-}
-
-function renderSplitDiff(f, metrics) {
-  if (!metrics) metrics = computeDiffTableMetrics(f);
-  const pairs = pairSplitRows(flattenDiff(f));
-  const wA = state.wrap ? '100%' : metrics.leftTotalWidth;
-  const wB = state.wrap ? '100%' : metrics.rightTotalWidth;
-  const cwA = state.wrap ? '0px' : metrics.leftCodeWidth;
-  const cwB = state.wrap ? '0px' : metrics.rightCodeWidth;
-
-  let lHtml = '', rHtml = '';
-  let grp = -1, inGrp = false, seq = 0;
-  for (const p of pairs) {
-    if (p.kind === 'hunk') {
-      const hSeq = seq++;
-      lHtml += '<div class="drow hunk-sep full-span-row" data-seq="' + hSeq + '">' + hunkHdrInner(p.h, 'a') + '</div>';
-      rHtml += '<div class="drow hunk-sep full-span-row" data-seq="' + hSeq + '">' + hunkHdrInner(p.h, 'b') + '</div>';
-      inGrp = false;
-      continue;
-    }
-    const { l, r } = p;
-    let lCls = '', lSCls = '', lSign = '', rCls = '', rSCls = '', rSign = '';
-    let lBody = '', rBody = '';
-    if (l) {
-      if (l.type === 'del') { lCls = 'ln-del'; lSCls = 'sign-del'; lSign = '-'; lBody = renderWordSpans(l.s, l.spans, 'word-del'); }
-      else { lBody = esc(l.s); }
-    }
-    if (r) {
-      if (r.type === 'add') { rCls = 'ln-add'; rSCls = 'sign-add'; rSign = '+'; rBody = renderWordSpans(r.s, r.spans, 'word-add'); }
-      else { rBody = esc(r.s); }
-    }
-    const lBtn = l && l.old ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','old',${l.old})" title="对这行写审阅意见">+</button>` : '';
-    const rBtn = r && r.new ? `<button class="add-comment-btn" onclick="openInlineComment('${esc(f.id)}','new',${r.new})" title="对这行写审阅意见">+</button>` : '';
-    const isChange = (l && l.type === 'del') || (r && r.type === 'add');
-    if (isChange) { if (!inGrp) { grp++; inGrp = true; } } else inGrp = false;
-    const gAttr = isChange ? ' data-g="' + grp + '"' : '';
-    const clsRow = 'drow diff-row diff-tr ' + (isChange ? 'is-change' : '');
-    const rowSeq = seq++;
-    lHtml += '<div class="' + clsRow + '" data-side="a" data-seq="' + rowSeq + '"' + gAttr + ' style="width:' + wA + '">' +
-      '<div class="dcell gut split-gut-sticky" style="width:52px">' + (l && l.old ? l.old : '') + lBtn + '</div>' +
-      '<div class="dcell sign split-sign-sticky ' + lSCls + '" style="width:22px">' + lSign + '</div>' +
-      '<div class="dcell code-flex ' + lCls + '" style="width:' + cwA + '">' + lBody + (l && l.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
-    '</div>';
-    rHtml += '<div class="' + clsRow + '" data-side="b" data-seq="' + rowSeq + '"' + gAttr + ' style="width:' + wB + '">' +
-      '<div class="dcell gut split-gut-sticky" style="width:52px">' + (r && r.new ? r.new : '') + rBtn + '</div>' +
-      '<div class="dcell sign split-sign-sticky ' + rSCls + '" style="width:22px">' + rSign + '</div>' +
-      '<div class="dcell code-flex ' + rCls + '" style="width:' + cwB + '">' + rBody + (r && r.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
-    '</div>';
-
-    // Inline comment boxes + line comments anchored right under the row, paired by data-seq so lines never drift apart
-    const extraSeq = seq++;
-    lHtml += renderSplitExtraUnderRow(f, l, 'old', extraSeq);
-    rHtml += renderSplitExtraUnderRow(f, r, 'new', extraSeq);
-  }
-  const orphanA = renderOrphanSplitComments(f, 'old');
-  const orphanB = renderOrphanSplitComments(f, 'new');
-  lHtml += orphanA + '<div class="drow extra-pair-row" data-empty="1" data-seq="o"></div>'.repeat(orphanCount(f, 'old') < orphanCount(f, 'new') ? orphanCount(f, 'new') - orphanCount(f, 'old') : 0);
-  rHtml += orphanB + '<div class="drow extra-pair-row" data-empty="1" data-seq="o"></div>'.repeat(orphanCount(f, 'new') < orphanCount(f, 'old') ? orphanCount(f, 'old') - orphanCount(f, 'new') : 0);
-
-  return '<div class="split-panes diff-split">' +
-    '<div class="diff-wrap split-pane pane-a" data-fid="' + esc(f.id) + '" data-side="a" tabindex="0" title="左侧 A（基准）：拖动底部滑块横向滚动（默认两侧联动）；Shift+滚轮 或 悬停按 ←/→">' +
-      '<div class="diff-table diff-pane-table" data-side="a" style="width:' + wA + '">' + lHtml + '</div>' +
-    '</div>' +
-    '<div class="diff-wrap split-pane pane-b" data-fid="' + esc(f.id) + '" data-side="b" tabindex="0" title="右侧 B（对比）：拖动底部滑块横向滚动（默认两侧联动）；Shift+滚轮 或 悬停按 ←/→">' +
-      '<div class="diff-table diff-pane-table" data-side="b" style="width:' + wB + '">' + rHtml + '</div>' +
-    '</div>' +
-  '</div>';
-}
-
-function orphanCount(f, side) {
-  const lineSet = new Set();
-  (f.hunks || []).forEach(h => (h.lines || []).forEach(l => {
-    if (side === 'old' && l.old) lineSet.add(String(l.old));
-    if (side === 'new' && l.new) lineSet.add(String(l.new));
-  }));
-  return (f.comments || []).filter(c => (c.side || 'new') === side && !lineSet.has(String(c.line))).length;
-}
-
 function hunkHdrInner(h, sideKey) {
   const tag = sideKey === 'a' ? 'A' : 'B';
   const cls = sideKey === 'a' ? 'pane-tag-a' : 'pane-tag-b';
   return '<div class="hunk-hdr" title="' + esc(h.header) + '"><span>' + esc(h.header) + '</span><span class="pane-tag ' + cls + '">' + tag + '</span></div>';
-}
-
-function renderSplitExtraUnderRow(f, ln, side, seq) {
-  if (!ln) return '<div class="drow extra-pair-row" data-seq="' + seq + '" data-empty="1" style="display:none"></div>';
-  const lineNo = side === 'new' ? ln.new : ln.old;
-  const cms = (f.comments || []).filter(c => (c.side || 'new') === side && lineNo && String(c.line) === String(lineNo));
-  const oc = state.openCommentAt;
-  const openHere = oc && oc.fid === f.id && oc.side === side && lineNo && String(oc.line) === String(lineNo);
-  if (!cms.length && !openHere) return '<div class="drow extra-pair-row" data-seq="' + seq + '" data-empty="1" style="display:none"></div>';
-  let inner = '';
-  for (const c of cms) {
-    const realIdx = (f.comments || []).indexOf(c);
-    inner += '<div class="cm-item full-span-box" style="margin-top:4px;margin-bottom:4px">' +
-      '<div style="min-width:0;word-break:break-word"><span class="cm-loc">💬 ' + (side === 'new' ? '新版' : '旧版') + ' L' + lineNo + '</span>' + esc(c.text) + ' <span style="color:var(--muted);font-size:0.8rem">— ' + esc(c.author || 'reviewer') + '</span></div>' +
-      '<button class="btn btn-sm btn-danger" style="flex-shrink:0" onclick="deleteComment(\'' + esc(f.id) + '\',' + realIdx + ')">删除</button></div>';
-  }
-  if (openHere) {
-    inner += '<div class="comment-box-inline full-span-box" style="margin-top:2px"><div style="margin-bottom:4px;color:var(--muted);font-size:0.86rem">对 ' + (side === 'new' ? '新版' : '旧版') + ' 第 ' + esc(lineNo) + ' 行写意见：</div>' +
-      '<textarea id="cmInput" placeholder="写下问题、建议或需要 Agent 修改的地方…（Ctrl+Enter 发表）" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key===\'Enter\'){event.preventDefault();submitInlineComment(\'' + esc(f.id) + '\');}else if(event.key===\'Escape\'){event.preventDefault();event.stopPropagation();closeInlineComment();}"></textarea>' +
-      '<div style="margin-top:6px;display:flex;gap:6px;justify-content:flex-end"><button class="btn btn-sm" onclick="closeInlineComment()">取消 (Esc)</button><button class="btn btn-sm btn-accent" onclick="submitInlineComment(\'' + esc(f.id) + '\')">发表评论 (Ctrl+Enter)</button></div></div>';
-  }
-  return '<div class="drow extra-pair-row" data-seq="' + seq + '" data-empty="0"><div class="full-span-td">' + inner + '</div></div>';
-}
-
-function renderOrphanSplitComments(f, side) {
-  const lineSet = new Set();
-  (f.hunks || []).forEach(h => (h.lines || []).forEach(l => {
-    if (side === 'old' && l.old) lineSet.add(String(l.old));
-    if (side === 'new' && l.new) lineSet.add(String(l.new));
-  }));
-  const orphans = (f.comments || []).map((c, idx) => ({ c, idx })).filter(({ c }) => (c.side || 'new') === side && !lineSet.has(String(c.line)));
-  if (!orphans.length) return '';
-  return orphans.map(({ c, idx }) => '<div class="drow extra-pair-row"><div class="full-span-td"><div class="cm-item full-span-box">' +
-    '<div style="min-width:0;word-break:break-word"><span class="cm-loc">💬 L' + esc(c.line) + '</span>' + esc(c.text) + '</div>' +
-    '<button class="btn btn-sm btn-danger" onclick="deleteComment(\'' + esc(f.id) + '\',' + idx + ')">删除</button></div></div></div>').join('');
 }
 
 function syncSplitRowHeights(container) {
@@ -1367,53 +932,6 @@ function syncSplitRowHeights(container) {
   }
 }
 
-function renderInlineDiff(f, metrics) {
-  if (!metrics) metrics = computeDiffTableMetrics(f);
-  const flat = flattenDiff(f);
-  const w = state.wrap ? '100%' : metrics.inlineTotalWidth;
-  const cw = state.wrap ? '0px' : metrics.inlineCodeWidth;
-  let html = '<div class="diff-table diff-inline" style="width:' + w + '">';
-  let grp = -1, inGrp = false;
-  for (const row of flat) {
-    if (row.type === 'hunk') { html += renderHunkHeader(row); inGrp = false; continue; }
-    const isChg = row.type !== 'ctx';
-    if (isChg) { if (!inGrp) { grp++; inGrp = true; } } else inGrp = false;
-    const o = row.old || '', n = row.new || '';
-    const sign = row.t === 'add' ? '+' : (row.t === 'del' ? '-' : ' ');
-    const cls = row.t === 'add' ? 'ln-add' : (row.t === 'del' ? 'ln-del' : '');
-    const scls = row.t === 'add' ? 'sign-add' : (row.t === 'del' ? 'sign-del' : '');
-    const body = row.t === 'ctx' ? esc(row.s) : renderWordSpans(row.s, row.spans, row.t === 'add' ? 'word-add' : 'word-del');
-    html += '<div class="drow diff-row diff-tr ' + (isChg ? 'is-change' : '') + '"' + (isChg ? ' data-g="' + grp + '"' : '') + ' style="width:' + w + '">' +
-      '<div class="dcell gut gut-sticky gut-sticky-1" style="width:52px">' + o + (o ? '<button class="add-comment-btn" onclick="openInlineComment(\'' + esc(f.id) + '\',\'old\',' + row.old + ')" title="对这行写审阅意见">+</button>' : '') + '</div>' +
-      '<div class="dcell gut gut-sticky gut-sticky-2" style="width:52px">' + n + (n ? '<button class="add-comment-btn" onclick="openInlineComment(\'' + esc(f.id) + '\',\'new\',' + row.new + ')" title="对这行写审阅意见">+</button>' : '') + '</div>' +
-      '<div class="dcell sign sign-sticky ' + scls + '" style="width:22px">' + sign + '</div>' +
-      '<div class="dcell code-flex ' + cls + '" style="width:' + cw + '">' + body + (row.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
-    '</div>';
-    html += renderInlineExtraRows(f, row);
-  }
-  html += '</div>';
-  return html;
-}
-
-function renderInlineExtraRows(f, row) {
-  const o = row.old || 0, n = row.new || 0;
-  let out = '';
-  for (const [side, lineNo] of [['old', o], ['new', n]]) {
-    if (!lineNo) continue;
-    const cms = (f.comments || []).filter(c => (c.side || 'new') === side && String(c.line) === String(lineNo));
-    for (const c of cms) {
-      const realIdx = (f.comments || []).indexOf(c);
-      out += '<div class="drow comment-item-tr full-span-row"><div class="full-span-td"><div class="cm-item full-span-box">' +
-        '<div style="min-width:0;word-break:break-word"><span class="cm-loc">💬 ' + (side === 'new' ? '新版' : '旧版') + ' L' + lineNo + '</span>' + esc(c.text) + ' <span style="color:var(--muted);font-size:0.8rem">— ' + esc(c.author || 'reviewer') + ' · ' + fmtTime(c.created_at) + '</span></div>' +
-        '<button class="btn btn-sm btn-danger" style="flex-shrink:0" onclick="deleteComment(\'' + esc(f.id) + '\',' + realIdx + ')">删除</button></div></div></div>';
-    }
-    if (state.openCommentAt && state.openCommentAt.fid === f.id && state.openCommentAt.side === side && String(state.openCommentAt.line) === String(lineNo)) {
-      out += openInlineCommentRow();
-    }
-  }
-  return out;
-}
-
 function snapshotHorizontalScroll() {
   const map = new Map();
   document.querySelectorAll('#fileCards .file-card[data-fid]').forEach(card => {
@@ -1425,6 +943,7 @@ function snapshotHorizontalScroll() {
   });
   return map;
 }
+
 function restoreHorizontalScroll(map) {
   if (!map || !map.size) return;
   state._hScrollGuardUntil = performance.now() + 150;
@@ -1441,97 +960,6 @@ function restoreHorizontalScroll(map) {
   }, 160);
 }
 
-function renderFileCards() {
-  const prevHScroll = snapshotHorizontalScroll();
-  const r = state.review;
-  const files = visibleFiles();
-  const readonly = isReadonlyReview(r);
-  const editable = !state.bundle && (r.state === 'pending' || r.state === 'rejected') && !readonly;
-  if (!files.length) {
-    document.getElementById('fileCards').innerHTML = `<div class="empty-box">${r.files.length ? '当前筛选条件下没有文件' : '本次变更没有文本文件差异（可能是空变更或全部已提交）'}</div>`;
-    renderDiffNavigation();
-    return;
-  }
-  const html = files.map(f => {
-    const collapsed = state.collapsed.has(f.id);
-    const editing = state.editing.get(f.id);
-    const commentsAll = (f.comments || []).map((c, idx) => {
-      // Render general comments or ones whose lines aren't in hunks only at bottom; lines matched above already render inline, track to avoid duplicates
-      return { c, idx };
-    });
-    const allLinesInHunks = new Set();
-    (f.hunks || []).forEach(h => (h.lines || []).forEach(l => { if (l.old) allLinesInHunks.add('old:' + l.old); if (l.new) allLinesInHunks.add('new:' + l.new); }));
-    const orphanCms = commentsAll.filter(({c}) => !allLinesInHunks.has((c.side || 'new') + ':' + c.line));
-    let body = '';
-    if (!collapsed) {
-      let propsHtml = '';
-      if (f.prop_changes && f.prop_changes.length) {
-        propsHtml = `<div class="props-box"><div style="font-weight:600;margin-bottom:4px">属性变更 (${f.prop_changes.length})</div>` + f.prop_changes.map(p => `
-          <div class="prop-row"><div>属性 <b>${esc(p.name)}</b> <span class="badge b-muted" style="padding:0 5px;font-size:10px">${esc(p.action || 'modified')}</span></div>
-          ${p.old ? `<div class="prop-old">- ${esc(p.old)}</div>` : ''}${p.new ? `<div class="prop-new">+ ${esc(p.new)}</div>` : ''}</div>`).join('') + '</div>';
-      }
-      let contentHtml = '';
-      if (f.binary) {
-        contentHtml = `<div class="empty-box" style="padding:16px 20px;text-align:left;max-width:860px;margin:0 auto;line-height:1.6;font-size:13px">
-          <div>大小：${Number(f.old_size || 0).toLocaleString()} → <b>${Number(f.new_size || 0).toLocaleString()}</b> 字节${f.source_rev && f.source_rev > 0 ? ` · 来源版本 <b>r${esc(f.source_rev)}</b>` : ''}${f.new_md5 ? ` · MD5 <code style="user-select:all">${esc(f.new_md5)}</code>` : ''}</div>
-          ${f.source_url ? `<div style="color:var(--muted);font-size:12px;word-break:break-all"><code style="user-select:all">${esc(f.source_url)}</code></div>` : ''}
-        </div>`;
-      } else if (editing !== undefined) {
-        contentHtml = `<div style="background:var(--accent-bg);padding:6px 12px;font-size:12px;color:var(--accent);display:flex;justify-content:space-between;align-items:center">
-            <span>正在编辑「新文件内容」（点「保存并应用」后重新计算 diff）</span>
-            <div style="display:flex;gap:6px"><button class="btn btn-sm" onclick="cancelEdit('${esc(f.id)}')">取消</button><button class="btn btn-sm btn-accent" onclick="saveEdit('${esc(f.id)}')">保存并应用</button></div>
-          </div>
-          <textarea class="editor-area" id="editor-${esc(f.id)}" spellcheck="false" oninput="onEditorInput('${esc(f.id)}')">${esc(editing)}</textarea>`;
-      } else {
-        if (f.hunks && f.hunks.length) {
-          const metrics = computeDiffTableMetrics(f);
-          const inner = state.view === 'split' ? renderSplitDiff(f, metrics) : renderInlineDiff(f, metrics);
-          contentHtml = (state.view === 'split')
-            ? inner
-            : `<div class="diff-wrap inline-wrap" data-fid="${esc(f.id)}" tabindex="0" title="左右拖动底部横向滑块查看长行（也支持 Shift+滚轮、鼠标悬停后按 ←/→）">${inner}</div>`;
-        } else {
-          contentHtml = (f.prop_changes && f.prop_changes.length) ? (f.comment ? `<div style="padding:8px 14px;color:var(--muted);font-size:12px">${esc(f.comment)}</div>` : '') : `<div class="empty-box" style="padding:20px">文本内容未变化</div>`;
-        }
-      }
-      const orphanHtml = orphanCms.length ? `<div style="padding:8px 14px;border-top:1px solid var(--border-light);background:var(--panel2)">${orphanCms.map(({c, idx}) => `<div class="cm-item"><div><span class="cm-loc">💬 ${c.side === 'old' ? '旧版' : '新版'} L${c.line}</span>${esc(c.text)}</div><button class="btn btn-sm btn-danger" onclick="deleteComment('${esc(f.id)}',${idx})">删除</button></div>`).join('')}</div>` : '';
-      body = propsHtml + `<div class="${state.wrap ? 'wrap-on' : ''}">${contentHtml}${orphanHtml}</div>`;
-    }
-    const changeBlocks = computeFileDiffGroups(f).length;
-    return `<div class="file-card ${f.conflicted ? 'has-conflict' : ''}" id="card-${esc(f.id)}" data-fid="${esc(f.id)}">
-      <div class="fc-head ${collapsed ? 'collapsed' : ''}">
-        <button class="btn btn-sm fc-collapse-btn" onclick="toggleCollapse('${esc(f.id)}')" title="${collapsed ? '展开文件' : '折叠文件'}">${collapsed ? '▸' : '▾'}</button>
-        ${readonly ? '' : `<input type="checkbox" ${f.included !== false ? 'checked' : ''} onchange="toggleInclude('${esc(f.id)}', this.checked)" title="包含在提交中" style="accent-color:var(--accent)">`}
-        ${changeTag(f.change, f.conflicted)}
-        <div style="min-width:0;flex:1"><div class="fc-path" title="${esc(f.url || f.path)}">${esc(f.path)}</div></div>
-        ${changeBlocks ? `<button class="diff-chip" onclick="jumpToFileDiff('${esc(f.id)}')" title="跳到本文件第 1 处 diff（共 ${changeBlocks} 处）">◈ ${changeBlocks} 处 diff</button>` : ''}
-        <span class="h-scroll-hint" style="display:none;align-items:center;gap:4px;font-size:0.74rem;color:var(--muted);background:var(--panel3);padding:2px 8px;border-radius:999px;cursor:pointer;user-select:none;white-space:nowrap" onclick="scrollFileWrapStep('${esc(f.id)}')" title="存在超宽代码行：底部有横向滑块；点击向右翻一屏，Shift+点击向左翻">⇄ 可横滑</span>
-        ${f.is_dir || f.change === 'props' ? '' : `<span style="font-size:0.76rem;color:var(--muted);white-space:nowrap">${f.change === 'added' && (f.base_rev === -1 || !f.base_rev) ? '新增' : 'base r' + (f.base_rev || '-')}</span>`}
-        ${f.change === 'props' ? '' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
-        ${f.conflicted ? '<span class="badge b-conflict">有冲突</span>' : ''}
-        <div class="fc-actions">
-          ${editable && f.change !== 'props' && !f.is_dir ? `<button class="btn btn-sm ${editing !== undefined ? 'btn-accent' : ''}" onclick="startEdit('${esc(f.id)}')">${editing !== undefined ? '编辑中…' : '修改代码'}</button>` : ''}
-          ${!state.bundle && (editable || readonly) ? `<button class="btn btn-sm ${f.reviewed ? 'btn-reviewed' : ''}" onclick="toggleReviewed('${esc(f.id)}')">${f.reviewed ? '✓ 已审阅' : '标记已阅'}</button>` : ''}
-        </div>
-      </div>
-      ${f.conflicted && state.bundle && !collapsed ? `<div class="conflict-banner">⚠ 此文件存在未解决的合并冲突标记</div>` : ''}
-      ${f.conflicted && editable && !collapsed ? `<div class="conflict-banner">
-          <span>⚠ <b>此文件存在合并冲突</b>（带 <code>&lt;&lt;&lt;&lt;&lt;&lt;&lt;</code> 标记）。请编辑解决，或：</span>
-          <button class="btn btn-sm" onclick="resolveConflictQuick('${esc(f.id)}', 'keep_both_manual')">手动编辑标记</button>
-          <button class="btn btn-sm" onclick="resolveConflictQuick('${esc(f.id)}', 'target')">保留我方(TARGET)</button>
-          <button class="btn btn-sm" onclick="resolveConflictQuick('${esc(f.id)}', 'source')">采用对方(SOURCE)</button>
-          <button class="btn btn-sm btn-accent" onclick="resolveConflictQuick('${esc(f.id)}', 'accept_current')">清除标记按当前内容解决</button>
-        </div>` : ''}
-      ${body}
-    </div>`;
-  }).join('');
-  document.getElementById('fileCards').innerHTML = html;
-  restoreHorizontalScroll(prevHScroll);
-  syncScrollableHints();
-  renderDiffNavigation();
-  scheduleRowHeightSync();
-}
-
-let _rowHeightSyncRaf = null;
 function scheduleRowHeightSync() {
   if (_rowHeightSyncRaf) cancelAnimationFrame(_rowHeightSyncRaf);
   _rowHeightSyncRaf = requestAnimationFrame(() => {
@@ -1672,7 +1100,6 @@ function toggleCollapse(fid) {
   syncExpandAllButton();
 }
 
-// ---------------- DIFF NAVIGATION (连续变更块定位，模型驱动) ----------------
 function computeFileDiffGroups(f) {
   const out = [];
   const hunks = f.hunks || [];
@@ -1853,6 +1280,7 @@ function goToDiffTarget(index, opts={}) {
 }
 
 function nextDiff() { return goToDiffTarget(state.diffIndex < 0 ? 0 : state.diffIndex + 1, { dir: 1 }); }
+
 function prevDiff() { return goToDiffTarget(state.diffIndex < 0 ? state.diffTargets.length - 1 : state.diffIndex - 1, { dir: -1 }); }
 
 function syncDiffIndexToFile(fid) {
@@ -1909,448 +1337,16 @@ function syncExpandAllButton() {
   btn.textContent = allCollapsed ? '全部展开' : '全部折叠';
   btn.title = allCollapsed ? '展开所有可见文件' : '折叠所有可见文件（再点展开）';
 }
-function toggleReviewed(fid) {
-  const f = state.review.files.find(x => x.id === fid);
-  if (!f) return;
-  f.reviewed = !f.reviewed;
-  sendPatch({ reviewed_files: state.review.files.filter(x => x.reviewed).map(x => x.id) }, false).then(() => renderDetail());
-}
-function startEdit(fid) {
-  const f = state.review.files.find(x => x.id === fid);
-  if (!f) return;
-  state.editing.set(fid, f.new_text != null ? f.new_text : '');
-  state.openCommentAt = null;
-  renderFileCards();
-  setTimeout(() => { const el = document.getElementById('editor-' + fid); if (el) el.focus(); }, 20);
-}
-function onEditorInput(fid) {
-  const el = document.getElementById('editor-' + fid);
-  if (el) { state.editing.set(fid, el.value); state.dirtyForm = true; }
-}
-function cancelEdit(fid) {
-  state.editing.delete(fid);
-  state.dirtyForm = state.editing.size > 0;
-  renderFileCards();
-}
-async function saveEdit(fid) {
-  const el = document.getElementById('editor-' + fid);
-  const content = el ? el.value : state.editing.get(fid);
-  try {
-    const r = await api('/api/review/patch', 'POST', { id: state.id, file_edits: [{ id: fid, content }] });
-    if (!r.ok) { toast(r.error || '保存失败', 'err'); return; }
-    state.editing.delete(fid);
-    state.dirtyForm = state.editing.size > 0;
-    state.review = r.review;
-    renderDetail();
-    toast('代码已保存并重新生成 diff', 'ok');
-  } catch (e) { toast('保存异常：' + e.message, 'err'); }
-}
-async function resolveConflictQuick(fid, how) {
-  const f = state.review.files.find(x => x.id === fid);
-  if (!f || f.new_text == null) return;
-  let txt = f.new_text;
-  if (how === 'keep_both_manual') {
-    startEdit(fid);
-    setTimeout(() => scrollToFile(fid), 30);
-    return;
-  }
-  if (how === 'target' || how === 'source' || how === 'ours' || how === 'theirs') {
-    const wantSource = (how === 'source' || how === 'theirs');
-    const out = [];
-    let mode = 'normal';
-    for (const line of txt.split('\n')) {
-      if (line.startsWith('<<<<<<<')) { mode = 'ours'; continue; }
-      if (mode === 'ours' && line.startsWith('|||||||')) { mode = 'base'; continue; }
-      if (mode === 'base' && line === '=======') { mode = 'theirs'; continue; }
-      if (mode === 'ours' && line === '=======') { mode = 'theirs'; continue; }
-      if (line.startsWith('>>>>>>>')) { mode = 'normal'; continue; }
-      if (mode === 'normal' || (!wantSource && mode === 'ours') || (wantSource && mode === 'theirs')) out.push(line);
-    }
-    txt = out.join('\n');
-  } else if (how === 'accept_current') {
-    txt = txt.split('\n').filter(l => !(l.startsWith('<<<<<<< ') || l.startsWith('>>>>>>> ') || l.startsWith('||||||| ') || l === '=======')).join('\n');
-  }
-  await sendPatch({ file_edits: [{ id: fid, content: txt }] });
-  const nf = (state.review.files || []).find(x => x.id === fid) || f;
-  if (nf.conflicted) toast('已写入内容，但仍存在冲突标记 <<<<<<<，请手动检查解决。', 'err');
-  else toast('冲突已解决！已清除冲突标记，可以继续审阅和提交。', 'ok');
-}
-function openInlineComment(fid, side, line) {
-  state.openCommentAt = { fid, side, line };
-  state.collapsed.delete(fid);
-  renderFileCards();
-  setTimeout(() => { const t = document.getElementById('cmInput'); if (t) t.focus(); }, 20);
-}
-function closeInlineComment() { state.openCommentAt = null; renderFileCards(); }
-async function submitInlineComment(fid) {
-  const t = document.getElementById('cmInput');
-  const txt = t ? t.value.trim() : '';
-  if (!txt) { toast('评论内容不能为空', 'err'); return; }
-  const oc = state.openCommentAt || { side: 'new', line: 0 };
-  state.openCommentAt = null;
-  await sendPatch({ comments: [{ file_id: fid, side: oc.side, line: oc.line, text: txt, author: 'human-reviewer' }] }, true, true);
-}
-function deleteComment(fid, idx) {
-  sendPatch({ comments: [{ file_id: fid, delete_index: idx }] }, true, true);
-}
 
-// ---------------- SIDE PANEL ----------------
-function collectUncommittedForm() {
-  const msg = document.getElementById('commitMsgInput');
-  const rn = document.getElementById('reviewNoteInput');
-  const patch = { id: state.id };
-  if (msg && state.review && msg.value !== (state.review.message || '')) { patch.message = msg.value; state.review.message = msg.value; }
-  if (rn && state.review && rn.value !== (state.review.review_note || '')) { patch.review_note = rn.value; state.review.review_note = rn.value; }
-  return patch;
-}
-
-async function saveFormOnly(silent=true) {
-  const patch = collectUncommittedForm();
-  if (Object.keys(patch).length > 1 || !silent) {
-    return await sendPatch(patch, true, silent);
-  }
-  return true;
-}
-
-function isPlaceholderMsg(m) {
-  const rule = (state.review && state.review.message_rule) || {};
-  const ph = rule.message_placeholder || '';
-  if (ph && (m.trim() === ph || m.trim().startsWith(ph + ' '))) return true;
-  if (!ph && rule.message_regex) {
-    try { return !(new RegExp(rule.message_regex)).test(m.trim()); } catch (_) {}
-  }
-  return !m || !m.trim();
-}
-function updateMsgHint(m, dirty=false) {
-  const el = document.getElementById('msgHint');
-  if (!el || !state.review) return;
-  const rule = state.review.message_rule || {};
-  if (isPlaceholderMsg(m)) {
-    const ph = rule.message_placeholder ? `占位前缀 ${rule.message_placeholder}` : '空提交说明';
-    el.innerHTML = `<span style="color:var(--red)">提示：当前是${esc(ph)}。${esc(rule.message_hint || '提交前请填写符合仓库规范的提交说明。')}</span>`;
-  } else {
-    el.innerHTML = (rule.message_hint ? esc(rule.message_hint) : '提交说明将随本次变更一起写入 SVN 历史记录。') + (dirty ? ' <span style="color:var(--accent)">(已修改，提交时自动保存)</span>' : '');
-  }
-}
-
-function renderSidePanel() {
-  if (state.bundle) { renderBundleSidePanel(); return; }
-  const r = state.review;
-  if (isReadonlyReview(r)) {
-    renderReadonlySidePanel(r);
-    return;
-  }
-  if (!r) return;
-  const side = document.getElementById('sideRight');
-  const checks = r.checks || {};
-  const files = r.files || [];
-  const incFiles = files.filter(f => f.included !== false);
-  const reviewedCnt = files.filter(f => f.reviewed).length;
-  const confCount = incFiles.filter(f => f.conflicted).length;
-  const commentsCnt = files.reduce((s, f) => s + ((f.comments && f.comments.length) || 0), 0);
-  const editable = r.state === 'pending' || r.state === 'rejected' || r.state === 'approved';
-  const msgDirtyClass = state.dirtyForm ? 'border-color:var(--yellow)' : '';
-
-  let checkHtml = '';
-  if (checks.server_dry_run_ok === true) {
-    checkHtml = `<div class="check-ok">✔ ${esc(checks.server_dry_run_msg || '服务端预演通过')}</div>`;
-  } else if (checks.server_dry_run_ok === false) {
-    checkHtml = `<div class="check-fail">✘ ${esc(checks.server_dry_run_msg || '服务端预演失败')}</div>`;
-  } else {
-    checkHtml = `<div class="check-pending">ℹ 未预演：预演会在服务端执行完整事务后回滚（0 写入），提前暴露权限/冲突/钩子问题。</div>`;
-  }
-
-  side.innerHTML = `
-    <div class="side-section">
-      <div style="font-weight:700;font-size:14px;margin-bottom:6px">审阅与提交控制</div>
-      <div class="kv"><b>审阅单号</b><span class="mono">${esc(r.id)}</span></div>
-      <div class="kv"><b>类型</b>${esc(kindLabel(r.kind))}</div>
-      <div class="kv"><b>文件进度</b>${reviewedCnt} / ${files.length} 已阅</div>
-      ${r.state === 'approved' ? `<div class="hint" style="color:var(--accent)">批准时间：${fmtTime(r.approved_at)} · ${esc(r.approved_by || '')}</div>` : ''}
-    </div>
-    <div class="side-section">
-      <div class="side-label">提交说明 Commit Message</div>
-      <input type="text" id="commitMsgInput" value="${esc(r.message || '')}" placeholder="填写本次提交的说明" ${editable ? '' : 'disabled'}>
-      <div class="hint" id="msgHint"></div>
-    </div>
-    <div class="side-section">
-      <div class="side-label">本次审阅整体意见 / 驳回原因</div>
-      <textarea id="reviewNoteInput" rows="3" placeholder="整体评价、需要 Agent 注意的事项、驳回原因…">${esc(r.review_note || '')}</textarea>
-      <div style="display:flex;gap:6px;margin-top:6px">
-        <button class="btn btn-sm" id="btnSaveForm" onclick="saveFormOnly(false)">保存说明</button>
-        <button class="btn btn-sm" onclick="copyFeedbackForAgent()">复制修改意见给 Agent</button>
-      </div>
-    </div>
-    <div class="side-section">
-      <div class="side-label">提交前预检</div>
-      <div style="margin-bottom:8px">${checkHtml}</div>
-      <div class="stack">
-        ${confCount ? `<div class="check-fail">⚠ 已勾选文件中还有 ${confCount} 个冲突未解决</div>` : `<div class="check-ok">✔ 已勾选文件无未解决冲突</div>`}
-        ${commentsCnt ? `<div class="check-pending">💬 当前有 ${commentsCnt} 条行内审阅意见</div>` : ''}
-      </div>
-      <div style="margin-top:10px">
-        <button class="btn" style="width:100%" id="btnDryRun" onclick="runDryRun()" ${r.state === 'committed' || r.state === 'committing' ? 'disabled' : ''}>服务端事务预演（0 写入）</button>
-      </div>
-    </div>
-    <div class="side-section">
-      <div class="stack">
-        ${r.state === 'pending' || r.state === 'rejected' || r.state === 'approved' ? `
-          <button class="btn btn-primary" style="width:100%;padding:8px 10px;font-weight:700" id="btnApproveCommit" onclick="approveAndCommit()">✔ 批准并提交到 SVN</button>
-          <button class="btn btn-accent" style="width:100%" id="btnApproveOnly" onclick="approveOnly()">仅标记「已批准」（稍后提交）</button>
-          ${r.state === 'pending' ? `<button class="btn btn-danger" style="width:100%" onclick="rejectReview()">✖ 驳回修改（写回意见）</button>` : ''}
-        ` : ''}
-        ${r.state === 'rejected' ? `<button class="btn" style="width:100%" onclick="reopenReview()">重新打开为待审状态</button>` : ''}
-        ${r.state === 'approved' ? `<div class="hint" style="text-align:center">已在页面批准。可直接点上方「批准并提交」，或告诉 Agent「提交审阅单 ${esc(r.id)}」。</div>` : ''}
-        ${r.state === 'pending' || r.state === 'approved' ? `<button class="btn btn-sm" style="width:100%;margin-top:4px;color:var(--muted)" onclick="discardReview()">丢弃此审阅单（不提交）</button>` : ''}
-      </div>
-    </div>
-    ${r.extra && (r.extra.src_url || r.extra.dst_url) ? `<div class="side-section">
-      <div class="side-label">合并信息</div>
-      <div class="kv" style="word-break:break-all"><b>源分支</b><span class="mono" style="font-size:11px">${esc(r.extra.src_url || '')}</span></div>
-      <div class="kv" style="word-break:break-all"><b>目标分支</b><span class="mono" style="font-size:11px">${esc(r.extra.dst_url || r.dst_url || '')}</span></div>
-      <div class="kv"><b>合并版本</b><span class="mono" style="font-size:11px">${esc(JSON.stringify(r.extra.revs || r.revs || []))}</span></div>
-    </div>` : ''}
-  `;
-
-  updateMsgHint(r.message || '');
-  document.getElementById('commitMsgInput').addEventListener('input', () => { state.dirtyForm = true; updateMsgHint(document.getElementById('commitMsgInput').value, true); });
-  document.getElementById('reviewNoteInput').addEventListener('input', () => { state.dirtyForm = true; });
-}
-
-function renderReadonlySidePanel(r) {
-  const side = document.getElementById('sideRight');
-  const files = r.files || [];
-  const reviewedCnt = files.filter(f => f.reviewed).length;
-  const commentsCnt = files.reduce((s, f) => s + ((f.comments && f.comments.length) || 0), 0);
-  side.innerHTML = `
-    <div class="side-section">
-      <div style="font-weight:700;font-size:14px;margin-bottom:6px">只读对比审阅</div>
-      <div class="kv"><b>单号</b><span class="mono">${esc(r.id)}</span></div>
-      <div class="kv"><b>类型</b>${esc(kindLabel(r.kind))}</div>
-      <div class="kv"><b>审阅进度</b>${reviewedCnt} / ${files.length} 已阅</div>
-      <div class="kv"><b>行内评论</b>${commentsCnt} 条</div>
-    </div>
-    <div class="side-section">
-      <div class="side-label">整体结论 / 备注（自动保存）</div>
-      <textarea id="reviewNoteInput" rows="4" placeholder="记录您对这批分支差异的结论，例如：以 online 为准，或某几处需反向合入…">${esc(r.review_note || '')}</textarea>
-      <div style="display:flex;gap:6px;margin-top:8px">
-        <button class="btn btn-sm" onclick="saveFormOnly(true)">保存备注</button>
-        <button class="btn btn-sm" onclick="refreshReviewNow()">刷新差异</button>
-      </div>
-    </div>
-    <div class="side-section">
-      <button class="btn btn-primary" style="width:100%;padding:9px 10px;font-weight:700" onclick="copyCompareSummaryForAgent()">📋 复制对比结论与评论给 Agent</button>
-      <div class="hint" style="margin-top:6px">只读审阅单不会向 SVN 提交任何内容。复制后可粘贴到对话里让 Agent 据此修改或合并。</div>
-    </div>
-  `;
-  const noteEl = document.getElementById('reviewNoteInput');
-  noteEl.addEventListener('input', () => { state.dirtyForm = true; });
-  noteEl.addEventListener('change', () => { saveFormOnly(true); });
-}
-
-async function refreshReviewNow() {
-  const fresh = (await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=1', 'GET')).review;
-  state.review = fresh;
-  state.dirtyForm = false;
-  renderDetail();
-  toast('已刷新为最新对比内容', 'ok');
-}
-
-async function copyCompareSummaryForAgent() {
-  const r0 = state.review;
-  await saveFormOnly(true);
-  const r = (await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=0', 'GET')).review;
-  const u1 = (r.extra && r.extra.url1) || r.url1 || '';
-  const u2 = (r.extra && r.extra.url2) || r.url2 || '';
-  const r1 = (r.extra && r.extra.rev1) || r.url1_rev || '';
-  const r2 = (r.extra && r.extra.rev2) || r.url2_rev || '';
-  const lines = [];
-  lines.push(`【SVN 跨分支对比审阅结论】审阅单 ${r.id}`);
-  lines.push(`对比基准 url1 (r${r1}): ${u1}`);
-  lines.push(`对比目标 url2 (r${r2}): ${u2}`);
-  lines.push(`变更文件数：${(r.files || []).length}（+${r.total_additions || 0} / -${r.total_deletions || 0}）`);
-  if (r.review_note) lines.push(`整体结论：${r.review_note}`);
-  lines.push('');
-  lines.push('文件变更清单：');
-  for (const f of (r.files || [])) {
-    const tag = f.change === 'added' ? 'A' : f.change === 'deleted' ? 'D' : 'M';
-    const revMark = f.reviewed ? ' [已阅]' : '';
-    lines.push(`- [${tag}] ${f.path} (+${f.additions || 0}/-${f.deletions || 0})${revMark}`);
-    for (const c of (f.comments || [])) {
-      lines.push(`    · 评论 (第 ${c.line} 行, ${c.side === 'old' ? 'url1' : 'url2'}): ${c.text}`);
-    }
-  }
-  const text = lines.join('\n');
-  try { await navigator.clipboard.writeText(text); toast('已复制对比结论到剪贴板，直接粘贴给 Agent 即可', 'ok'); }
-  catch (_) {
-    openModalHtml(`<h3>复制以下内容给 Agent</h3><textarea style="width:100%;height:320px" class="mono">${esc(text)}</textarea><div style="text-align:right;margin-top:8px"><button class="btn" onclick="closeModal()">关闭</button></div>`);
-  }
-}
-
-async function runDryRun() {
-  const btn = document.getElementById('btnDryRun');
-  if (btn) { btn.disabled = true; btn.textContent = '正在服务端执行事务并回滚…'; }
-  try {
-    const patch = collectUncommittedForm();
-    state.dirtyForm = false;
-    const body = { id: state.id, message: patch.message, file_edits: [] };
-    if (state.editing.size) {
-      for (const [fid, txt] of state.editing) body.file_edits.push({ id: fid, content: txt });
-      state.editing.clear();
-    }
-    const r = await api('/api/review/dry-run', 'POST', body);
-    if (r.review) state.review = r.review;
-    renderDetail();
-    if (r.result && r.result.dry_run_ok) toast('✅ ' + r.result.message, 'ok');
-    else toast('❌ ' + (r.result ? r.result.message : (r.error || '预演失败')), 'err');
-  } catch (e) { toast('预演异常：' + e.message, 'err'); renderSidePanel(); }
-}
-
-async function approveAndCommit() {
-  const r = state.review;
-  if (r.state === 'approved' && r.approved_fingerprint) {
-    // If no edits pending, do a final confirm then commit
-  }
-  if (state.editing.size > 0) {
-    for (const [fid] of Array.from(state.editing.entries())) {
-      const ok = await new Promise(async resolve => { await saveEdit(fid); resolve(true); });
-    }
-  }
-  const patch = collectUncommittedForm();
-  const body = { id: state.id, approve: true, by: 'browser-human', message: patch.message !== undefined ? patch.message : r.message };
-  try {
-    const m = (body.message || '').trim();
-    if (isPlaceholderMsg(m)) {
-      const rule = r.message_rule || {};
-      const ruleDesc = rule.message_hint || (rule.message_regex ? `需匹配正则 ${rule.message_regex}` : '请填写有效的提交说明');
-      openModalHtml(`<h3>请完善提交说明</h3>
-        <p style="color:var(--muted);font-size:13px">当前提交说明为：<code class="mono">${esc(m || '(空)')}</code></p>
-        <p style="font-size:13px">${esc(ruleDesc)}</p>
-        <input id="fixMsgInput" type="text" value="${esc(!isPlaceholderMsg(m) ? m : '')}" placeholder="输入提交说明…" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:6px;margin:10px 0">
-        <div style="display:flex;justify-content:flex-end;gap:8px">
-          <button class="btn" onclick="closeModal()">取消</button>
-          <button class="btn btn-primary" id="btnFixAndCommit">修改并提交</button>
-        </div>`);
-      document.getElementById('btnFixAndCommit').onclick = async () => {
-        const nm = document.getElementById('fixMsgInput').value.trim();
-        if (!nm) { toast('请填写提交说明', 'err'); return; }
-        closeModal();
-        await doApproveCommit({ id: state.id, approve: true, message: nm, by: 'browser-human' });
-      };
-      return;
-    }
-    openConfirmCommitModal(body);
-  } catch (e) { toast('提交前检查失败：' + e.message, 'err'); }
-}
-
-function openConfirmCommitModal(body) {
-  const inc = state.review.files.filter(f => f.included !== false);
-  const conflicts = inc.filter(f => f.conflicted);
-  const fMsgs = conflicts.length ? `<p style="color:var(--red)">注意：还有 ${conflicts.length} 个文件标记为冲突，提交将被阻止。</p>` : '';
-  openModalHtml(`
-    <h3>确认提交到 SVN 仓库</h3>
-    <div class="kv"><b>目标位置</b><span class="mono" style="font-size:12px;word-break:break-all">${esc(state.review.dst_url || state.review.base_url || '')}</span></div>
-    <div class="kv"><b>提交文件数</b>${inc.length} 个（共 ${state.review.files.length} 个）</div>
-    <div class="kv"><b>提交方式</b>${state.review.kind === 'wc_local' || state.review.kind === 'sparse_wc_merge' ? '通过 SVN 原生客户端提交（单原子版本）' : '零 Checkout 原子事务提交（提交前自动做一次服务端事务预演）'}</div>
-    <div style="background:var(--panel2);padding:10px;border-radius:6px;margin:10px 0;font-size:13px"><b>提交说明：</b><div style="margin-top:4px" class="mono">${esc(body.message)}</div></div>
-    ${fMsgs}
-    <p class="hint">提示：未勾选「标记已阅」的文件不会被拦截（可留空未阅项），但已勾选的所有文件改动会一次性写入远端 SVN。提交成功后不可撤销（需反向合并）。</p>
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
-      <button class="btn" onclick="closeModal()">再看看</button>
-      <button class="btn btn-primary" id="btnConfirmGo">确认批准并提交</button>
-    </div>`);
-  document.getElementById('btnConfirmGo').onclick = async () => { closeModal(); await doApproveCommit(body); };
-}
 function openModalHtml(html) {
   document.getElementById('modalBody').innerHTML = html;
   document.getElementById('modalMask').classList.add('show');
 }
 
-async function doApproveCommit(body) {
-  try {
-    toast('正在提交（先预演事务再正式原子提交）…');
-    const r = await api('/api/review/commit', 'POST', body);
-    if (r.review) state.review = r.review;
-    renderDetail();
-    if (r.ok && r.result && r.result.committed) {
-      const rev = r.result.revision || (r.result.commit_result && (r.result.commit_result.revision || (r.result.commit_result.commit_result && r.result.commit_result.commit_result.revision)));
-      toast('🎉 提交成功！' + (rev ? 'Revision r' + rev : ''), 'ok');
-    } else {
-      toast('提交未完成：\n' + (r.error || '未知原因'), 'err');
-    }
-  } catch (e) {
-    toast('提交请求异常：' + e.message, 'err');
-  }
-}
-
-async function approveOnly() {
-  await saveFormOnly(true);
-  const ok = await sendPatch({ action: 'approve', by: 'browser-human', review_note: (state.review.review_note || '') }, true, true);
-  if (ok) toast('已标记为「已批准」。现在 Agent 可以用 svn_review_commit 提交这份审阅单，你也可以在此页面直接点击「批准并提交」。', 'ok');
-}
-async function rejectReview() {
-  const note = (document.getElementById('reviewNoteInput') || {}).value || '';
-  if (!note.trim() && state.review.files.every(f => !(f.comments && f.comments.length))) {
-    toast('请先在「整体意见」或代码行内写一下驳回原因，方便 Agent 修改', 'err');
-    document.getElementById('reviewNoteInput').focus();
-    return;
-  }
-  await sendPatch({ action: 'reject', review_note: note }, true, true);
-  toast('已驳回。点击「复制修改意见给 Agent」发给 AI，或直接在对话里说「按审阅意见改」', 'ok');
-}
-async function reopenReview() { await sendPatch({ action: 'reopen' }, true, true); }
-async function discardReview() {
-  openModalHtml(`<h3>丢弃审阅单？</h3><p>仅删除/归档此审阅记录，不会对 SVN 远端或本地工作副本做任何改动。</p>
-    <div style="display:flex;justify-content:flex-end;gap:8px"><button class="btn" onclick="closeModal()">取消</button><button class="btn btn-danger" id="btnDiscYes">确认丢弃</button></div>`);
-  document.getElementById('btnDiscYes').onclick = async () => { closeModal(); await sendPatch({ action: 'discard' }, true, true); };
-}
-
-async function copyFeedbackForAgent() {
-  const r = state.review;
-  const patch = collectUncommittedForm();
-  await saveFormOnly(true);
-  const fresh = (await api('/api/review?id=' + encodeURIComponent(state.id) + '&text=0', 'GET')).review;
-  const lines = [];
-  lines.push(`审阅单 ${r.id}（${fresh.title}）审阅意见：`);
-  if (fresh.review_note) lines.push(`整体意见：${fresh.review_note}`);
-  let any = false;
-  for (const f of fresh.files) {
-    if (f.comments && f.comments.length) {
-      for (const c of f.comments) { lines.push(`- 文件 ${f.path} (${c.side === 'new' ? '新版' : '旧版'} 第 ${c.line} 行): ${c.text}`); any = true; }
-    }
-  }
-  if (fresh.state === 'rejected') lines.push('处理状态：已被人工驳回，请根据上述意见修改代码并更新/重新生成审阅单后再次提交审阅。');
-  else if (fresh.state === 'approved') lines.push(`处理状态：人工已批准。若确认无额外修改，可调用 svn_review_commit 工具提交审阅单 ${r.id}（会带乐观锁与事务预演保护）。`);
-  else lines.push('处理状态：待 Agent 修改意见（尚未批准）。');
-  const text = lines.join('\n');
-  try { await navigator.clipboard.writeText(text); toast('已复制修改意见到剪贴板，直接粘贴给 Agent 即可', 'ok'); }
-  catch (_) {
-    openModalHtml(`<h3>复制以下意见给 Agent</h3><textarea style="width:100%;height:240px" class="mono">${esc(text)}</textarea><div style="text-align:right;margin-top:8px"><button class="btn" onclick="closeModal()">关闭</button></div>`);
-  }
-}
-
-
-// __BUNDLE_UI_JS_PLACEHOLDER__
-
-// ---------------- EVENTS & INIT ----------------
-document.getElementById('btnTheme').onclick = () => {
-  const cur = document.documentElement.getAttribute('data-theme');
-  const next = cur === 'dark' ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', next);
-  try { localStorage.setItem('svnAgentTheme', next); } catch (_) {}
-};
-(function initTheme() {
-  let t = 'light';
-  try { t = localStorage.getItem('svnAgentTheme') || 'light'; } catch (_) {}
-  document.documentElement.setAttribute('data-theme', t);
-  try { state.wrap = localStorage.getItem('svnAgentWrap') === '1'; } catch (_) {}
-  try { state.syncHScroll = localStorage.getItem('svnAgentSyncHScroll') !== '0'; } catch (_) {}
-})();
-initFontControls();
-
 function isDrawerViewport() {
   return window.innerWidth <= 980;
 }
+
 function syncPanelToggleUi() {
   const ly = document.getElementById('layout');
   const leftOpen = !ly.classList.contains('hide-left');
@@ -2374,6 +1370,7 @@ function syncPanelToggleUi() {
     backdrop.classList.toggle('show', drawerOpen);
   }
 }
+
 function setLeftPanelOpen(open, persist=true) {
   const ly = document.getElementById('layout');
   if (isDrawerViewport() && open && !ly.classList.contains('hide-right')) {
@@ -2387,6 +1384,7 @@ function setLeftPanelOpen(open, persist=true) {
   // Width changed: re-measure diff tables & sticky widths.
   requestAnimationFrame(() => { if (state.review) syncDiffTableWidths(); });
 }
+
 function setRightPanelOpen(open, persist=true) {
   const ly = document.getElementById('layout');
   if (isDrawerViewport() && open && !ly.classList.contains('hide-left')) {
@@ -2399,164 +1397,12 @@ function setRightPanelOpen(open, persist=true) {
   syncPanelToggleUi();
   requestAnimationFrame(() => { if (state.review) syncDiffTableWidths(); });
 }
-document.getElementById('btnToggleLeft').onclick = () => setLeftPanelOpen(document.getElementById('layout').classList.contains('hide-left'));
-document.getElementById('btnToggleRight').onclick = () => setRightPanelOpen(document.getElementById('layout').classList.contains('hide-right'));
-const drawerBackdropEl = document.getElementById('drawerBackdrop');
-if (drawerBackdropEl) {
-  drawerBackdropEl.onclick = () => {
-    setLeftPanelOpen(false, false);
-    setRightPanelOpen(false, false);
-  };
-}
-window.addEventListener('resize', () => {
-  const backdrop = document.getElementById('drawerBackdrop');
-  if (!isDrawerViewport() && backdrop) backdrop.classList.remove('show');
-  syncPanelToggleUi();
-});
-// Initialize panel visibility from localStorage (defaults: left open, right open for online reviews; right closed for pure-diff offline bundles once initBundleMode runs).
-try {
-  if (localStorage.getItem('svnAgentLeftOpen') === '0') document.getElementById('layout').classList.add('hide-left');
-  if (localStorage.getItem('svnAgentRightOpen') === '0') document.getElementById('layout').classList.add('hide-right');
-} catch (_) {}
-syncPanelToggleUi();
-document.getElementById('viewSeg').onclick = (e) => {
-  const b = e.target.closest('button[data-v]');
-  if (b) { state.view = b.dataset.v; try { localStorage.setItem('svnAgentView', state.view); } catch (_) {} renderDetail(); }
-};
-try { state.view = localStorage.getItem('svnAgentView') || 'split'; } catch (_) {}
-const chkSyncEl = document.getElementById('chkSyncHScroll');
-if (chkSyncEl) chkSyncEl.onchange = (e) => {
-  state.syncHScroll = e.target.checked;
-  state._hScrollGuardUntil = performance.now() + 120;
-  try { localStorage.setItem('svnAgentSyncHScroll', state.syncHScroll ? '1' : '0'); } catch (_) {}
-  if (state.syncHScroll && state.view === 'split') alignSplitPanesOnce();
-};
-document.getElementById('chkWrap').onchange = (e) => {
-  state.wrap = e.target.checked;
-  try { localStorage.setItem('svnAgentWrap', state.wrap ? '1' : '0'); } catch (_) {}
-  renderDetail();
-};
-document.getElementById('chkOnlyUnreviewed').onchange = (e) => { state.onlyUnreviewed = e.target.checked; renderFileCards(); syncExpandAllButton(); };
-document.getElementById('fileSearch').oninput = (e) => { state.search = e.target.value; renderFileList(); renderFileCards(); syncExpandAllButton(); };
-document.querySelectorAll('.filter-pills .btn').forEach(b => {
-  b.onclick = () => { state.filter = b.dataset.f; renderDetail(); };
-});
-document.getElementById('btnPrevDiff').onclick = () => prevDiff();
-document.getElementById('btnNextDiff').onclick = () => nextDiff();
-document.getElementById('btnRefresh').onclick = () => { state.dirtyForm = false; state.editing.clear(); state.openCommentAt = null; loadReview(true).then(() => toast('已刷新为最新版本', 'ok')); };
-document.getElementById('btnExpandAll').onclick = () => {
-  if (!state.review) return;
-  const vis = visibleFiles();
-  const allCollapsed = vis.length > 0 && vis.every(f => state.collapsed.has(f.id));
-  if (allCollapsed) vis.forEach(f => state.collapsed.delete(f.id));
-  else vis.forEach(f => state.collapsed.add(f.id));
-  renderFileCards();
-  syncExpandAllButton();
-};
-document.getElementById('btnToggleAllChk').onclick = () => {
-  if (!state.review || isReadonlyReview(state.review)) return;
-  const allChecked = state.review.files.every(f => f.included !== false);
-  const next = !allChecked;
-  state.review.files.forEach(f => f.included = next);
-  sendPatch({ included_files: next ? state.review.files.map(f => f.id) : [] }, true, true);
-};
 
 function isEditableTarget(el) {
   if (!el) return false;
   const tag = el.tagName || '';
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
 }
-
-document.addEventListener('keydown', (e) => {
-  const modalOpen = document.getElementById('modalMask').classList.contains('show');
-  if (e.key === 'Escape') {
-    const popOpen = document.getElementById('fontPopover').classList.contains('show');
-    if (popOpen) { closeFontPopover(); e.preventDefault(); return; }
-    if (modalOpen) { closeModal(); e.preventDefault(); return; }
-    if (isDrawerViewport()) {
-      const ly = document.getElementById('layout');
-      if (!ly.classList.contains('hide-left') || !ly.classList.contains('hide-right')) {
-        ly.classList.add('hide-left', 'hide-right');
-        syncPanelToggleUi();
-        e.preventDefault();
-        return;
-      }
-    }
-    if (state.openCommentAt) { closeInlineComment(); e.preventDefault(); return; }
-    if (isEditableTarget(e.target)) { e.target.blur(); return; }
-  }
-  if (isListPage || !state.review || modalOpen) return;
-
-  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-    if (e.key === ']' || e.key === '[') {
-      if (state.openCommentAt) return;
-      e.preventDefault();
-      if (e.key === ']') nextDiff(); else prevDiff();
-    }
-    return;
-  }
-  if (e.metaKey) return;
-
-  if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-    if (state.openCommentAt || isEditableTarget(e.target)) return;
-    e.preventDefault();
-    if (e.key === 'ArrowDown') nextDiff(); else prevDiff();
-    return;
-  }
-  if (e.ctrlKey || e.altKey) return;
-
-  if (isEditableTarget(e.target)) return;
-  if (state.openCommentAt) return;
-
-  const key = e.key;
-  if (key === 'n' || key === 'N') { e.preventDefault(); if (key === 'N') prevDiff(); else nextDiff(); }
-  else if (key === 'p' || key === 'P') { e.preventDefault(); prevDiff(); }
-  else if (key === 'j' || key === 'J') { e.preventDefault(); jumpFileByOffset(1); }
-  else if (key === 'k' || key === 'K') { e.preventDefault(); jumpFileByOffset(-1); }
-  else if (key === 's' || key === 'S') { e.preventDefault(); state.view = state.view === 'split' ? 'inline' : 'split'; renderDetail(); }
-  else if (key === 't' || key === 'T') { e.preventDefault(); toggleFontPopover(); }
-  else if (key === '/') { e.preventDefault(); const inp = document.getElementById('fileSearch'); if (inp) inp.focus(); }
-  else if (key === 'ArrowLeft' || key === 'ArrowRight') {
-    const step = (e.shiftKey ? 480 : 160) * (key === 'ArrowLeft' ? -1 : 1);
-    if (scrollActiveDiffWrapBy(step)) e.preventDefault();
-  }
-});
-document.getElementById('fileCards').addEventListener('mouseover', (e) => {
-  const w = e.target && e.target.closest ? e.target.closest('.diff-wrap') : null;
-  if (w) state._hoverWrap = w;
-});
-document.getElementById('fileCards').addEventListener('wheel', (e) => {
-  if (!e.shiftKey || !e.deltaY) return;
-  const w = e.target && e.target.closest ? e.target.closest('.diff-wrap') : null;
-  if (!w || w.scrollWidth <= w.clientWidth + 2 || state.wrap) return;
-  e.preventDefault();
-  w.scrollLeft += e.deltaY;
-}, { passive: false });
-
-// Linked horizontal scroll between left and right split panes (proportional, echo-safe)
-document.getElementById('fileCards').addEventListener('scroll', (e) => {
-  const pane = e.target;
-  if (!pane || !pane.classList || !pane.classList.contains('split-pane')) return;
-  if (performance.now() < (state._hScrollGuardUntil || 0)) return;
-  if (pane._expectedScrollLeft !== undefined && pane._expectedScrollLeft !== null) {
-    if (Math.abs(pane.scrollLeft - pane._expectedScrollLeft) <= 2.5) { pane._expectedScrollLeft = null; return; }
-    pane._expectedScrollLeft = null;
-  }
-  if (state.syncHScroll === false || state.wrap || state.view !== 'split') return;
-  const sp = pane.parentElement;
-  if (!sp || !sp.classList.contains('split-panes')) return;
-  const other = pane.classList.contains('pane-a') ? sp.querySelector('.split-pane.pane-b') : sp.querySelector('.split-pane.pane-a');
-  if (!other) return;
-  const maxSrc = Math.max(1, pane.scrollWidth - pane.clientWidth);
-  const maxDst = Math.max(0, other.scrollWidth - other.clientWidth);
-  const ratio = pane.scrollLeft / maxSrc;
-  const targetLeft = maxDst * ratio;
-  if (Math.abs(other.scrollLeft - targetLeft) < 1.5) return;
-  other._expectedScrollLeft = targetLeft;
-  other.scrollLeft = targetLeft;
-  clearTimeout(other._suppressTimer);
-  other._suppressTimer = setTimeout(() => { other._expectedScrollLeft = null; }, 80);
-}, { passive: true, capture: true });
 
 function alignSplitPanesOnce() {
   document.querySelectorAll('#fileCards .split-panes').forEach(sp => {
@@ -2571,19 +1417,6 @@ function alignSplitPanesOnce() {
   });
 }
 
-// Wrap split diff row sync on scroll for perf-safe scrollbar width read
-document.addEventListener('mouseover', (e) => {
-  const pane = e.target && e.target.closest ? e.target.closest('.diff-wrap') : null;
-  if (pane) state._hoverWrap = pane;
-});
-let _resizeTimer = null;
-window.addEventListener('resize', () => {
-  if (_resizeTimer) clearTimeout(_resizeTimer);
-  _resizeTimer = setTimeout(() => { syncDiffTableWidths(); }, 120);
-});
-document.getElementById('modalMask').addEventListener('click', (e) => { if (e.target.id === 'modalMask') closeModal(); });
-
-let _scrollSyncTimer = null;
 function syncFromViewportNow() {
   if (!state.review || isListPage) return;
   const pane = document.getElementById('mainPane');
@@ -2621,6 +1454,7 @@ function syncFromViewportNow() {
   }
   updateDiffNavUI();
 }
+
 function scheduleViewportSync() {
   if (performance.now() < (window._progScrollUntil || 0)) return;
   if (_scrollSyncTimer) clearTimeout(_scrollSyncTimer);
@@ -2630,34 +1464,366 @@ function scheduleViewportSync() {
     syncFromViewportNow();
   }, 90);
 }
+
+
+function renderDetail() {
+  const r = state.review;
+  if (!r) return;
+  const ly0 = document.getElementById('layout');
+  if (ly0) ly0.classList.remove('list-mode');
+  if (typeof syncPanelToggleUi === 'function') syncPanelToggleUi();
+  document.getElementById('topTitle').textContent = r.title || r.id;
+  const ts = document.getElementById('topState');
+  if (ts) ts.style.display = 'none';
+  document.getElementById('topStats').innerHTML = `<span class="stats-pill"><span class="stat-add">+${r.total_additions || 0}</span> <span class="stat-del">-${r.total_deletions || 0}</span></span>`;
+  document.getElementById('fileCnt').textContent = String(r.files.length);
+  document.querySelectorAll('#viewSeg button').forEach(b => b.classList.toggle('active', b.dataset.v === state.view));
+  document.getElementById('chkWrap').checked = state.wrap;
+  document.querySelectorAll('.filter-pills .btn').forEach(b => b.classList.toggle('active', b.dataset.f === state.filter));
+  document.getElementById('mainPane').classList.toggle('wrap-on', state.wrap);
+  const roBox = document.querySelector('.layout');
+  if (roBox) roBox.classList.add('is-readonly');
+  renderBanners();
+  renderFileList();
+  renderFileCards();
+  renderSidePanel();
+  syncExpandAllButton();
+  renderDiffNavigation();
+  syncDiffTableWidths();
+  scheduleRowHeightSync();
+}
+
+function renderBanners() { if (typeof renderBundleBanners === 'function') renderBundleBanners(); }
+function renderSidePanel() { if (typeof renderBundleSidePanel === 'function') renderBundleSidePanel(); }
+
+function renderFileList() {
+  const list = visibleFiles();
+  const html = list.map(f => {
+    const parts = splitFilePath(f.path);
+    const nmHtml = parts.dir ? `<span class="fi-dir">${esc(parts.dir)}</span><span class="fi-base">${esc(parts.base)}</span>` : `<span class="fi-base">${esc(parts.base)}</span>`;
+    return `<div class="file-item ${state.activeFileId === f.id ? 'active' : ''}" data-fid="${esc(f.id)}" onclick="scrollToFile('${esc(f.id)}')" title="${esc(f.path)}">
+      <div class="fi-body">
+        <div class="fi-name">${changeTag(f.change, f.conflicted)}<span class="fi-text">${nmHtml}</span></div>
+        <div class="fi-meta">
+          ${f.is_dir ? '<span class="badge b-muted" style="padding:0 5px;font-size:0.7rem">目录/属性</span>' : f.binary ? '<span class="badge b-muted" style="padding:0 5px;font-size:0.7rem">二进制</span>' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
+          ${f.conflicted ? '<span class="badge b-conflict" style="padding:0 5px;font-size:0.7rem">冲突</span>' : ''}
+          <span>${f.change === 'added' && (!f.base_rev || f.base_rev < 0) ? '新增' : 'base r' + (f.base_rev || 0)}</span>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+  document.getElementById('fileList').innerHTML = html || '<div class="empty-box" style="padding:20px 6px;font-size:12px">没有匹配的文件</div>';
+}
+
+function renderHunkHeader(h) {
+  const label = h.header.replace(/^@@.*?@@\s*/, '');
+  return `<div class="drow hunk-sep full-span-row"><div class="hunk-hdr" title="${esc(h.header)}"><span>${esc(h.header)}</span><span class="hunk-label">${esc(label)}</span></div></div>`;
+}
+
+function renderSplitDiff(f, metrics) {
+  if (!metrics) metrics = computeDiffTableMetrics(f);
+  const pairs = pairSplitRows(flattenDiff(f));
+  const wA = state.wrap ? '100%' : metrics.leftTotalWidth;
+  const wB = state.wrap ? '100%' : metrics.rightTotalWidth;
+  const cwA = state.wrap ? '0px' : metrics.leftCodeWidth;
+  const cwB = state.wrap ? '0px' : metrics.rightCodeWidth;
+  let lHtml = '', rHtml = '';
+  let grp = -1, inGrp = false, seq = 0;
+  for (const p of pairs) {
+    if (p.kind === 'hunk') {
+      const hSeq = seq++;
+      lHtml += '<div class="drow hunk-sep full-span-row" data-seq="' + hSeq + '">' + hunkHdrInner(p.h, 'a') + '</div>';
+      rHtml += '<div class="drow hunk-sep full-span-row" data-seq="' + hSeq + '">' + hunkHdrInner(p.h, 'b') + '</div>';
+      inGrp = false;
+      continue;
+    }
+    const { l, r } = p;
+    let lCls = '', lSCls = '', lSign = '', rCls = '', rSCls = '', rSign = '';
+    let lBody = '', rBody = '';
+    if (l) {
+      if (l.type === 'del') { lCls = 'ln-del'; lSCls = 'sign-del'; lSign = '-'; lBody = renderWordSpans(l.s, l.spans, 'word-del'); }
+      else { lBody = esc(l.s); }
+    }
+    if (r) {
+      if (r.type === 'add') { rCls = 'ln-add'; rSCls = 'sign-add'; rSign = '+'; rBody = renderWordSpans(r.s, r.spans, 'word-add'); }
+      else { rBody = esc(r.s); }
+    }
+    const isChange = (l && l.type === 'del') || (r && r.type === 'add');
+    if (isChange) { if (!inGrp) { grp++; inGrp = true; } } else inGrp = false;
+    const gAttr = isChange ? ' data-g="' + grp + '"' : '';
+    const clsRow = 'drow diff-row diff-tr ' + (isChange ? 'is-change' : '');
+    const rowSeq = seq++;
+    lHtml += '<div class="' + clsRow + '" data-side="a" data-seq="' + rowSeq + '"' + gAttr + ' style="width:' + wA + '">' +
+      '<div class="dcell gut split-gut-sticky" style="width:52px">' + (l && l.old ? l.old : '') + '</div>' +
+      '<div class="dcell sign split-sign-sticky ' + lSCls + '" style="width:22px">' + lSign + '</div>' +
+      '<div class="dcell code-flex ' + lCls + '" style="width:' + cwA + '">' + lBody + (l && l.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
+    '</div>';
+    rHtml += '<div class="' + clsRow + '" data-side="b" data-seq="' + rowSeq + '"' + gAttr + ' style="width:' + wB + '">' +
+      '<div class="dcell gut split-gut-sticky" style="width:52px">' + (r && r.new ? r.new : '') + '</div>' +
+      '<div class="dcell sign split-sign-sticky ' + rSCls + '" style="width:22px">' + rSign + '</div>' +
+      '<div class="dcell code-flex ' + rCls + '" style="width:' + cwB + '">' + rBody + (r && r.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
+    '</div>';
+  }
+  return '<div class="split-panes diff-split">' +
+    '<div class="diff-wrap split-pane pane-a" data-fid="' + esc(f.id) + '" data-side="a" tabindex="0" title="左侧 A（基准）：拖动底部滑块横向滚动；Shift+滚轮 或 悬停按 ←/→">' +
+      '<div class="diff-table diff-pane-table" data-side="a" style="width:' + wA + '">' + lHtml + '</div>' +
+    '</div>' +
+    '<div class="diff-wrap split-pane pane-b" data-fid="' + esc(f.id) + '" data-side="b" tabindex="0" title="右侧 B（对比）：拖动底部滑块横向滚动；Shift+滚轮 或 悬停按 ←/→">' +
+      '<div class="diff-table diff-pane-table" data-side="b" style="width:' + wB + '">' + rHtml + '</div>' +
+    '</div>' +
+  '</div>';
+}
+
+function renderInlineDiff(f, metrics) {
+  if (!metrics) metrics = computeDiffTableMetrics(f);
+  const flat = flattenDiff(f);
+  const w = state.wrap ? '100%' : metrics.inlineTotalWidth;
+  const cw = state.wrap ? '0px' : metrics.inlineCodeWidth;
+  let html = '<div class="diff-table diff-inline" style="width:' + w + '">';
+  let grp = -1, inGrp = false;
+  for (const row of flat) {
+    if (row.type === 'hunk') { html += renderHunkHeader(row); inGrp = false; continue; }
+    const isChg = row.type !== 'ctx';
+    if (isChg) { if (!inGrp) { grp++; inGrp = true; } } else inGrp = false;
+    const o = row.old || '', n = row.new || '';
+    const sign = row.t === 'add' ? '+' : (row.t === 'del' ? '-' : ' ');
+    const cls = row.t === 'add' ? 'ln-add' : (row.t === 'del' ? 'ln-del' : '');
+    const scls = row.t === 'add' ? 'sign-add' : (row.t === 'del' ? 'sign-del' : '');
+    const body = row.t === 'ctx' ? esc(row.s) : renderWordSpans(row.s, row.spans, row.t === 'add' ? 'word-add' : 'word-del');
+    html += '<div class="drow diff-row diff-tr ' + (isChg ? 'is-change' : '') + '"' + (isChg ? ' data-g="' + grp + '"' : '') + ' style="width:' + w + '">' +
+      '<div class="dcell gut gut-sticky gut-sticky-1" style="width:52px">' + o + '</div>' +
+      '<div class="dcell gut gut-sticky gut-sticky-2" style="width:52px">' + n + '</div>' +
+      '<div class="dcell sign sign-sticky ' + scls + '" style="width:22px">' + sign + '</div>' +
+      '<div class="dcell code-flex ' + cls + '" style="width:' + cw + '">' + body + (row.no_eol ? '<span style="color:var(--muted)"> ⏎</span>' : '') + '</div>' +
+    '</div>';
+  }
+  html += '</div>';
+  return html;
+}
+
+function renderFileCards() {
+  const prevHScroll = snapshotHorizontalScroll();
+  const r = state.review;
+  const files = visibleFiles();
+  if (!files.length) {
+    document.getElementById('fileCards').innerHTML = `<div class="empty-box">${r.files.length ? '当前筛选条件下没有文件' : '本次变更没有文本文件差异'}</div>`;
+    renderDiffNavigation();
+    return;
+  }
+  const html = files.map(f => {
+    const collapsed = state.collapsed.has(f.id);
+    let body = '';
+    if (!collapsed) {
+      let propsHtml = '';
+      if (f.prop_changes && f.prop_changes.length) {
+        propsHtml = `<div class="props-box"><div style="font-weight:600;margin-bottom:4px">属性变更 (${f.prop_changes.length})</div>` + f.prop_changes.map(p => `
+          <div class="prop-row"><div>属性 <b>${esc(p.name)}</b> <span class="badge b-muted" style="padding:0 5px;font-size:10px">${esc(p.action || 'modified')}</span></div>
+          ${p.old ? `<div class="prop-old">- ${esc(p.old)}</div>` : ''}${p.new ? `<div class="prop-new">+ ${esc(p.new)}</div>` : ''}</div>`).join('') + '</div>';
+      }
+      let contentHtml = '';
+      if (f.binary) {
+        contentHtml = `<div class="empty-box" style="padding:16px 20px;text-align:left;max-width:860px;margin:0 auto;line-height:1.6;font-size:13px">
+          <div>大小：${Number(f.old_size || 0).toLocaleString()} → <b>${Number(f.new_size || 0).toLocaleString()}</b> 字节${f.source_rev && f.source_rev > 0 ? ` · 来源版本 <b>r${esc(f.source_rev)}</b>` : ''}${f.new_md5 ? ` · MD5 <code style="user-select:all">${esc(f.new_md5)}</code>` : ''}</div>
+          ${f.source_url ? `<div style="color:var(--muted);font-size:12px;word-break:break-all"><code style="user-select:all">${esc(f.source_url)}</code></div>` : ''}
+        </div>`;
+      } else if (f.hunks && f.hunks.length) {
+        const metrics = computeDiffTableMetrics(f);
+        const inner = state.view === 'split' ? renderSplitDiff(f, metrics) : renderInlineDiff(f, metrics);
+        contentHtml = (state.view === 'split')
+          ? inner
+          : `<div class="diff-wrap inline-wrap" data-fid="${esc(f.id)}" tabindex="0" title="左右拖动底部横向滑块查看长行（也支持 Shift+滚轮、鼠标悬停后按 ←/→）">${inner}</div>`;
+      } else {
+        contentHtml = (f.prop_changes && f.prop_changes.length) ? '' : `<div class="empty-box" style="padding:20px">文本内容未变化</div>`;
+      }
+      body = propsHtml + `<div class="${state.wrap ? 'wrap-on' : ''}">${contentHtml}</div>`;
+    }
+    const changeBlocks = computeFileDiffGroups(f).length;
+    return `<div class="file-card ${f.conflicted ? 'has-conflict' : ''}" id="card-${esc(f.id)}" data-fid="${esc(f.id)}">
+      <div class="fc-head ${collapsed ? 'collapsed' : ''}">
+        <button class="btn btn-sm fc-collapse-btn" onclick="toggleCollapse('${esc(f.id)}')" title="${collapsed ? '展开文件' : '折叠文件'}">${collapsed ? '▸' : '▾'}</button>
+        ${changeTag(f.change, f.conflicted)}
+        <div style="min-width:0;flex:1"><div class="fc-path" title="${esc(f.url || f.path)}">${esc(f.path)}</div></div>
+        ${changeBlocks ? `<button class="diff-chip" onclick="jumpToFileDiff('${esc(f.id)}')" title="跳到本文件第 1 处 diff（共 ${changeBlocks} 处）">◈ ${changeBlocks} 处 diff</button>` : ''}
+        <span class="h-scroll-hint" style="display:none;align-items:center;gap:4px;font-size:0.74rem;color:var(--muted);background:var(--panel3);padding:2px 8px;border-radius:999px;cursor:pointer;user-select:none;white-space:nowrap" onclick="scrollFileWrapStep('${esc(f.id)}')" title="存在超宽代码行：底部有横向滑块；点击向右翻一屏，Shift+点击向左翻">⇄ 可横滑</span>
+        ${f.is_dir || f.change === 'props' ? '' : `<span style="font-size:0.76rem;color:var(--muted);white-space:nowrap">${f.change === 'added' && (f.base_rev === -1 || !f.base_rev) ? '新增' : 'base r' + (f.base_rev || '-')}</span>`}
+        ${f.change === 'props' ? '' : `<span class="stat-add">+${f.additions || 0}</span> <span class="stat-del">-${f.deletions || 0}</span>`}
+        ${f.conflicted ? '<span class="badge b-conflict">有冲突</span>' : ''}
+      </div>
+      ${f.conflicted && !collapsed ? `<div class="conflict-banner">⚠ 此文件存在未解决的合并冲突标记</div>` : ''}
+      ${body}
+    </div>`;
+  }).join('');
+  document.getElementById('fileCards').innerHTML = html;
+  restoreHorizontalScroll(prevHScroll);
+  if (_rowHeightSyncRaf) cancelAnimationFrame(_rowHeightSyncRaf);
+  _rowHeightSyncRaf = requestAnimationFrame(() => {
+    _rowHeightSyncRaf = null;
+    if (state.view === 'split') syncSplitRowHeights(null);
+  });
+}
+
+
+
+document.getElementById('btnTheme').onclick = () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  const next = cur === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('svnAgentTheme', next); } catch (_) {}
+};
+(function initTheme() {
+  let t = 'light';
+  try { t = localStorage.getItem('svnAgentTheme') || 'light'; } catch (_) {}
+  document.documentElement.setAttribute('data-theme', t);
+  try { state.wrap = localStorage.getItem('svnAgentWrap') === '1'; } catch (_) {}
+  try { state.syncHScroll = localStorage.getItem('svnAgentSyncHScroll') !== '0'; } catch (_) {}
+})();
+initFontControls();
+try { state.view = localStorage.getItem('svnAgentView') || 'split'; } catch (_) {}
+
+document.getElementById('btnToggleLeft').onclick = () => setLeftPanelOpen(document.getElementById('layout').classList.contains('hide-left'));
+document.getElementById('btnToggleRight').onclick = () => setRightPanelOpen(document.getElementById('layout').classList.contains('hide-right'));
+const drawerBackdropEl = document.getElementById('drawerBackdrop');
+if (drawerBackdropEl) {
+  drawerBackdropEl.onclick = () => {
+    setLeftPanelOpen(false, false);
+    setRightPanelOpen(false, false);
+  };
+}
+window.addEventListener('resize', () => {
+  const backdrop = document.getElementById('drawerBackdrop');
+  if (!isDrawerViewport() && backdrop) backdrop.classList.remove('show');
+  syncPanelToggleUi();
+});
+syncPanelToggleUi();
+
+document.getElementById('viewSeg').onclick = (e) => {
+  const b = e.target.closest('button[data-v]');
+  if (b) { state.view = b.dataset.v; try { localStorage.setItem('svnAgentView', state.view); } catch (_) {} renderDetail(); }
+};
+document.getElementById('chkWrap').onchange = (e) => {
+  state.wrap = e.target.checked;
+  try { localStorage.setItem('svnAgentWrap', state.wrap ? '1' : '0'); } catch (_) {}
+  renderDetail();
+};
+const chkSyncEl = document.getElementById('chkSyncHScroll');
+if (chkSyncEl) chkSyncEl.onchange = (e) => {
+  state.syncHScroll = e.target.checked;
+  state._hScrollGuardUntil = performance.now() + 120;
+  try { localStorage.setItem('svnAgentSyncHScroll', state.syncHScroll ? '1' : '0'); } catch (_) {}
+  if (state.syncHScroll && state.view === 'split') alignSplitPanesOnce();
+};
+document.getElementById('fileSearch').oninput = (e) => { state.search = e.target.value; renderFileList(); renderFileCards(); syncExpandAllButton(); };
+document.querySelectorAll('.filter-pills .btn').forEach(b => {
+  b.onclick = () => { state.filter = b.dataset.f; renderDetail(); };
+});
+document.getElementById('btnPrevDiff').onclick = () => prevDiff();
+document.getElementById('btnNextDiff').onclick = () => nextDiff();
+document.getElementById('btnExpandAll').onclick = () => {
+  if (!state.review) return;
+  const vis = visibleFiles();
+  const allCollapsed = vis.length > 0 && vis.every(f => state.collapsed.has(f.id));
+  if (allCollapsed) vis.forEach(f => state.collapsed.delete(f.id));
+  else vis.forEach(f => state.collapsed.add(f.id));
+  renderFileCards();
+  syncExpandAllButton();
+};
+
+document.addEventListener('keydown', (e) => {
+  const modalOpen = document.getElementById('modalMask').classList.contains('show');
+  if (e.key === 'Escape') {
+    const popOpen = document.getElementById('fontPopover').classList.contains('show');
+    if (popOpen) { closeFontPopover(); e.preventDefault(); return; }
+    if (modalOpen) { closeModal(); e.preventDefault(); return; }
+    if (isDrawerViewport()) {
+      const ly = document.getElementById('layout');
+      if (!ly.classList.contains('hide-left') || !ly.classList.contains('hide-right')) {
+        ly.classList.add('hide-left', 'hide-right');
+        syncPanelToggleUi();
+        e.preventDefault();
+        return;
+      }
+    }
+    if (isEditableTarget(e.target)) { e.target.blur(); return; }
+  }
+  if (!state.review || modalOpen) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    if (e.key === ']' || e.key === '[') {
+      e.preventDefault();
+      if (e.key === ']') nextDiff(); else prevDiff();
+    }
+    return;
+  }
+  if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    if (isEditableTarget(e.target)) return;
+    e.preventDefault();
+    if (e.key === 'ArrowDown') nextDiff(); else prevDiff();
+    return;
+  }
+  if (e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
+  const key = e.key;
+  if (key === 'n' || key === 'N') { e.preventDefault(); if (key === 'N') prevDiff(); else nextDiff(); }
+  else if (key === 'p' || key === 'P') { e.preventDefault(); prevDiff(); }
+  else if (key === 'j' || key === 'J') { e.preventDefault(); jumpFileByOffset(1); }
+  else if (key === 'k' || key === 'K') { e.preventDefault(); jumpFileByOffset(-1); }
+  else if (key === 's' || key === 'S') { e.preventDefault(); state.view = state.view === 'split' ? 'inline' : 'split'; renderDetail(); }
+  else if (key === 't' || key === 'T') { e.preventDefault(); toggleFontPopover(); }
+  else if (key === '/') { e.preventDefault(); const inp = document.getElementById('fileSearch'); if (inp) inp.focus(); }
+  else if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const step = (e.shiftKey ? 480 : 160) * (key === 'ArrowLeft' ? -1 : 1);
+    if (scrollActiveDiffWrapBy(step)) e.preventDefault();
+  }
+});
+
+document.getElementById('fileCards').addEventListener('mouseover', (e) => {
+  const w = e.target && e.target.closest ? e.target.closest('.diff-wrap') : null;
+  if (w) state._hoverWrap = w;
+});
+document.getElementById('fileCards').addEventListener('wheel', (e) => {
+  if (!e.shiftKey || !e.deltaY) return;
+  const w = e.target && e.target.closest ? e.target.closest('.diff-wrap') : null;
+  if (!w || w.scrollWidth <= w.clientWidth + 2 || state.wrap) return;
+  e.preventDefault();
+  w.scrollLeft += e.deltaY;
+}, { passive: false });
+document.getElementById('fileCards').addEventListener('scroll', (e) => {
+  const pane = e.target;
+  if (!pane || !pane.classList || !pane.classList.contains('split-pane')) return;
+  if (performance.now() < (state._hScrollGuardUntil || 0)) return;
+  if (pane._expectedScrollLeft !== undefined && pane._expectedScrollLeft !== null) {
+    if (Math.abs(pane.scrollLeft - pane._expectedScrollLeft) <= 2.5) { pane._expectedScrollLeft = null; return; }
+    pane._expectedScrollLeft = null;
+  }
+  if (state.syncHScroll === false || state.wrap || state.view !== 'split') return;
+  const sp = pane.parentElement;
+  if (!sp || !sp.classList.contains('split-panes')) return;
+  const other = pane.classList.contains('pane-a') ? sp.querySelector('.split-pane.pane-b') : sp.querySelector('.split-pane.pane-a');
+  if (!other) return;
+  const maxSrc = Math.max(1, pane.scrollWidth - pane.clientWidth);
+  const maxDst = Math.max(0, other.scrollWidth - other.clientWidth);
+  const ratio = pane.scrollLeft / maxSrc;
+  const targetLeft = maxDst * ratio;
+  if (Math.abs(other.scrollLeft - targetLeft) < 1.5) return;
+  other._expectedScrollLeft = targetLeft;
+  other.scrollLeft = targetLeft;
+  clearTimeout(other._suppressTimer);
+  other._suppressTimer = setTimeout(() => { other._expectedScrollLeft = null; }, 80);
+}, { passive: true, capture: true });
+
 document.getElementById('mainPane').addEventListener('wheel', scheduleViewportSync, { passive: true });
 document.getElementById('mainPane').addEventListener('scroll', () => {
   if (performance.now() < (window._progScrollUntil || 0)) return;
   scheduleViewportSync();
 }, { passive: true });
 
+// __BUNDLE_UI_JS_PLACEHOLDER__
+
 (async function main() {
   const embedded = readEmbeddedBundlePayload();
   if (embedded) {
-    initBundleMode(embedded, '<!DOCTYPE html>\n' + document.documentElement.outerHTML, '');
-    // Set originalHtmlText from pristine fetch of self if available, else clean template is not needed (initBundleMode re-renders all dynamic containers on load anyway).
-    return;
-  }
-  const m = location.pathname.match(/^\/r\/([^/]+)\/?$/);
-  if (m && m[1]) {
-    state.id = decodeURIComponent(m[1]);
-    await loadReview(true);
-    if (state.review && state.review.files.length) {
-      state.activeFileId = state.review.files[0].id;
-      syncActiveFileHighlight();
-      renderDiffNavigation();
-    }
-    setInterval(() => loadReview(false), 4000);
-  } else {
-    document.getElementById('linkAllReviews').style.display = 'none';
-    await renderListPage();
+    initBundleMode(embedded, '<!DOCTYPE html>' + document.documentElement.outerHTML, '');
   }
 })();
+
 </script>
 </body>
 </html>

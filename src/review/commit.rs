@@ -223,7 +223,7 @@ impl ReviewStore {
                     return Err(format!("审阅单状态为 '{}'，不能提交", st));
                 }
             }
-            if channel != "browser" && st != "approved" && !force_approve && !approve_first {
+            if st != "approved" && !force_approve && !approve_first {
                 return Err(format!(
                     "审阅单尚未经过人工批准（当前状态: {}）。请先把审阅 HTML（review_html_path 或 review_file）发给用户审阅 diff；用户已在对话中明确授权直接提交时，可传 approve_first=true（提交 HTML 请传 review_file=...）。当前审阅入口: {}",
                     st,
@@ -240,7 +240,7 @@ impl ReviewStore {
         let mut meta = {
             let m = self.get_meta(id)?;
             if state_str(&m) != "approved" {
-                if approve_first || force_approve || channel == "browser" {
+                if approve_first || force_approve {
                     let mut ap_patch = json!({
                         "action": "approve",
                         "by": opts.get("by").and_then(|v| v.as_str()).unwrap_or(channel),
@@ -258,11 +258,9 @@ impl ReviewStore {
         let content_fp = self.review_content_fingerprint(id, &meta);
 
         // Integrity check: content must not have changed since human approval
-        if channel != "browser" {
-            if let Some(fp_saved) = meta.get("approved_fingerprint").and_then(|v| v.as_str()) {
-                if fp_saved != content_fp {
-                    return Err("批准之后审阅内容又发生了修改，批准已失效！请重新打开审阅页面确认最新 diff 后再提交。".into());
-                }
+        if let Some(fp_saved) = meta.get("approved_fingerprint").and_then(|v| v.as_str()) {
+            if fp_saved != content_fp {
+                return Err("批准之后审阅内容又发生了修改，批准已失效！请重新确认最新 diff 后再提交。".into());
             }
         }
 

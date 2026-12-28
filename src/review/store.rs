@@ -190,8 +190,7 @@ impl ReviewStore {
     }
 
     pub fn open_browser_url(&self, id: &str) -> String {
-        // Pure string construction: returns the self-contained simplified HTML review bundle file:// URL.
-        // Never spawns an HTTP server and never points Agents to the legacy workbench UI.
+        // Pure string construction: returns the self-contained HTML review bundle file:// URL.
         crate::review::review_html_file_url(self, id)
     }
 

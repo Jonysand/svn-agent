@@ -94,7 +94,7 @@ args = ["mcp"]
   }
   ```
 
-重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 30 个工具。
+重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 29 个工具。
 
 ---
 
@@ -127,7 +127,7 @@ args = ["mcp"]
 
 ---
 
-## 5. MCP 工具清单（30 个）
+## 5. MCP 工具清单（29 个）
 
 ### 5.1 远程代码阅读与检索（0 Checkout）
 
@@ -168,22 +168,19 @@ args = ["mcp"]
 
 ## 6. 提交前代码审阅（Review Sheet）
 
-### 6.1 是什么（默认产出跨会话可用的单文件 HTML 审阅包）
-改完代码后先生成一份审阅单，**自动导出一份完全自包含的单文件 HTML 审阅包（`review_html_path`）**，双击即可在浏览器离线审阅 diff，确认后把 HTML 路径交给任意会话的 Agent 直接提交。
+### 6.1 是什么（产出跨会话可用的单文件 HTML 审阅包）
+改完代码后先生成一份审阅单，工具会**自动导出一份完全自包含的单文件 HTML 审阅包（`review_html_path`）**。把它作为本地文件链接发给用户，双击或用浏览器打开（`file://`）即可审阅 diff；用户确认后把 HTML 路径告诉任意会话的 Agent 即可提交。
 
-#### 跨会话 / Codex 重启后提交（推荐主流程）
-传统在线审阅链接（`http://127.0.0.1:<port>/r/<id>?k=...`）依赖本地常驻 HTTP 服务进程和端口，Codex 退出、重启、升级二进制后就可能失效；而 `.html` 审阅包把**全部 diff、原始文件精确字节（base64）、`base_url`/`dst_url`、每个文件的乐观锁 `base_rev`、提交说明、SHA-256 完整性哈希**全部打包进一个 HTML 文件里。
+`.html` 审阅包把**全部 diff、原始文件精确字节（base64）、`base_url`/`dst_url`、每个文件的乐观锁 `base_rev`、提交说明、SHA-256 完整性哈希**全部打包进一个 HTML 文件里。审阅展示、预演、提交全在客户端本地进程内直接完成，**无需任何常驻 HTTP 服务或后台守护进程**。
 
-**默认交付契约（任何工作目录下一致）**：创建审阅单默认返回 `review_html_path`（本地 `.html` 路径）和指向它的 `review_url`（`file://` 形式），并把 `next_step` 明确写为「把 `review_html_path` 发给用户审阅」。即使有人打开 HTTP 的 `/r/<id>` 链接，默认也渲染**同一个精简 diff HTML**（不带「待审阅」标签、复选框、「提交说明」输入行或批准按钮）；只有显式加 `?workbench=1`（或工具参数 `workbench: true`）才会打开旧的在线交互工作台。MCP `initialize` 的 `instructions` 也会向所有目录下的客户端同步这套规则。
-
-**你只需要做两件事**：
-1. **双击 HTML 文件看 diff**（`file://` 直接打开，**0 网络请求**，不需要本地审阅服务在线）。离线页为极简纯审阅设计：没有「待审阅」状态标签、没有勾选框/已阅标记、没有「提交说明」输入行、不需要写评论——只有一条紧凑信息栏（目标 URL、「复制提交指令给 Agent」「复制文件路径」「打开其他 HTML」按钮）和清晰的代码 diff（并排/行内切换、超宽行左右滑块、上一处/下一处 diff 跳转、字体与字号设置、左侧文件列表显隐）。
-2. **把 HTML 文件路径发给任意会话的 Agent**，说一句话：
+#### 跨会话 / Codex 重启后提交
+1. **打开 HTML 文件看 diff**：`file://` 直接打开，**0 网络请求**。页面只有一条紧凑信息栏（目标 URL、「复制提交指令给 Agent」「复制文件路径」「打开其他 HTML」按钮）和纯代码 diff 视图。
+2. **确认后把 HTML 路径交给 Agent**，说一句话：
    > 「提交这个审阅 HTML 文件：`D:\...\svn-review-commit-rv-xxx.html`」
 
-Agent 只需调用现有的 `svn_review_commit` 工具（传 `review_file` 参数），或者直接运行 CLI：
+Agent 调用 `svn_review_commit`（传 `review_file`），或直接运行 CLI：
 ```bash
-# 让 Agent 看这个 HTML 里有什么变更（自动从原始字节重算 diff）
+# 查看 HTML 里有什么变更（从原始字节重算 diff）
 svn-agent review show --file "D:\path\to\svn-review-commit-xxx.html"
 
 # 服务端事务预演（0 写入，提前检查权限/冲突/提交说明钩子）
@@ -194,23 +191,16 @@ svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve
 
 # 只提交其中一部分文件（例如 f1 和 f3），或临时换提交说明（无需改 HTML）
 svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve-first --files "f1,f3" --message "refs #12345 ..."
-
-# 重新导出某审阅单为 HTML / 把导出文件存到指定路径
-svn-agent review export <review_id> --out "D:\reviews\my-change.html"
 ```
 
 **HTML 审阅包的安全与可靠性保证**：
-- **离线永不失效**：不依赖 HTTP 服务端口、`token` 或 `review.json` 目录；跨会话、跨天、Codex 完全重启后仍然可提交，甚至换到另一台装了 `svn-agent` 和凭据的电脑也能提交（零 WC 提交）。
-- **防篡改三重校验**：校验包级 `content_sha256` + 每个文件原始字节 SHA-1 哈希 + **强制检查展示给你的 diff 行与 `new_b64` 原始字节重新计算的 diff 完全一致**（杜绝「看到的是 A，实际提交的是 B」）；给 Agent 的 diff 永远从原始字节实时重算。离线 HTML 打开时也会自动在浏览器内自校验 SHA-256，不一致立即红条警告并禁用导出。
-- **防重复提交账本（Receipt）**：提交成功后写入本地 `<data_dir>/review_receipts/<commit_sha256>.json` 和 HTML 同目录的 `<文件名>.receipt.json`，并把回执状态写回 HTML 本身。同一份内容再次提交时直接返回「此前已提交为 rXXXX，本次未执行写入」，不会写出第二个 revision；在线网页提交与 HTML 提交共用这套防重账本。
-- **未批准/冲突/占位说明硬拦截**：传 `approve_first=true` 才会执行「用户在对话中明确授权」的一步提交；否则一律拒绝；冲突文件、空提交说明或不符合 `message_regex` / `message_placeholder` 的说明同样拒绝。
-- **只读对比包不可提交**：跨分支只读对比（`branch_compare`）同样会导出 HTML 方便存档或发给同事看，但标记 `readonly=true`，后端硬门禁永久拒绝提交。
+- **跨会话持久可用**：不依赖后台进程或端口；跨会话、跨天、Codex 重启后仍然可提交，甚至换到另一台装了 `svn-agent` 和凭据的电脑也能提交（零 WC 提交）。
+- **防篡改三重校验**：校验包级 `content_sha256` + 每个文件原始字节 SHA-1 哈希 + **强制检查展示的行与 `new_b64` 原始字节重新计算的 diff 完全一致**；给 Agent 的 diff 永远从原始字节实时重算。HTML 打开时也会自动在浏览器内自校验 SHA-256，不一致立即红条警告。
+- **防重复提交账本（Receipt）**：提交成功后写入 `<data_dir>/review_receipts/<commit_sha256>.json` 和 HTML 同目录的 `<文件名>.receipt.json`，并把回执写回 HTML；同一份内容再次提交直接返回「此前已提交」，不会写出第二个 revision。
+- **提交门禁**：需 `approve_first=true`（用户对话明确授权）；冲突文件、空提交说明或不符合 `message_regex` / `message_placeholder` 的说明一律拒绝。
+- **只读对比包不可提交**：跨分支只读对比（`branch_compare`）标记 `readonly=true`，后端硬门禁永久拒绝提交。
 
 ![并排 Diff 审阅界面](docs/review_split_diff.png)
-
-![合并冲突与 mergeinfo 展示](docs/review_merge_conflict.png)
-
-![深色主题解决冲突](docs/review_dark_resolved.png)
 
 ![字体与字号实时设置面板](docs/review_font_settings.png)
 
@@ -218,48 +208,27 @@ svn-agent review export <review_id> --out "D:\reviews\my-change.html"
 
 ![跨分支只读对比审阅（branch_compare）](docs/review_branch_compare.png)
 
-审阅单文件存放在 `%LOCALAPPDATA%\SvnCliForAgent\reviews\<review_id>\`（`review.json` + 新旧文件 `blobs/`）。
+审阅单索引与 blob 存放在 `%LOCALAPPDATA%\SvnCliForAgent\reviews\<review_id>\`（供 `review_update` 原地修改使用；审阅与提交只需 `.html` 文件本身）。
 
 ### 6.1.1 跨分支差异只读对比（branch_compare）
 只想看两个分支/目录/文件的逻辑差异（而不是准备一次提交）时，使用 `svn_compare` 加 `review: true`（CLI `svn-agent compare <url1> <url2> --review`）：
-- 生成 `branch_compare` 只读审阅单，默认导出精简 diff HTML 并在浏览器打开（返回 `review_html_path` 与 `file://` 的 `review_url`），并排展示差异与字符级高亮；
-- **不会向 SVN 提交任何内容**，界面无提交/审批按钮，后端硬门禁拦截误提交；
-- 顶部一行展示基准 A → 目标 B URL，并提供「复制差异说明给 Agent」按钮，一键把对比 HTML 路径粘贴回对话让 Agent 分析。
+- 生成 `branch_compare` 只读 HTML 审阅包（返回 `review_html_path` 与 `file://` 的 `review_url`），并排展示差异与字符级高亮；
+- **不会向 SVN 提交任何内容**，后端硬门禁拦截写操作；
+- 顶部展示基准 A → 目标 B URL，并提供「复制差异说明给 Agent」按钮，一键把对比 HTML 路径粘贴回对话让 Agent 分析。
 
-### 6.2 界面能力（精简 diff 页 + 可选在线交互工作台）
-
-默认打开的是**精简 diff 审阅页**（本地 `.html` 或 HTTP `/r/<id>` 均为同一视图）。若需要行内改代码、行号评论、勾选文件或浏览器内预演/提交，可显式传 `workbench: true`（或 URL 加 `?workbench=1`）打开在线交互工作台，以下工作台专属能力仅在该模式下出现：
-- **Diff 视图**：并排对比 / 行内 Diff 切换、行内改动字符级高亮、属性变更单独展示、自动换行、只看未阅、深浅色主题。
-- **超宽代码横向滑块（左右双栏独立 + 联动）**：并排视图左（A）、右（B）两栏各自拥有独立的横向滑块，**默认从第 0 列同时展示两侧代码开头**，无需先滑过左栏才能看到右栏；开启工具栏「**联动横滑**」（默认开启，也可取消）时，拖动任意一侧滑块另一侧按比例同步跟随。左右滑动时**各自行号栏与 `+` 评论按钮吸左固定**，hunk 头和行内评论框始终贴合所在栏可视区宽度；支持鼠标拖动滑块、`Shift + 滚轮`、悬停代码按 `←` / `→`（`Shift` 加速）、点文件头「⇄ 可横滑」翻一屏，或用 `n`/`p` 跳到超宽行 diff 时两侧分别自动横移到改动词可见位置。列宽按当前字体与字号像素级测宽自适应，调大字号列宽实时跟随且不打断正在输入的评论/编辑；勾选「自动换行」则左右两侧同步折行且自动保持逐行等高对齐。
-- **字体与字号自定义**：默认字号 **14px**（支持 `11–24px` 步进、滑块、数字输入与常用尺寸预设）；默认字体按平台自动选择——**Windows 为微软雅黑（Microsoft YaHei）**，**macOS 为 SF Mono**；内置 Consolas / Cascadia / JetBrains Mono / Fira Code / Menlo / 系统等宽等多种预设，并支持输入任意本机已安装字体名实时预览与生效。配置持久化在浏览器 `localStorage`，刷新页面不丢失，一键「恢复默认」。
-- **「上一处 diff / 下一处 diff」快速审阅**：工具栏常驻 `↑ 上一处 diff` / `下一处 diff ↓` 按钮与当前位置计数（如 `3 / 18`），按**连续变更块**分组（自动跨 hunk、跨文件连续跳转，首末处支持循环），定位时带左侧强调条、上下边框框选与短暂闪烁提示，并自动展开目标折叠文件、同步左侧文件列表选中态；每个文件头也提供「N 处 diff」一键直达按钮。
-- **文件选择与审阅状态**：勾选要提交的文件（未勾选不提交）、标记已阅、文件名搜索过滤。
-- **行内评论与驳回**：点行号旁 `+` 写针对某行的意见；写整体意见并驳回后，可一键「复制修改意见给 Agent」。
-- **直接改代码与解决冲突**：界面内直接编辑文件内容并重新计算 diff；冲突文件保留 `<<<<<<< TARGET / >>>>>>> SOURCE` 标记，支持一键采用 SOURCE / TARGET 或手工编辑，未解决冲突时**硬拦截提交**。
-- **服务端事务预演**：在服务端开启事务执行全部操作后 `abort_edit` 回滚（0 写入），提前暴露权限/冲突/钩子问题。
-- **原地更新（Agent 改后刷新同一审阅单）**：Agent 按意见改完后可调用 `svn_review_update`（`rebuild: true` 或指定修改参数）原地刷新同一个 `review_id`（链接不变、历史评论保留、`iteration` 递增），页面自动检测提示。
-
-#### 审阅页快捷键（焦点不在输入框时生效）
-
-| 快捷键 | 作用 |
-|---|---|
-| `n` / `Alt+↓` / `Ctrl+]` | 下一处 diff（末处循环回第 1 处） |
-| `p` / `Shift+N` / `Alt+↑` / `Ctrl+[` | 上一处 diff（首处循环到末处） |
-| `j` / `k` | 切到下一个 / 上一个文件 |
-| `s` | 切换并排对比 / 行内 Diff |
-| `t` | 打开 / 关闭字体与字号设置面板 |
-| `←` / `→`（按住 `Shift` 加速） | 横向左移 / 右移当前代码区域（鼠标悬停的代码块或当前 diff 所在代码块） |
-| `/` | 聚焦文件名搜索框 |
-| `Esc` | 关闭字体面板 / 弹窗 / 行内评论输入框，或取消输入框焦点 |
+### 6.2 界面能力
+- **Diff 视图**：并排对比 / 行内 Diff 切换、行内改动字符级高亮、属性变更单独展示、自动换行、深浅色主题、二进制大小与来源版本标记展示（不内嵌二进制字节）。
+- **超宽代码横向滑块（左右双栏独立 + 联动）**：并排视图左（A）、右（B）两栏各自拥有独立的横向滑块，开启工具栏「联动横滑」（默认开启，可取消）时拖动一侧滑块另一侧按比例同步；支持鼠标拖动滑块、`Shift + 滚轮`、悬停代码按 `←` / `→`（`Shift` 加速）、点文件头「⇄ 可横滑」翻一屏。
+- **字体与字号自定义**：默认字号 **14px**（支持 `11–24px` 步进、滑块、数字输入与常用尺寸预设）；默认字体 **Windows 为微软雅黑（Microsoft YaHei）**、**macOS 为 SF Mono**；内置 Consolas / Cascadia / JetBrains Mono / Fira Code / Menlo 等预设，并支持输入任意本机字体名实时预览，配置持久化在 `localStorage`。
+- **「上一处 diff / 下一处 diff」快速跳转**：工具栏常驻按钮与位置计数，按连续变更块分组跨 hunk、跨文件跳转并循环；每个文件头也有「N 处 diff」直达按钮；快捷键 `n` / `p`（或 `Alt+↓` / `Alt+↑`、`Ctrl+]` / `Ctrl+[`）。
+- **面板显隐与过滤**：左侧文件列表可隐藏/展开（窄屏自动抽屉化）、支持文件名搜索与「全部 / 冲突」过滤、全部折叠/展开、右侧详情面板按需开关、字符级高亮与键盘快捷键（`j`/`k` 切文件、`s` 切视图、`t` 字体面板、`/` 聚焦搜索、`Esc` 关闭弹层）。
 
 ### 6.3 安全机制
-1. **未批准 Agent 不可提交**：Agent 调 `svn_review_commit` 时若状态不是 `approved` 会拒绝（除非用户在对话中明确指示提交，传 `approve_first=true`）。
-2. **批准指纹校验**：标记 `approved` 时会记录内容与提交说明的 SHA1 指纹，批准后再修改内容会导致指纹不匹配并拒绝提交，必须重新审阅。
-3. **提交说明与冲突门禁**：若配置了 `message_placeholder` / `message_regex`，占位或不符格式的提交说明会被拦截（可显式 `allow_placeholder_message` 覆盖）；未解决冲突一律拦截。
-4. **乐观锁 + 服务端预演双保险**：正式提交前先跑一遍事务 dry-run 回滚；文件 `base_rev` 乐观锁确保不覆盖并发修改，失败时审阅单保留为 `approved` 可重试。
-5. **只读对比审阅硬门禁**：`branch_compare` 审阅单专用于查看两个远端版本/分支的差异，界面不显示提交/审批按钮，后端 `commit` / `approve` / 事务预演一律拒绝写操作；支持行内评论、整体备注与一键复制对比结论给 Agent。
-6. **独立审阅服务 + 构建指纹**：审阅 HTTP 服务运行在独立的专用后台进程（不在 MCP/daemon 宿主进程内监听），带编译版本 `build_id` 指纹校验，二进制升级后自动切换到新版服务，不会把旧进程当新服务复用；停止操作走鉴权 HTTP 优雅退出，绝不 `TerminateProcess` 宿主进程。
-7. **本地 Web 服务安全**：仅绑定 `127.0.0.1`（端口 `47960..47995`），随机 token 校验（URL `?k=` 或 `X-Review-Token`），拒绝非 `127.0.0.1` 的 Host 头（防 DNS rebinding）与跨域 Origin POST。
+1. **授权确认门禁**：Agent 调 `svn_review_commit` 需传 `approve_first=true`（代表用户已在对话中明确要求提交）。
+2. **提交说明与冲突门禁**：若配置了 `message_placeholder` / `message_regex`，占位或不符格式的提交说明会被拦截（可显式 `allow_placeholder_message` 覆盖）；未解决冲突一律拦截。
+3. **乐观锁 + 事务预演双保险**：正式提交前先跑事务 dry-run 回滚（0 写入）；文件 `base_rev` 乐观锁确保不覆盖并发修改，失败时事务整体回滚不留半截写入。
+4. **只读对比审阅硬门禁**：`branch_compare` 审阅包专用于展示差异，后端 `commit` / `approve` 一律拒绝写操作。
+5. **零后台服务**：审阅与提交流程不产生常驻 HTTP 端口或独立后台守护服务，天然没有 Web 端口暴露面。
 
 ### 6.4 审阅相关 MCP 工具
 
@@ -270,10 +239,9 @@ svn-agent review export <review_id> --out "D:\reviews\my-change.html"
 | `svn_review_get` | 读取审阅状态与 diff；支持传 `review_id` **或** `review_file`（HTML 审阅包路径） |
 | `svn_review_update` | 按意见修改（`file_id`+`content` 或 `resolved_overrides`），或传 `rebuild` 原地刷新 diff |
 | `svn_review_dry_run` | 执行服务端事务 dry-run 预演（0 写入）；支持 `review_id` 或 `review_file` |
-| `svn_review_open` | 打开浏览器界面；传 `review_file` 直接以 `file://` 打开离线 HTML（不拉起服务） |
+| `svn_review_open` | 以 `file://` 在浏览器打开审阅 HTML（`review_file` 或 `review_id`）；不带参数时返回待审审阅列表 |
 | `svn_review_commit` | 提交已审阅内容：支持 `review_id` **或 `review_file`（HTML 审阅包路径）**；支持 `message`/`included_files` 覆盖、防重复提交回执、`force_recommit` |
 | `svn_review_export` | 从 `review_id` 或 `review_file` 导出 / 重新导出一份自包含 `.html` 审阅包到指定 `out` 路径 |
-| `svn_review_server` | 管理本地审阅 HTTP 服务（`status`/`start`/`stop`） |
 
 ---
 
@@ -340,7 +308,7 @@ svn-agent merge --src https://svn.example.com/repos/myproject/trunk/src \
   --dst https://svn.example.com/repos/myproject/branches/release/src \
   --revs 12001 --message "merge r12001"
 
-# 生成合并审阅单，在浏览器解决冲突后批准提交
+# 生成合并审阅 HTML，把 review_html_path 发给用户审阅
 svn-agent merge --src https://svn.example.com/repos/myproject/trunk/src \
   --dst https://svn.example.com/repos/myproject/branches/release/src \
   --revs 12001 --message "merge r12001" --review
@@ -349,20 +317,18 @@ svn-agent merge --src https://svn.example.com/repos/myproject/trunk/src \
 ### 7.4 审阅单管理 CLI
 ```bash
 svn-agent review list
-svn-agent review open                    # 打开审阅单列表页
-svn-agent review open <review_id>        # 打开指定审阅单
+svn-agent review open                    # 输出待审审阅列表（含 review_html_path）
+svn-agent review open <review_id>        # 用浏览器打开指定审阅的 HTML
 svn-agent review show <review_id>        # 查看审阅单 JSON
 svn-agent review dry-run <review_id>     # 服务端事务预演（0 写入）
-svn-agent review commit <review_id>      # 提交已批准审阅单
+svn-agent review commit <review_id> --approve-first  # 提交指定审阅单
 
-# 跨会话单文件 HTML 审阅包工作流（无需在线 HTTP 服务）
+# 单文件 HTML 审阅包工作流
 svn-agent review create --kind ops --base-url %PY% --ops '[{"action":"put","path":"config.py","content":"X=1\n"}]' --message "refs #12345 ..." --no-open --html-out D:\review.html
 svn-agent review show --file D:\review.html
 svn-agent review dry-run --file D:\review.html
 svn-agent review commit --file D:\review.html --approve-first
-svn-agent review open --file D:\review.html   # 以 file:// 打开本地 HTML，无需服务
-svn-agent review server status
-svn-agent review server stop
+svn-agent review open --file D:\review.html   # 以 file:// 打开本地 HTML
 ```
 
 ---
@@ -375,7 +341,7 @@ svn-agent review server stop
 # 1. 本地仓库全生命周期测试（零 WC 提交、乐观锁、三方合并、稀疏 WC 合并）
 py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t.test_local_full_lifecycle()"
 
-# 2. 审阅单全生命周期 + HTTP 安全测试（token、Host 头、Origin 拦截）
+# 2. 离线 HTML 审阅全生命周期测试（无后台服务、乐观锁、预演、提交）
 py -3 tests/e2e_review_ui.py
 py -3 tests/e2e_compare_review.py
 

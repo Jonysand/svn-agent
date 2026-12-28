@@ -376,15 +376,12 @@ enum ReviewAction {
         #[arg(long, default_value = "false")]
         brief: bool,
     },
-    /// Open the simplified self-contained diff HTML for a review (default); pass --workbench for legacy HTTP UI
+    /// Open the self-contained diff HTML for a review (file://); omit id/file to list pending reviews on stdout
     Open {
         id: Option<String>,
         /// Open a self-contained .html review bundle directly (file://, no server needed)
         #[arg(long = "file")]
         file: Option<String>,
-        /// Opt into the legacy interactive HTTP workbench UI instead of the simplified diff HTML
-        #[arg(long, default_value = "false")]
-        workbench: bool,
     },
     /// Run server-side transaction dry-run (0 writes)
     DryRun {
@@ -422,7 +419,7 @@ enum ReviewAction {
         #[arg(long, default_value = "false")]
         force_recommit: bool,
     },
-    /// Run or manage the standalone local review UI HTTP server
+    /// Check or stop legacy standalone review HTTP servers from older versions (no server can be started)
     Server {
         #[command(subcommand)]
         action: ReviewServerAction,
@@ -431,11 +428,6 @@ enum ReviewAction {
 
 #[derive(Subcommand)]
 enum ReviewServerAction {
-    Run {
-        #[arg(long)]
-        port: Option<u16>,
-    },
-    Start,
     Status,
     Stop,
 }
@@ -530,15 +522,6 @@ fn run(cli: &Cli, data_dir: &PathBuf) -> Result<Value, String> {
         Commands::Review { action } => match action {
             ReviewAction::Server { action } => {
                 return match action {
-                    ReviewServerAction::Run { port } => {
-                        let engine = engine::SvnEngine::new(cli.repo_root.clone(), Some(data_dir.clone()))?;
-                        review::server::run_standalone_server(engine, data_dir, *port)?;
-                        Ok(json!({"stopped": true}))
-                    }
-                    ReviewServerAction::Start => {
-                        let info = review::server::ensure_review_server(data_dir)?;
-                        Ok(json!({"running": true, "port": info.port, "url": format!("http://127.0.0.1:{}?k={}", info.port, info.token)}))
-                    }
                     ReviewServerAction::Status => Ok(review::server::review_status_value(data_dir)),
                     ReviewServerAction::Stop => Ok(review::server::stop_review_server(data_dir)),
                 };
@@ -799,11 +782,10 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(f) = file { v["review_file"] = json!(f); }
                 Ok(("review_get", v))
             }
-            ReviewAction::Open { id, file, workbench } => {
+            ReviewAction::Open { id, file } => {
                 let mut v = json!({});
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
-                if *workbench { v["workbench"] = json!(true); }
                 Ok(("review_open", v))
             }
             ReviewAction::DryRun { id, file, message } => {

@@ -567,19 +567,6 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
         "review_open" => crate::review::open_review_tool(engine, args),
         "review_commit" => crate::review::commit_review_tool(engine, args),
         "review_export" => crate::review::bundle::export_review_bundle_tool(engine, args),
-        "review_server" => {
-            let action = s_arg(args, "action").unwrap_or("status");
-            let dd = &engine.cache.data_dir;
-            match action {
-                "status" => Ok(crate::review::server::review_status_value(dd)),
-                "start" => {
-                    let info = crate::review::server::ensure_review_server(dd)?;
-                    Ok(json!({"running": true, "port": info.port, "url": format!("http://127.0.0.1:{}?k={}", info.port, info.token)}))
-                }
-                "stop" => Ok(crate::review::server::stop_review_server(dd)),
-                other => Err(format!("unknown review_server action '{}'", other)),
-            }
-        }
         _ => Err(format!("unknown tool '{}'", name)),
     }
 }
@@ -912,7 +899,7 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_review_create",
-            "description": "Create a persistent pre-commit review artifact BEFORE committing to SVN. Returns review_html_path: a self-contained single-file simplified-diff HTML bundle (no badges/checkboxes/message inputs; embeds exact diff + original bytes + SHA-256 integrity, works offline via file:// across sessions/Codex restarts). IMPORTANT FOR AGENTS: present review_html_path (the local .html path) to the user as the review entry — do NOT give them an http://127.0.0.1 review_url as the primary review page. After the user reviews and explicitly asks to commit in chat, call svn_review_commit(review_file=review_html_path, approve_first=true, ...). Supports kind='edit', 'ops', 'merge' (mode='zero_wc'|'sparse_wc'), 'wc_local', 'branch_compare' (read-only).",
+            "description": "Create a persistent pre-commit review artifact BEFORE committing to SVN. Returns review_html_path: a self-contained single-file simplified-diff HTML bundle (pure diff view with file list, diff navigation, font/size controls and horizontal scroll; embeds exact diff + original bytes + SHA-256 integrity; works offline via file:// across sessions/Codex restarts with no background server). Present review_html_path (or its file:// review_url) to the user for review. After the user reviews and explicitly asks to commit in chat, call svn_review_commit(review_file=review_html_path, approve_first=true, ...). Supports kind='edit', 'ops', 'merge' (mode='zero_wc'|'sparse_wc'), 'wc_local', 'branch_compare' (read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -938,8 +925,7 @@ pub fn tool_specs() -> Value {
                     "exclude_regexes": {"type": "array", "items": {"type": "string"}},
                     "resolved_overrides": {"type": "object", "additionalProperties": {"type": "string"}},
                     "wc_path": {"type": "string", "description": "For kind='wc_local': local working copy directory"},
-                    "open": {"type": "boolean", "default": true, "description": "Open the self-contained simplified review_html_path .html in the default browser (never forces the HTTP workbench). Pass false to only export without opening."},
-                    "workbench": {"type": "boolean", "default": false, "description": "Legacy interactive workbench opt-in (inline edit/approve via localhost HTTP). Default false = simplified diff-only HTML."},
+                    "open": {"type": "boolean", "default": true, "description": "Open review_html_path in the default browser via file://. Pass false to only export without opening."},
                     "html_out": {"type": "string", "description": "Optional custom output path for the self-contained .html review bundle"}
                 }
             }
@@ -1001,14 +987,13 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_review_open",
-            "description": "Open a review in browser using the simplified diff-only self-contained HTML (default). Pass review_file (recommended) to open a specific .html directly via file://, or review_id to open its exported simplified HTML bundle. workbench=true opts into the legacy HTTP workbench UI.",
+            "description": "Open a review's self-contained diff-only HTML in the browser via file://. Pass review_file (recommended) to open a specific .html directly, or review_id to open its exported HTML bundle. Omit both to return pending reviews with their review_html_path paths.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "review_id": {"type": "string"},
                     "review_file": {"type": "string", "description": "Path to a self-contained .html review bundle"},
-                    "open": {"type": "boolean", "default": true},
-                    "workbench": {"type": "boolean", "default": false}
+                    "open": {"type": "boolean", "default": true}
                 }
             }
         },
@@ -1037,16 +1022,6 @@ pub fn tool_specs() -> Value {
                     "review_id": {"type": "string"},
                     "review_file": {"type": "string"},
                     "out": {"type": "string", "description": "Optional output .html file path"}
-                }
-            }
-        },
-        {
-            "name": "svn_review_server",
-            "description": "Manage the local SVN review UI HTTP server (localhost only, token-protected): action='status'|'start'|'stop'.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["status", "start", "stop"], "default": "status"}
                 }
             }
         }
@@ -1084,7 +1059,6 @@ pub fn dispatch_tool_name<'a>(name: &'a str, _args: &Value) -> &'a str {
         "svn_review_open" => "review_open",
         "svn_review_commit" => "review_commit",
         "svn_review_export" => "review_export",
-        "svn_review_server" => "review_server",
         other => other,
     }
 }

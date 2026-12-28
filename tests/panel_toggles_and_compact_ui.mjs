@@ -80,14 +80,6 @@ async function main() {
     '--old', 'line_1 = 1', '--new', 'line_1 = 1001', '--title', '第二份审阅包', '--message', 'Second bundle message', '--no-open'], dataDir, rootUrl);
   const htmlB = r2.review_html_path;
 
-  const onlineRv = runCli(['call', 'review_create', JSON.stringify({
-    kind: 'ops', base_url: rootUrl + '/trunk', message: 'online review',
-    open: false, title: '在线审阅单显隐测试',
-    ops: [{ action: 'put', path: 'alpha.py', content: editContent + 'extra = 1\n' }],
-  })], dataDir, rootUrl);
-  runCli(['review', 'server', 'start'], dataDir, rootUrl);
-  const srvInfo = JSON.parse(fs.readFileSync(path.join(dataDir, 'review_server.json'), 'utf8'));
-
   const profileDir = path.join(work, 'profile');
   const browser = spawn(BROWSER, [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions',
@@ -335,45 +327,32 @@ async function main() {
     const bState = await cdp.eval(`({ title: state.review.title, files: state.review.files.length, noPending: !document.body.innerText.includes('待审阅'), verified: state.bundle.selfVerified })`);
     if (bState.title !== '第二份审阅包' || bState.files !== 1 || !bState.noPending || !bState.verified) throw new Error('second bundle loaded incorrectly');
 
-    console.log('[7] Online review UI toggles (left/right panels, unreviewed filter, mark reviewed, list-page button cleanup)...');
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${srvInfo.port}/r/${onlineRv.review_id}?k=${srvInfo.token}&workbench=1` });
-    await sleep(1300);
-    const onlineToggleCheck = await cdp.eval(`(async () => {
+    console.log('[7] File filter buttons, diff jump buttons and detail panel toggle on local HTML...');
+    await cdp.send('Page.navigate', { url: 'file:///' + htmlA.replace(/\\/g, '/') });
+    await sleep(1000);
+    const localUiCheck = await cdp.eval(`(async () => {
       const sleep = ms => new Promise(r => setTimeout(r, ms));
-      const btnL = document.getElementById('btnToggleLeft');
-      const btnR = document.getElementById('btnToggleRight');
-      const sbL = document.querySelector('.sidebar-left');
-      const sbR = document.getElementById('sideRight');
       const vis = el => getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 10;
-      const init = { L: vis(sbL), R: vis(sbR), labelR: btnR.textContent.trim() };
-      btnR.click(); await sleep(40);
-      const afterRHide = { R: vis(sbR), btnOn: btnR.classList.contains('is-on'), txt: btnR.textContent.trim() };
-      btnL.click(); await sleep(40);
-      const afterLHide = { L: vis(sbL), btnOn: btnL.classList.contains('is-on') };
-      btnL.click(); await sleep(40); btnR.click(); await sleep(40);
-      const restored = { L: vis(sbL), R: vis(sbR) };
-      document.querySelector('.filter-pills .btn[data-f="unreviewed"]').click(); await sleep(30);
-      toggleReviewed(state.review.files[0].id); await sleep(400);
-      const afterMarkReviewedCount = document.querySelectorAll('#fileCards .file-card').length;
-      document.querySelector('.filter-pills .btn[data-f="all"]').click(); await sleep(30);
-      const allCount = document.querySelectorAll('#fileCards .file-card').length;
-      await sendPatch({ reviewed_files: [] }, true, true);
-      return { init, afterRHide, afterLHide, restored, afterMarkReviewedCount, allCount };
+      document.querySelector('.filter-pills .btn[data-f="conflict"]').click(); await sleep(40);
+      const conflictEmptyText = document.getElementById('fileCards').innerText.includes('当前筛选条件下没有文件');
+      document.querySelector('.filter-pills .btn[data-f="all"]').click(); await sleep(40);
+      const allCards = document.querySelectorAll('#fileCards .file-card').length;
+      document.getElementById('btnNextDiff').click(); await sleep(60);
+      const diffIdxAfterNext = state.diffIndex;
+      document.getElementById('btnPrevDiff').click(); await sleep(60);
+      const diffIdxAfterPrev = state.diffIndex;
+      const sideRight = document.getElementById('sideRight');
+      const rHiddenInitially = document.getElementById('layout').classList.contains('hide-right') && !vis(sideRight);
+      document.getElementById('btnToggleRight').click(); await sleep(40);
+      const rShownAfterClick = vis(sideRight) && !document.getElementById('layout').classList.contains('hide-right');
+      document.getElementById('btnToggleRight').click(); await sleep(40);
+      const rHiddenAfterSecond = !vis(sideRight);
+      return { conflictEmptyText, allCards, diffIdxAfterNext, diffIdxAfterPrev, rHiddenInitially, rShownAfterClick, rHiddenAfterSecond };
     })()`);
-    console.log(' ', JSON.stringify(onlineToggleCheck));
-    if (!onlineToggleCheck.init.L || !onlineToggleCheck.init.R) throw new Error('online initial sidebars not both open');
-    if (onlineToggleCheck.afterRHide.R || onlineToggleCheck.afterLHide.L) throw new Error('online toggle button did not hide panel');
-    if (!onlineToggleCheck.restored.L || !onlineToggleCheck.restored.R) throw new Error('online toggle did not restore panels');
-    if (onlineToggleCheck.afterMarkReviewedCount !== 0 || onlineToggleCheck.allCount !== 1) throw new Error('unreviewed filter + mark reviewed behavior wrong');
-
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${srvInfo.port}/?k=${srvInfo.token}` });
-    await sleep(1200);
-    const listCheck = await cdp.eval(`({
-      btnLVisible: document.getElementById('btnToggleLeft').offsetParent !== null,
-      btnRVisible: document.getElementById('btnToggleRight').offsetParent !== null,
-      listModeClass: document.getElementById('layout').classList.contains('list-mode'),
-    })`);
-    if (listCheck.btnLVisible || listCheck.btnRVisible || !listCheck.listModeClass) throw new Error('list page panel buttons wrong: ' + JSON.stringify(listCheck));
+    console.log(' ', JSON.stringify(localUiCheck));
+    if (!localUiCheck.conflictEmptyText || localUiCheck.allCards !== 3) throw new Error('filter pills behavior wrong');
+    if (localUiCheck.diffIdxAfterNext < 0 || localUiCheck.diffIdxAfterPrev === localUiCheck.diffIdxAfterNext) throw new Error('diff prev/next buttons did not move index');
+    if (!localUiCheck.rHiddenInitially || !localUiCheck.rShownAfterClick || !localUiCheck.rHiddenAfterSecond) throw new Error('detail panel toggle button behavior wrong');
 
     if (errs.length) throw new Error('Runtime exceptions occurred during UI tests: ' + errs.join(' || '));
     console.log('ALL PANEL TOGGLE & SIMPLIFIED BUNDLE UI TESTS PASSED! Zero runtime exceptions.');

@@ -48,24 +48,7 @@ pub fn path_to_file_url(p: &std::path::Path) -> String {
     format!("file:///{}", percent_encoding::utf8_percent_encode(&stripped, PATH_ENCODE_SET))
 }
 
-pub fn open_review_view(store: &ReviewStore, id: &str, open_browser: bool, workbench: bool) -> Result<Value, String> {
-    if workbench {
-        let data_dir = &store.engine.cache.data_dir;
-        let info = server::ensure_review_server(data_dir)?;
-        let url = format!("http://127.0.0.1:{}/r/{}?k={}&workbench=1", info.port, id, info.token);
-        let mut opened = false;
-        if open_browser {
-            opened = server::open_url_in_browser(&url);
-        }
-        return Ok(json!({
-            "review_id": id,
-            "workbench_url": url,
-            "browser_opened": opened,
-            "server_running": true,
-            "server_port": info.port,
-            "workbench": true,
-        }));
-    }
+pub fn open_review_view(store: &ReviewStore, id: &str, open_browser: bool) -> Result<Value, String> {
     let hp = match store.get_meta(id).ok()
         .and_then(|m| m.get("bundle_file_path").and_then(|v| v.as_str()).map(std::path::PathBuf::from))
         .filter(|p| p.is_file())
@@ -111,7 +94,6 @@ pub fn post_process_review_created(store: &ReviewStore, res: Value, args: &Value
         }
     }
     let want_open = open_flag(args, true);
-    let want_workbench = args.get("workbench").and_then(|v| v.as_bool()).unwrap_or(false);
     let review_json_path = store.reviews_dir().join(&id).join("review.json");
     // Always export a self-contained single-file HTML bundle so reviews are durable across sessions / Codex restarts.
     let html_out = args.get("html_out").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
@@ -134,36 +116,19 @@ pub fn post_process_review_created(store: &ReviewStore, res: Value, args: &Value
     out["browser_opened"] = json!(false);
     if is_ro {
         out["next_step"] = json!(format!(
-            "这是只读差异对比审阅单，不会提交到 SVN。请直接把 review_html_path（{}）作为本地文件路径发给用户审阅精简 diff（双击 file:// 离线打开即精简界面），不要引导用户去 HTTP 在线工作台。",
+            "这是只读差异对比审阅单，不会提交到 SVN。请把 review_html_path（{}）作为本地文件链接发给用户审阅 diff（file:// 直接打开，无需后台服务）。",
             hp
         ));
     } else {
         out["next_step"] = json!(format!(
-            "已生成精简 diff 审阅 HTML：{} 。请务必把 review_html_path（本地 .html 文件路径）发给用户审阅（双击 file:// 离线打开即精简 diff 界面，跨会话/Codex 重启均可用）；不要把 HTTP 在线工作台链接当审阅入口。页面无批准按钮：用户在对话中明确表示审阅通过并要提交后，调用 svn_review_commit(review_file=\"{}\", approve_first=true)（或传 review_id=\"{}\"）。",
-            hp, hp, id
+            "已生成精简 diff 审阅 HTML：{} 。请把 review_html_path（或 file:// 链接）发给用户审阅 diff；用户审阅后在对话中要求提交时，调用 svn_review_commit(review_file=\"{}\", approve_first=true)。",
+            hp, hp
         ));
     }
     if !want_open {
         return Ok(out);
     }
-    if want_workbench {
-        match open_review_view(store, &id, true, true) {
-            Ok(open_info) => {
-                if let Some(obj) = out.as_object_mut() {
-                    for (k, v) in open_info.as_object().unwrap() {
-                        if k != "review_id" {
-                            obj.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                out["open_error"] = json!(e);
-            }
-        }
-    } else {
-        out["browser_opened"] = json!(server::open_file_in_browser(std::path::Path::new(&hp)));
-    }
+    out["browser_opened"] = json!(server::open_file_in_browser(std::path::Path::new(&hp)));
     Ok(out)
 }
 
@@ -551,8 +516,7 @@ pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, 
         }));
     }
     if let Some(id) = args.get("review_id").or_else(|| args.get("id")).and_then(|v| v.as_str()) {
-        let workbench = args.get("workbench").and_then(|v| v.as_bool()).unwrap_or(false);
-        let mut out = open_review_view(&store, id, open_browser, workbench)?;
+        let mut out = open_review_view(&store, id, open_browser)?;
         let meta = store.get_meta(id).ok();
         if let Some(m) = meta {
             out["state"] = m.get("state").cloned().unwrap_or(json!("pending"));
@@ -560,8 +524,10 @@ pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, 
         }
         return Ok(out);
     }
-    let info = server::ensure_review_server(&engine.cache.data_dir)?;
-    let base = format!("http://127.0.0.1:{}?k={}", info.port, info.token);
-    let opened = if open_browser { server::open_url_in_browser(&base) } else { false };
-    Ok(json!({"review_url": base, "workbench_url": base, "browser_opened": opened, "server_running": true, "port": info.port}))
+    let items = store.list_reviews(50, Some("pending"));
+    Ok(json!({
+        "mode": "html_bundle",
+        "pending_reviews": items,
+        "server_running": false,
+    }))
 }

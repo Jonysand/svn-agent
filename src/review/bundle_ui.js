@@ -378,7 +378,8 @@ function initBundleMode(payload, originalHtmlText, filePathHint) {
 
   document.documentElement.classList.add('bundle-mode');
   document.body.classList.add('bundle-mode');
-  document.getElementById('linkAllReviews').style.display = 'none';
+  const linkAll = document.getElementById('linkAllReviews');
+  if (linkAll) linkAll.style.display = 'none';
   document.getElementById('layout').classList.remove('list-mode');
   // Pure diff focus: left file list open by default, right panel closed by default (user can toggle with top-right button).
   const ly = document.getElementById('layout');
@@ -417,7 +418,7 @@ function initBundleMode(payload, originalHtmlText, filePathHint) {
   }
 }
 
-// Drag-and-drop any .html review bundle into an open page (offline or online) to inspect it offline.
+// Drag-and-drop any .html review bundle into an open page to inspect it.
 (function initBundleDragDrop() {
   const mask = document.createElement('div');
   mask.className = 'bundle-drop-mask';
