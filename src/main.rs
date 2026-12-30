@@ -389,6 +389,9 @@ enum ReviewAction {
         /// Open a self-contained .html review bundle directly (file://, no server needed)
         #[arg(long = "file")]
         file: Option<String>,
+        /// Do not open the browser; only print review_url and review_html_path
+        #[arg(long)]
+        no_open: bool,
     },
     /// Run server-side transaction dry-run (0 writes)
     DryRun {
@@ -800,8 +803,8 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(s) = expect_sha256 { v["expected_content_sha256"] = json!(s); }
                 Ok(("review_get", v))
             }
-            ReviewAction::Open { id, file } => {
-                let mut v = json!({});
+            ReviewAction::Open { id, file, no_open } => {
+                let mut v = json!({"open": !no_open});
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
                 Ok(("review_open", v))

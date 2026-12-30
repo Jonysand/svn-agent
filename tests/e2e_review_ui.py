@@ -142,11 +142,24 @@ def test_offline_review_lifecycle():
         assert cm["committed"] and cm["revision"]
         _, cat_now = run_cli(data_dir, ["cat", f_url], repo_root=root_url)
         assert "return 99" in cat_now["content"]
-        # Re-open via review_open with review_file -> must return file:// URL and never start server
-        _, op = run_cli(data_dir, ["review", "open", "--file", hp3], repo_root=root_url)
+        # Re-open via review_open with review_file -> must return file:// URL and never start server.
+        # Pass --no-open so tests never launch a desktop browser on the file about to be cleaned up
+        # (macOS `open` is async: the temp dir would be removed before Safari reads the file).
+        _, op = run_cli(data_dir, ["review", "open", "--file", hp3, "--no-open"], repo_root=root_url)
         assert str(op.get("file_url", "")).startswith("file:///") or op.get("self_contained_html"), op
+        assert op.get("browser_opened") is False, op
         assert not os.path.exists(os.path.join(data_dir, "review_server.json"))
         print("  review_update + HTML dry-run + HTML commit + review_open OK (zero background server)")
+
+        # Also verify open=true is respected when NOT suppressed (mocked via SVNAGENT_NO_OPEN must still return false)
+        env_no_open = dict(os.environ, SVNAGENT_NO_OPEN="1")
+        p_no = subprocess.run(
+            [EXE, "--compact", "--data-dir", data_dir, "call", "review_open", json.dumps({"review_file": hp3, "open": True})],
+            capture_output=True, timeout=30, env=env_no_open,
+        )
+        v_no = json.loads(p_no.stdout.decode("utf-8"))
+        assert v_no.get("browser_opened") is False and v_no.get("file_url", "").startswith("file://"), v_no
+        print("  SVNAGENT_NO_OPEN=1 suppresses browser launch OK")
 
         print("=== [5] review open with no args lists pending reviews on stdout (no HTTP list page) ===")
         _, lst = run_cli(data_dir, ["review", "open", "--no-open"] if False else ["review", "list", "--limit", "10"], repo_root=root_url)

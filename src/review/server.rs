@@ -24,6 +24,17 @@ pub fn read_server_info(data_dir: &Path) -> Option<ReviewServerInfo> {
 
 /// Open a local `.html` file via ShellExecuteW (Windows) / xdg-open (Linux/macOS). Never starts an HTTP server.
 pub fn open_file_in_browser(path: &Path) -> bool {
+    // Allow tests, CI and headless automation to suppress launching a desktop browser.
+    if std::env::var("SVNAGENT_NO_OPEN")
+        .ok()
+        .map(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false)
+    {
+        return false;
+    }
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     unsafe {

@@ -9,6 +9,7 @@
   - Windows：`build.rs` 读取 `libsvn_tsvn.dll` / `libapr_tsvn.dll` / `libaprutil_tsvn.dll`（`%ProgramFiles%\TortoiseSVN\bin` 或 `SVNAGENT_SVN_BIN`）的 PE 导出表生成 `.lib`，头文件用 `native/include/`。
   - macOS：`build.rs` 查找 Homebrew（`/opt/homebrew`、`/usr/local`，可用 `SVNAGENT_SVN_PREFIX` 等环境变量覆盖）的 `libsvn_*-1.dylib`、`libapr-1`、`libaprutil-1`，**优先使用系统安装的 Subversion/APR 头文件**（切勿在 macOS 包含 `native/include` 下的 Win32 `apr.h`，否则 ABI 不匹配），自动添加 rpath 保证脱离 `DYLD_LIBRARY_PATH` 运行。
 - 跨平台铁律：所有本地文件路径拼接用 `PathBuf::join`（禁止 `join(rel.replace('/', "\\"))`），传给 `libsvn` 的本地路径仅在 Windows 下转换分隔符（见 `src/ffi.rs` 的 `local_path_for_svn`）；`file://` URL 必须走 `review::path_to_file_url`（POSIX 下是 `file:///abs/path` 三斜杠）；打开 HTML 在 macOS 用 `open`、Linux 用 `xdg-open`、Windows 用 `ShellExecuteW`；默认数据目录 macOS 为 `~/Library/Application Support/SvnCliForAgent`。
+- **测试禁止弹桌面浏览器**：测试脚本里的 `review_create` / `review open` 必须显式传 `open=False` 或 `--no-open`（macOS `open` 是异步交给 LaunchServices 的，测试 `finally` 删临时目录后浏览器才读文件会弹“找不到文件”）；CI/自动化环境也可设 `SVNAGENT_NO_OPEN=1` 全局抑制打开浏览器。
 - **通用性铁律**：源码、测试与文档中**严禁硬编码任何特定公司/组织的内网 SVN 域名、内部路径、个人用户名或特定工单号格式**。仓库特定配置（默认仓库根、提交说明格式校验正则 `message_regex`、本地 WC 搜索目录等）统一放在仓库外的 `<data_dir>/config.json`（见 `src/config.rs`），通过环境变量覆盖。
 
 ## 重要开发铁律
