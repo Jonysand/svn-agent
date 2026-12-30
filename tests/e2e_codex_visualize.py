@@ -86,7 +86,7 @@ def assert_valid_visualize_artifact(created, codex_home, expected_tid):
     assert parts[3] == expected_tid, f"expected thread dir {expected_tid}, got {parts[3]}"
     assert re.fullmatch(r"\d{4}", parts[0]) and re.fullmatch(r"\d{2}", parts[1]) and re.fullmatch(r"\d{2}", parts[2])
 
-    content = frag_path.read_text(encoding="utf-8")
+    content = frag_path.read_bytes().decode("utf-8")
     assert len(content.encode("utf-8")) < 1_000_000, f"fragment exceeds 1MB: {len(content)}"
     assert len(content.encode("utf-8")) == created["codex_visualize_bytes"]
     for forbidden in ("<!doctype", "<html", "<head", "<body"):
