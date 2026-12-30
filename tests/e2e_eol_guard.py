@@ -4,6 +4,8 @@
 Uses ONLY local temporary `svnadmin create` repositories. Never touches remote SVN.
 """
 import base64
+import atexit
+import itertools
 import json
 import os
 import shutil
@@ -13,14 +15,25 @@ import sys
 from pathlib import Path
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 SVN = shutil.which("svn") or "svn"
 SVNADMIN = shutil.which("svnadmin") or "svnadmin"
 SVNLOOK = shutil.which("svnlook") or "svnlook"
 
+ISOLATED_SVN_CFG = tempfile.mkdtemp(prefix="svn-agent-eol-svn-cfg-")
+os.makedirs(os.path.join(ISOLATED_SVN_CFG, "auth"), exist_ok=True)
+atexit.register(shutil.rmtree, ISOLATED_SVN_CFG, True)
+
+os.environ["SVNAGENT_SVN_CONFIG_DIR"] = ISOLATED_SVN_CFG
+os.environ["SVNAGENT_SVN_NO_AUTH_CACHE"] = "1"
+os.environ["SVNAGENT_SVN_NON_INTERACTIVE"] = "1"
+os.environ["SVNAGENT_NO_OPEN"] = "1"
+
+_WC_COUNTER = itertools.count(1)
+
 
 def run(cmd, cwd=None, check=True):
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=90)
+    p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
     out = p.stdout.decode("utf-8", "replace")
     err = p.stderr.decode("utf-8", "replace")
     if check and p.returncode != 0:
@@ -29,7 +42,12 @@ def run(cmd, cwd=None, check=True):
 
 
 def svn(*args, cwd=None, check=True):
-    return run([SVN, "--non-interactive"] + list(args), cwd=cwd, check=check)
+    return run([SVN, "--config-dir", ISOLATED_SVN_CFG, "--non-interactive"] + list(args), cwd=cwd, check=check)
+
+
+def supports_store_pristine_cli():
+    _, out, _ = run([SVN, "help", "checkout"], check=False)
+    return "--store-pristine" in out
 
 
 def agent(*args, data_dir, repo_root, check=True):
@@ -64,7 +82,7 @@ def make_repo(root):
 
 
 def commit_via_wc(repo_url, root, rel_path, content, eol=None):
-    wc = os.path.join(root, "wc_seed_" + str(abs(hash((rel_path, content, eol))) % 10**8))
+    wc = os.path.join(root, f"wc_seed_{next(_WC_COUNTER)}")
     svn("checkout", "-q", repo_url + "/trunk", wc)
     f = os.path.join(wc, rel_path)
     os.makedirs(os.path.dirname(f), exist_ok=True)
@@ -86,9 +104,17 @@ def test_native_crlf_protection_and_jenkins_update(root, repo_dir, repo_url, dat
     commit_via_wc(repo_url, root, rel, lf1, eol="native")
     assert repo_bytes(repo_dir, "trunk/" + rel) == lf1, "seed LF commit mismatch"
 
-    # Simulate Jenkins checking out at this revision with --store-pristine no
+    # Simulate Jenkins checking out at this revision with --store-pristine no (SVN >= 1.15 CLI flag).
+    # On older clients (e.g. Subversion 1.14 on macOS/Homebrew) the CLI flag does not exist yet;
+    # fall back to a normal checkout and verify the exact repository normal-form bytes + clean update.
     wc_j = os.path.join(root, "wc_jenkins")
-    svn("checkout", "-q", "--store-pristine", "no", repo_url + "/trunk/hexm", wc_j)
+    store_pristine_supported = supports_store_pristine_cli()
+    co_args = ["checkout", "-q"]
+    if store_pristine_supported:
+        co_args += ["--store-pristine", "no"]
+    else:
+        print("  note: this svn client does not support '--store-pristine' CLI flag (pre-1.15); using normal checkout + repo byte check")
+    svn(*co_args, repo_url + "/trunk/hexm", wc_j)
     svn("update", "-q", cwd=wc_j)
 
     # r_bad_analog: zero-WC edit with CRLF content (previously stored CRLF verbatim!)
@@ -113,7 +139,10 @@ def test_native_crlf_protection_and_jenkins_update(root, repo_dir, repo_url, dat
     local_b = open(os.path.join(wc_j, "file_helper.py"), "rb").read()
     expected_local = crlf2 if sys.platform.startswith("win") else crlf2.replace(b"\r\n", b"\n")
     assert local_b == expected_local, f"translated working copy file should match native EOL, got {local_b!r}"
-    print("  native CRLF normalized to LF in repo, and --store-pristine no WC update succeeded!")
+    if store_pristine_supported:
+        print("  native CRLF normalized to LF in repo, and --store-pristine no WC update succeeded!")
+    else:
+        print("  native CRLF normalized to LF in repo, and WC cleanup/revert/update succeeded!")
 
 
 def official_stored_bytes(repo_dir, rel_path, content, eol):
@@ -355,6 +384,70 @@ def test_encoding_and_explicit_binary(root, repo_dir, repo_url, data_dir):
     print("  GBK/UTF-8 byte preservation, binary mime guard & zero_wc binary merge exact-bytes verified!")
 
 
+def test_cr_style_mime_override_and_large_batch(root, repo_dir, repo_url, data_dir):
+    print("=== [6] CR style, same-tx svn:mime-type override & >8 files batch normalization ===")
+    commit_via_wc(repo_url, root, "cr_only.txt", b"a\rb\r", eol="CR")
+    agent("commit", "--base-url", repo_url + "/trunk", "--ops", json.dumps([
+        {"action": "put", "path": "cr_only.txt", "content": "x\ny\r\nz\r"}
+    ]), "--message", "repair mixed to CR", data_dir=data_dir, repo_root=repo_url)
+    assert repo_bytes(repo_dir, "trunk/cr_only.txt") == b"x\ry\rz\r", "CR style repair mismatch"
+
+    # Same-tx propdel of binary mime-type lifts the binary guard when eol-style is present
+    commit_via_wc(repo_url, root, "was_bin.bin", b"a\nb\n", eol=None)
+    wc_b2 = os.path.join(root, "wc_bin2")
+    svn("checkout", "-q", repo_url + "/trunk", wc_b2)
+    svn("propset", "-q", "svn:mime-type", "application/octet-stream", os.path.join(wc_b2, "was_bin.bin"))
+    svn("commit", "-q", "-m", "set octet-stream mime", wc_b2)
+    agent("commit", "--base-url", repo_url + "/trunk", "--ops", json.dumps([
+        {"action": "propset", "path": "was_bin.bin", "name": "svn:eol-style", "value": "native"},
+    ]), "--message", "add eol-style", data_dir=data_dir, repo_root=repo_url)
+    agent("commit", "--base-url", repo_url + "/trunk", "--ops", json.dumps([
+        {"action": "propdel", "path": "was_bin.bin", "name": "svn:mime-type"},
+        {"action": "put", "path": "was_bin.bin", "content": "clean1\r\nclean2\r\n"},
+    ]), "--message", "remove binary mime and write native LF", data_dir=data_dir, repo_root=repo_url)
+    assert repo_bytes(repo_dir, "trunk/was_bin.bin") == b"clean1\nclean2\n", "propdel mime-type should lift binary guard"
+
+    # Same-tx propset of binary mime-type must trigger binary guard for non-explicit-binary put
+    commit_via_wc(repo_url, root, "txt_to_bin.py", b"a\n", eol="native")
+    rc_mb, _, err_mb = agent("commit", "--base-url", repo_url + "/trunk", "--ops", json.dumps([
+        {"action": "propset", "path": "txt_to_bin.py", "name": "svn:mime-type", "value": "application/octet-stream"},
+        {"action": "put", "path": "txt_to_bin.py", "content": "a\r\n"},
+    ]), "--message", "set binary mime + put", data_dir=data_dir, repo_root=repo_url, check=False)
+    assert rc_mb != 0 and "binary svn:mime-type" in err_mb, f"same-tx binary mime must block text put: rc={rc_mb} err={err_mb}"
+
+    # Large batch (>8 files, crossing chunk boundaries) mixing existing native files, new files, and CJK/space names
+    for i in range(12):
+        rel = f"batch/f{i:02d}.py"
+        commit_via_wc(repo_url, root, rel, b"v = 1\n", eol="native")
+    batch_ops = []
+    for i in range(12):
+        batch_ops.append({"action": "put", "path": f"batch/f{i:02d}.py", "content": f"# batch {i}\r\nv = {i + 2}\r\n"})
+    for i in range(6):
+        batch_ops.append({"action": "put", "path": f"batch/new_plain_{i}.py", "content": f"p = {i}\n"})
+    batch_ops.append({"action": "put", "path": "batch/中文 目录 不存在/新建 文件.py", "content": "print('utf8')\n"})
+    for i in range(12):
+        batch_ops.append({
+            "action": "put",
+            "path": f"batch/new_native_{i}.py",
+            "content": f"n = {i}\r\n",
+        })
+        batch_ops.append({
+            "action": "propset",
+            "path": f"batch/new_native_{i}.py",
+            "name": "svn:eol-style",
+            "value": "native",
+        })
+    rc_big, out_big, err_big = agent("commit", "--base-url", repo_url + "/trunk", "--ops", json.dumps(batch_ops, ensure_ascii=False), "--message", "large eol batch", data_dir=data_dir, repo_root=repo_url)
+    res_big = json.loads(out_big)
+    assert res_big.get("committed"), f"large batch failed: {out_big} {err_big}"
+    assert res_big.get("eol_normalized_files") == 24, f"expected 24 normalized files, got {res_big.get('eol_normalized_files')}"
+    for i in range(12):
+        assert repo_bytes(repo_dir, f"trunk/batch/f{i:02d}.py") == f"# batch {i}\nv = {i + 2}\n".encode()
+        assert repo_bytes(repo_dir, f"trunk/batch/new_native_{i}.py") == f"n = {i}\n".encode()
+    assert repo_bytes(repo_dir, "trunk/batch/中文 目录 不存在/新建 文件.py") == "print('utf8')\n".encode()
+    print("  CR repair, same-tx mime guard, and 43-op batch normalization verified!")
+
+
 def main():
     root = tempfile.mkdtemp(prefix="svn_agent_eol_guard_")
     try:
@@ -366,6 +459,7 @@ def main():
         test_mixed_eol_rejection_and_binary_guard(root, repo_dir, repo_url, data_dir)
         test_review_and_merge_zero_wc_guarded(root, repo_dir, repo_url, data_dir)
         test_encoding_and_explicit_binary(root, repo_dir, repo_url, data_dir)
+        test_cr_style_mime_override_and_large_batch(root, repo_dir, repo_url, data_dir)
         print("ALL EOL GUARD TESTS PASSED!")
     finally:
         shutil.rmtree(root, ignore_errors=True)

@@ -228,7 +228,7 @@ args = ["mcp"]
 
 #### 零工作副本提交的 EOL（`svn:eol-style`）自动保护
 通过 `svn_edit` / `svn_commit` / 零 WC 合并（`mode='zero_wc'`）/ 零 WC 审阅单（`ops` 等）直接写入 SVN 时，绕过了本地工作副本层，因此工具会在提交前自动执行与官方 `svn commit` 一致的 EOL 归一化（直接调用 libsvn `svn_subst` 原生函数）：
-- 目标文件设置了 `svn:eol-style=native`（Windows 上转换）或 `LF`：写入内容中的 `CRLF` 会自动转换为 LF 后入库，避免把 CRLF 写进仓库导致使用 `--store-pristine no` 的打包机 `svn update` 出现 `E155017 Checksum mismatch`。
+- 目标文件设置了 `svn:eol-style=native` 或 `LF`：写入内容中的 `CRLF` 会自动转换为 LF 后入库（`native` 的仓库 normal form 在 macOS / Windows 上均为 LF），避免把 CRLF 写进仓库导致使用 `--store-pristine no`（SVN 1.15+）的打包机 `svn update` 出现 `E155017 Checksum mismatch`。
 - 目标文件设置了 `svn:eol-style=CRLF` / `CR`：按对应换行风格写入（与当前链接的 libsvn 行为完全一致）。
 - 同一事务内同时执行 `propset`/`propdel svn:eol-style` 时，以**本事务设置的属性值为准**（新建文件同时 `put` + `propset svn:eol-style=native` 也可正确转换）。
 - **没有 `svn:eol-style` 属性的文件不做任何转换**，保持原始字节。
