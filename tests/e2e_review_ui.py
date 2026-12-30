@@ -69,7 +69,7 @@ def test_offline_review_lifecycle():
         assert st.get("running") is False, st
         assert not os.path.exists(os.path.join(data_dir, "review_server.json"))
 
-        # MCP surface checks: 29 tools, no svn_review_server, no workbench param, instructions forbid HTTP review.
+        # MCP surface checks: 30 tools, no svn_review_server, no workbench param, instructions mention visualize + review_html_path.
         p = subprocess.run([EXE, "mcp", "--data-dir", data_dir, "--repo-root", root_url], input=(
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n" +
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"
@@ -78,9 +78,9 @@ def test_offline_review_lifecycle():
         tools_resp = [x for x in lines if x.get("id") == 2][0]
         tools = tools_resp["result"]["tools"]
         names = [t["name"] for t in tools]
-        assert len(tools) == 29, f"expected 29 tools, got {len(tools)}: {names}"
+        assert len(tools) == 30, f"expected 30 tools, got {len(tools)}: {names}"
         assert "svn_review_server" not in names, "svn_review_server must be removed"
-        expected_review_tools = ["svn_review_create", "svn_review_list", "svn_review_get", "svn_review_update", "svn_review_dry_run", "svn_review_open", "svn_review_commit", "svn_review_export"]
+        expected_review_tools = ["svn_review_create", "svn_review_list", "svn_review_get", "svn_review_update", "svn_review_dry_run", "svn_review_open", "svn_review_commit", "svn_review_export", "svn_review_visualize"]
         for n in expected_review_tools:
             assert n in names, f"missing MCP tool {n}"
         for t in tools:
@@ -88,8 +88,8 @@ def test_offline_review_lifecycle():
             assert "workbench" not in props, f"{t['name']} still exposes workbench param"
         init_msg = [x for x in lines if x.get("id") == 1][0]
         instructions = init_msg["result"].get("instructions", "")
-        assert "review_html_path" in instructions and "approve_first=true" in instructions, instructions
-        print("  MCP surface verified: 29 tools and review_html_path instructions OK")
+        assert "review_html_path" in instructions and "approve_first=true" in instructions and "codex_visualize_ref" in instructions, instructions
+        print("  MCP surface verified: 30 tools and review_html_path/visualize instructions OK")
 
         print("=== [2] review_create with open=true/default exports HTML and never starts a server ===")
         f_url = root_url + "/trunk/a.py"

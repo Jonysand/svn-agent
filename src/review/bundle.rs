@@ -426,7 +426,7 @@ pub fn export_review_bundle_html(store: &ReviewStore, review_id: &str, out_path:
     Ok(json!({
         "ok": true,
         "review_id": review_id,
-        "review_html_path": path.to_string_lossy(),
+        "review_html_path": long_path_string(&path),
         "schema": BUNDLE_SCHEMA,
         "readonly": readonly,
         "content_sha256": content_sha256,
@@ -962,6 +962,12 @@ pub fn get_review_from_file_tool(engine: &Arc<SvnEngine>, args: &Value) -> Resul
         .and_then(|v| v.as_str())
         .ok_or("缺少 review_file（HTML 审阅文件路径）")?;
     let b = load_bundle_from_file(file)?;
+    if let Some(exp) = args.get("expected_content_sha256").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = compute_content_sha256(&b.meta);
+        if !exp.eq_ignore_ascii_case(&actual) {
+            return Err(format!("审阅 HTML 内容指纹不匹配：期望 {}，实际为 {}", exp, actual));
+        }
+    }
     let with_diff = args.get("with_diff").and_then(|v| v.as_bool()).unwrap_or(true);
     let mut out = summary_for_agent_from_meta(&b.meta, &b.html_path);
     out["message_rule"] = crate::config::message_rule_json(&engine.config);
@@ -1007,6 +1013,12 @@ pub fn dry_run_review_from_file_tool(engine: &Arc<SvnEngine>, args: &Value) -> R
         .and_then(|v| v.as_str())
         .ok_or("缺少 review_file（HTML 审阅文件路径）")?;
     let b = load_bundle_from_file(file)?;
+    if let Some(exp) = args.get("expected_content_sha256").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = compute_content_sha256(&b.meta);
+        if !exp.eq_ignore_ascii_case(&actual) {
+            return Err(format!("审阅 HTML 内容指纹不匹配：期望 {}，实际为 {}。审阅文件可能在审阅后被重新生成，请确认最新 diff。", exp, actual));
+        }
+    }
     let store = ReviewStore::new(engine.clone());
     if b.meta.get("readonly").and_then(|v| v.as_bool()).unwrap_or(false)
         || crate::review::is_readonly_kind(b.meta.get("kind").and_then(|v| v.as_str()).unwrap_or(""))
@@ -1029,6 +1041,12 @@ pub fn commit_review_from_file_tool(engine: &Arc<SvnEngine>, args: &Value) -> Re
         .ok_or("缺少 review_file（HTML 审阅文件路径）")?;
     let b = load_bundle_from_file(file)?;
     let store = ReviewStore::new(engine.clone());
+    if let Some(exp) = args.get("expected_content_sha256").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = compute_content_sha256(&b.meta);
+        if !exp.eq_ignore_ascii_case(&actual) {
+            return Err(format!("审阅 HTML 内容指纹不匹配：期望 {}，实际为 {}。审阅文件可能在审阅后被重新生成，已拒绝提交，请审阅最新 diff。", exp, actual));
+        }
+    }
     let mut eff_meta = apply_overrides_to_meta(&b.meta, args);
     if let Some(bov) = args.get("binary_file_overrides") {
         eff_meta["binary_file_overrides"] = bov.clone();
@@ -1117,6 +1135,7 @@ pub fn export_review_bundle_tool(engine: &Arc<SvnEngine>, args: &Value) -> Resul
         let out = args.get("out").and_then(|v| v.as_str()).map(PathBuf::from);
         let mut res = export_review_bundle_html(&store, &local_id, out.as_deref())?;
         res["readonly"] = json!(readonly);
+        crate::review::attach_viz_for_exported_bundle(&mut res, args);
         return Ok(res);
     }
     let id = args
@@ -1125,7 +1144,9 @@ pub fn export_review_bundle_tool(engine: &Arc<SvnEngine>, args: &Value) -> Resul
         .and_then(|v| v.as_str())
         .ok_or("review_export 需要 review_id 或 review_file")?;
     let out = args.get("out").or_else(|| args.get("out_path")).and_then(|v| v.as_str()).map(PathBuf::from);
-    export_review_bundle_html(&store, id, out.as_deref())
+    let mut res = export_review_bundle_html(&store, id, out.as_deref())?;
+    crate::review::attach_viz_for_exported_bundle(&mut res, args);
+    Ok(res)
 }
 
 

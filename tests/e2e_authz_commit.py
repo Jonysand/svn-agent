@@ -357,6 +357,19 @@ def main():
         assert env.admin_cat(root + "/wc_dir/dump.config") == "keep = 1\n", "unrelated dump.config must never be committed"
         print("   OK: wc_local include_files excluded unrelated file and committed exact target.")
 
+        print("[8] Percent-encoded URL (%7E tilde) ancestry comparison in authz planner...")
+        env.admin_commit(env.file_url, [{"action": "mkdir", "path": "branches/b3~x"}, {"action": "put", "path": "branches/b3~x/f.py", "content": "v = 1\n"}], "seed b3~x")
+        env.set_authz(env.default_authz() + "[/branches/b3~x]\ntester = rw\n")
+        enc_base = env.root_url + "/branches/b3%7Ex"
+        enc_file = enc_base + "/f.py"
+        _, enc_rev = env.call("review_create", {
+            "kind": "ops", "base_url": enc_base, "title": "encoded url review", "message": "encoded path commit",
+            "ops": [{"action": "put", "path": enc_file, "content": "v = 2\n"}], "open": False,
+        })
+        _, enc_res = env.call("review_commit", {"review_file": enc_rev["review_html_path"], "approve_first": True})
+        assert enc_res.get("committed") is True, enc_res
+        assert env.admin_cat(env.root_url + "/branches/b3~x/f.py") == "v = 2\n"
+        print("   OK: percent-encoded URL (%7E) correctly resolved readable commit root and committed.")
         print("\nALL AUTHZ COMMIT E2E TESTS PASSED!")
     finally:
         env.stop()

@@ -159,7 +159,7 @@ args = ["mcp"]
   }
   ```
 
-重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 29 个工具。
+重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 30 个工具。
 
 ---
 
@@ -251,8 +251,15 @@ args = ["mcp"]
 
 ## 6. 提交前代码审阅（Review Sheet）
 
-### 6.1 是什么（产出跨会话可用的单文件 HTML 审阅包）
+### 6.1 是什么（产出跨会话可用的单文件 HTML 审阅包 + Codex 内嵌 Visualize 审阅）
 改完代码后先生成一份审阅单，工具会**自动导出一份完全自包含的单文件 HTML 审阅包（`review_html_path`）**。把它作为本地文件链接发给用户，双击或用浏览器打开（`file://`）即可审阅 diff；用户确认后把 HTML 路径告诉任意会话的 Agent 即可提交。
+
+#### 在 Codex 中：直接内嵌渲染 diff（调用 Codex `visualize`）
+在 Codex（CLI / 桌面 App）会话里调用 MCP 审阅工具（或带 Codex 环境变量运行 CLI）时，工具除了返回完整的 `review_html_path`，还会自动返回 `codex_visualize_ref`：
+- **对话内直接看 diff，不用切窗口**：`codex_visualize_ref` 是标准的 Codex Visualize 引用（指向当前线程专属目录下的小于 1MB 的 HTML fragment），Agent 在最终回复中原样输出它，Codex 就会直接在对话流里渲染可交互 diff 卡片（支持并排/行内切换、字符级高亮、超宽行横向滚动、字号调节、上一处/下一处变更块跳转、文件切换、深浅色主题自适应），且**默认不再弹外部浏览器窗口**。
+- **一键发回提交确认**：卡片底部「**确认提交给 Agent**」会把带 `expected_content_sha256` 的提交指令发回当前会话（只有用户点击才会触发）；也可以点「复制提交指令」粘贴到任意会话提交。提交时 `review_file` 渠道也会强校验 `expected_content_sha256`，确保提交的正是用户审阅过的版本。
+- **已有 HTML 随时内嵌展示**：对已有的审阅 HTML 调 `svn_review_visualize`（传 `review_file` 或 `review_id`），或 CLI `svn-agent review visualize --file <HTML路径>`，即可生成 `codex_visualize_ref` 在 Codex 内嵌展示。
+- **不在 Codex 里（如 DeepSeek Harness、普通终端）**：自动回退为纯本地 `review_html_path`（`file://` 链接）交付，行为完全不变。
 
 `.html` 审阅包把**全部 diff、原始文件精确字节（base64）、`base_url`/`dst_url`、每个文件的乐观锁 `base_rev`、提交说明、SHA-256 完整性哈希**全部打包进一个 HTML 文件里。审阅展示、预演、提交全在客户端本地进程内直接完成，**无需任何常驻 HTTP 服务或后台守护进程**。
 
@@ -333,6 +340,7 @@ svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve
 | `svn_review_open` | 以 `file://` 在浏览器打开审阅 HTML（`review_file` 或 `review_id`）；不带参数时返回待审审阅列表 |
 | `svn_review_commit` | 提交已审阅内容：支持 `review_id` **或 `review_file`（HTML 审阅包路径）**；支持 `message`/`included_files` 覆盖、防重复提交回执、`force_recommit` |
 | `svn_review_export` | 从 `review_id` 或 `review_file` 导出 / 重新导出一份自包含 `.html` 审阅包到指定 `out` 路径 |
+| `svn_review_visualize` | 为 `review_file` 或 `review_id` 生成 Codex Visualize 内嵌 diff 片段，返回 `codex_visualize_ref`（在最终回复原样单独一行输出即可内嵌展示） |
 
 ---
 

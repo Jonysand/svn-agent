@@ -4,6 +4,7 @@ pub mod commit;
 pub mod diff;
 pub mod server;
 pub mod store;
+pub mod viz;
 
 use crate::engine::SvnEngine;
 use crate::review::store::ReviewStore;
@@ -142,7 +143,8 @@ pub fn post_process_review_created(store: &ReviewStore, res: Value, args: &Value
             obj.insert("readonly".into(), json!(is_ro));
         }
     }
-    let want_open = open_flag(args, true);
+    let codex_tid = codex_thread_for_presentation(args);
+    let want_open = open_flag(args, codex_tid.is_none());
     let review_json_path = store.reviews_dir().join(&id).join("review.json");
     // Always export a self-contained single-file HTML bundle so reviews are durable across sessions / Codex restarts.
     let html_out = args.get("html_out").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
@@ -159,26 +161,110 @@ pub fn post_process_review_created(store: &ReviewStore, res: Value, args: &Value
         obj.insert("review_url".into(), json!(file_url));
         obj.insert("file_url".into(), json!(file_url));
         obj.insert("commit_sha256".into(), html_info.get("commit_sha256").cloned().unwrap_or(Value::Null));
+        obj.insert("content_sha256".into(), html_info.get("content_sha256").cloned().unwrap_or(Value::Null));
         obj.insert("self_contained_html".into(), json!(true));
     }
     out["server_running"] = json!(false);
     out["browser_opened"] = json!(false);
-    if is_ro {
-        out["next_step"] = json!(format!(
-            "这是只读差异对比审阅单，不会提交到 SVN。请把 review_html_path（{}）作为本地文件链接发给用户审阅 diff（file:// 直接打开，无需后台服务）。",
-            hp
-        ));
+    if let Some(tid) = codex_tid {
+        viz::attach_codex_visualize(&mut out, &tid, std::path::Path::new(&hp));
+        let cs = out.get("content_sha256").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if out.get("codex_visualize_ref").is_some() {
+            if is_ro {
+                out["next_step"] = json!(format!(
+                    "已生成 Codex Visualize 内嵌对比预览。请在【本轮最终回复 final】中【单独占一行、该行前后不能有任何其他文字】原样输出 codex_visualize_ref 字段的完整字符串（必须含开头 U+E200 与结尾 U+E201 私有区字符；不要放进代码块、不要在 commentary 中输出、不要改写路径），Codex 会直接渲染内嵌 diff。完整审阅文件仍保留在 review_html_path（{}）。这是只读差异对比，不会提交 SVN。",
+                    hp
+                ));
+            } else {
+                out["next_step"] = json!(format!(
+                    "已生成 Codex Visualize 内嵌 diff 预览。请在【本轮最终回复 final】中【单独占一行、该行前后不能有任何其他文字】原样输出 codex_visualize_ref 字段的完整字符串（必须含开头 U+E200 与结尾 U+E201 私有区字符；不要放进代码块、不要在 commentary 中输出、不要改写路径），让用户在对话内直接审阅 diff。用户确认提交后，调用 svn_review_commit(review_file=\"{}\", expected_content_sha256=\"{}\", approve_first=true)（用户也可在卡片上点击「确认提交给 Agent」）。完整 HTML 路径为 review_html_path。",
+                    hp, cs
+                ));
+            }
+        }
     } else {
-        out["next_step"] = json!(format!(
-            "已生成精简 diff 审阅 HTML：{} 。请把 review_html_path（或 file:// 链接）发给用户审阅 diff；用户审阅后在对话中要求提交时，调用 svn_review_commit(review_file=\"{}\", approve_first=true)。",
-            hp, hp
-        ));
+        if is_ro {
+            out["next_step"] = json!(format!(
+                "这是只读差异对比审阅单，不会提交到 SVN。请把 review_html_path（{}）作为本地文件链接发给用户审阅 diff（file:// 直接打开，无需后台服务）。",
+                hp
+            ));
+        } else {
+            out["next_step"] = json!(format!(
+                "已生成精简 diff 审阅 HTML：{} 。请把 review_html_path（或 file:// 链接）发给用户审阅 diff；用户审阅后在对话中要求提交时，调用 svn_review_commit(review_file=\"{}\", approve_first=true)。",
+                hp, hp
+            ));
+        }
     }
     if !want_open {
         return Ok(out);
     }
     out["browser_opened"] = json!(server::open_file_in_browser(std::path::Path::new(&hp)));
     Ok(out)
+}
+
+/// Decide whether this call is happening inside Codex and resolve a thread id for inline visualize delivery.
+/// An explicit `open: true` or `presentation: "html"` request opts back into browser/file-link presentation.
+pub fn codex_thread_for_presentation(args: &Value) -> Option<String> {
+    let pres = args.get("presentation").and_then(|v| v.as_str());
+    if pres == Some("html") || pres == Some("file") || pres == Some("browser") {
+        return None;
+    }
+    if !viz::is_codex_environment(args) {
+        return None;
+    }
+    viz::resolve_thread_id(args)
+}
+
+pub fn review_visualize_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
+    let tid = viz::resolve_thread_id(args)
+        .ok_or("未能确定 Codex thread_id：请在 Codex 会话中调用，或显式传 codex_thread_id 参数")?;
+    let store = ReviewStore::new(engine.clone());
+    let mut out = json!({});
+    let hp = if let Some(fp) = args.get("review_file").or_else(|| args.get("file")).and_then(|v| v.as_str()) {
+        let p = local_path_from_input(fp);
+        if !p.is_file() {
+            return Err(format!("HTML 审阅文件不存在: {}", p.display()));
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        let clean = canon.to_string_lossy().strip_prefix(r"\\?\").map(|s| s.to_string()).unwrap_or_else(|| canon.to_string_lossy().to_string());
+        clean
+    } else if let Some(id) = args.get("review_id").or_else(|| args.get("id")).and_then(|v| v.as_str()) {
+        let hi = bundle::export_review_bundle_html(&store, id, None)?;
+        hi.get("review_html_path").and_then(|v| v.as_str()).unwrap_or("").to_string()
+    } else {
+        return Err("review_visualize 需要 review_file（HTML 路径）或 review_id".into());
+    };
+
+    let hp_path = std::path::Path::new(&hp);
+    out["review_html_path"] = json!(hp);
+    out["review_url"] = json!(path_to_file_url(hp_path));
+    let viz_res = viz::export_review_visualize_for_html(hp_path, &tid)?;
+    for (k, v) in viz_res.as_object().cloned().unwrap_or_default() {
+        if k != "ok" {
+            out[k] = v;
+        }
+    }
+    out["browser_opened"] = json!(false);
+    out["server_running"] = json!(false);
+    out["next_step"] = json!(format!(
+        "请在【本轮最终回复 final】中【单独占一行、该行前后不能有任何其他文字】原样输出 codex_visualize_ref 字段的完整字符串（含 U+E200 / U+E202 / U+E201 私有区定界符，不要放进代码块、不要改写路径）。Codex 会把它渲染成内嵌可交互 diff。审阅文件位于 {}",
+        hp
+    ));
+    Ok(out)
+}
+
+pub fn attach_viz_for_exported_bundle(out: &mut Value, args: &Value) {
+    if codex_thread_for_presentation(args).is_none() {
+        return;
+    }
+    if let (Some(tid), Some(hp)) = (
+        viz::resolve_thread_id(args),
+        out.get("review_html_path").and_then(|v| v.as_str()).map(std::path::PathBuf::from),
+    ) {
+        if hp.is_file() {
+            viz::attach_codex_visualize(out, &tid, &hp);
+        }
+    }
 }
 
 pub fn create_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {
@@ -401,6 +487,7 @@ pub fn update_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
             if let Some(content) = v.as_str() {
                 if let Some(f) = files.iter().find(|f| {
                     f.get("path").and_then(|v| v.as_str()) == Some(k.as_str())
+                        || f.get("url").and_then(|v| v.as_str()) == Some(k.as_str())
                         || f.get("id").and_then(|v| v.as_str()) == Some(k.as_str())
                 }) {
                     if let Some(fid) = f.get("id").and_then(|v| v.as_str()) {
@@ -454,6 +541,7 @@ pub fn update_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
             let fresh = create_review_tool(engine, &build_args)?;
             let mut res = store.rebuild_in_place(id, fresh)?;
             sync_exported_bundle_fields(&store, id, &mut res);
+            attach_codex_visualize_to_updated_review(&store, id, &mut res, args);
             return Ok(res);
         }
     }
@@ -471,7 +559,44 @@ pub fn update_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
         out["message"] = m.get("message").cloned().unwrap_or(json!(""));
         out["state"] = m.get("state").cloned().unwrap_or(json!("pending"));
     }
+    attach_codex_visualize_to_updated_review(&store, id, &mut out, args);
     Ok(out)
+}
+
+fn attach_codex_visualize_to_updated_review(store: &ReviewStore, id: &str, out: &mut Value, args: &Value) {
+    if codex_thread_for_presentation(args).is_none() {
+        return;
+    }
+    let tid = match viz::resolve_thread_id(args) {
+        Some(t) => t,
+        None => return,
+    };
+    let hp = out.get("review_html_path").and_then(|v| v.as_str()).map(std::path::PathBuf::from).or_else(|| {
+        store.get_meta(id).ok().and_then(|m| m.get("bundle_file_path").and_then(|v| v.as_str()).map(std::path::PathBuf::from))
+    });
+    if let Some(hp) = hp {
+        if hp.is_file() {
+            viz::attach_codex_visualize(out, &tid, &hp);
+            let cs = out.get("commit_sha256").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let _ = cs;
+            if out.get("codex_visualize_ref").is_some() {
+                let html_p = hp.to_string_lossy();
+                let meta_sha = store.get_meta(id).ok().map(|m| bundle::content_sha256_for_store_meta(store, &m)).unwrap_or_default();
+                let ro = store.get_meta(id).ok().and_then(|m| m.get("readonly").and_then(|v| v.as_bool())).unwrap_or(false);
+                out["next_step"] = json!(if ro {
+                    format!(
+                        "审阅已更新并生成新的 Codex Visualize 片段。请在本轮最终回复 final 中【单独占一行、该行前后无其他文字】原样输出 codex_visualize_ref（含 U+E200/U+E201 字符，勿放代码块、勿改写路径），让用户查看最新差异。文件：{}",
+                        html_p
+                    )
+                } else {
+                    format!(
+                        "审阅已更新并生成新的 Codex Visualize 片段。请在本轮最终回复 final 中【单独占一行、该行前后无其他文字】原样输出 codex_visualize_ref（含 U+E200/U+E201 字符，勿放代码块、勿改写路径），让用户审阅更新后的 diff。用户确认后调用 svn_review_commit(review_file=\"{}\", expected_content_sha256=\"{}\", approve_first=true)。",
+                        html_p, meta_sha
+                    )
+                });
+            }
+        }
+    }
 }
 
 fn sync_exported_bundle_fields(store: &ReviewStore, id: &str, out: &mut Value) {
@@ -601,6 +726,7 @@ pub fn resolved_overrides_edits(store: &ReviewStore, id: &str, args: &Value) -> 
         if let Some(content) = v.as_str() {
             if let Some(f) = files.iter().find(|f| {
                 f.get("path").and_then(|x| x.as_str()) == Some(k.as_str())
+                    || f.get("url").and_then(|x| x.as_str()) == Some(k.as_str())
                     || f.get("id").and_then(|x| x.as_str()) == Some(k.as_str())
             }) {
                 if let Some(fid) = f.get("id").and_then(|x| x.as_str()) {
@@ -644,13 +770,21 @@ pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, 
         let clean_str = canon.to_string_lossy().strip_prefix(r"\\?\").map(|s| s.to_string()).unwrap_or_else(|| canon.to_string_lossy().to_string());
         let abs = std::path::PathBuf::from(&clean_str);
         let file_url = path_to_file_url(&abs);
-        let opened = if open_browser { server::open_file_in_browser(&abs) } else { false };
-        return Ok(json!({
+        let want_codex_viz = codex_thread_for_presentation(args).is_some();
+        let opened = if open_browser && !want_codex_viz { server::open_file_in_browser(&abs) } else { false };
+        let mut out = json!({
             "review_file": abs.to_string_lossy(),
             "file_url": file_url,
             "browser_opened": opened,
             "self_contained_html": true,
-        }));
+        });
+        if want_codex_viz {
+            if let Some(tid) = viz::resolve_thread_id(args) {
+                viz::attach_codex_visualize(&mut out, &tid, &abs);
+                out["next_step"] = json!("请在本轮最终回复 final 中【单独占一行、该行前后无其他文字】原样输出 codex_visualize_ref（含 U+E200/U+E201 字符，勿放代码块、勿改写路径），以在 Codex 对话内展示审阅 diff。");
+            }
+        }
+        return Ok(out);
     }
     if let Some(id) = args.get("review_id").or_else(|| args.get("id")).and_then(|v| v.as_str()) {
         let mut out = open_review_view(&store, id, open_browser)?;
@@ -658,6 +792,17 @@ pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, 
         if let Some(m) = meta {
             out["state"] = m.get("state").cloned().unwrap_or(json!("pending"));
             out["title"] = m.get("title").cloned().unwrap_or(Value::Null);
+        }
+        if codex_thread_for_presentation(args).is_some() {
+            if let Some(tid) = viz::resolve_thread_id(args) {
+                if let Some(hp) = out.get("review_html_path").and_then(|v| v.as_str()).map(std::path::PathBuf::from) {
+                    if hp.is_file() {
+                        viz::attach_codex_visualize(&mut out, &tid, &hp);
+                        out["browser_opened"] = json!(false);
+                        out["next_step"] = json!("请在本轮最终回复 final 中【单独占一行、该行前后无其他文字】原样输出 codex_visualize_ref（含 U+E200/U+E201 字符，勿放代码块、勿改写路径），以在 Codex 对话内展示审阅 diff。");
+                    }
+                }
+            }
         }
         return Ok(out);
     }

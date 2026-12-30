@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 extern "C" {
     fn shim_init();
+    fn shim_canonicalize_uri(uri: *const c_char) -> *mut c_char;
     fn shim_context_create(
         config_dir: *const c_char,
         username: *const c_char,
@@ -196,6 +197,19 @@ pub unsafe fn take_str(p: *mut c_char) -> String {
     let s = CStr::from_ptr(p).to_string_lossy().into_owned();
     shim_free(p as *mut c_void);
     s
+}
+
+pub fn canonicalize_uri(u: &str) -> String {
+    if !u.contains("://") {
+        return u.to_string();
+    }
+    if let Ok(cu) = CString::new(u) {
+        let p = unsafe { shim_canonicalize_uri(cu.as_ptr()) };
+        if !p.is_null() {
+            return unsafe { take_str(p) };
+        }
+    }
+    u.to_string()
 }
 
 pub unsafe fn take_bytes(p: *mut c_char, len: usize) -> Vec<u8> {
@@ -606,6 +620,8 @@ pub fn normalize_eol_to_repo_form(data: &[u8], eol_style_value: &str, repair: bo
 }
 
 pub fn diff_urls(ctx: &SvnContext, url1: &str, rev1: i64, url2: &str, rev2: i64, depth: i32, git_format: bool, ignore_props: bool, ignore_ancestry: Option<bool>) -> Result<String, String> {
+    let url1 = canonicalize_uri(url1);
+    let url2 = canonicalize_uri(url2);
     let c1 = CString::new(url1).map_err(|e| e.to_string())?;
     let c2 = CString::new(url2).map_err(|e| e.to_string())?;
     let ia = match ignore_ancestry {
@@ -633,6 +649,8 @@ pub fn diff_summarize(
     ignore_ancestry: bool,
     timeout_ms: i32,
 ) -> Result<serde_json::Value, String> {
+    let url1 = canonicalize_uri(url1);
+    let url2 = canonicalize_uri(url2);
     let c1 = CString::new(url1).map_err(|e| e.to_string())?;
     let c2 = CString::new(url2).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
@@ -647,6 +665,7 @@ pub fn diff_summarize(
 }
 
 pub fn diff_change(ctx: &SvnContext, url: &str, rev: i64, depth: i32, git_format: bool) -> Result<String, String> {
+    let url = canonicalize_uri(url);
     let cu = CString::new(url).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
     let p = unsafe { shim_diff_change(ctx.ptr, cu.as_ptr(), rev, depth, git_format as c_int, &mut err) };

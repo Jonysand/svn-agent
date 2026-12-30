@@ -19,6 +19,15 @@ pub fn trim_url(u: &str) -> String {
     u.trim().trim_end_matches('/').to_string()
 }
 
+/// Normalize a URL for path-ancestry comparisons: libsvn's `svn_uri_canonicalize` decodes
+/// unreserved percent-escapes (e.g. `%7E` -> `~`) in `repos_root`, while caller URLs may keep
+/// them encoded. Decoding percent escapes on BOTH sides keeps `within_repo` / `covers_all` exact.
+pub fn url_for_compare(u: &str) -> String {
+    let t = trim_url(u);
+    let canon = crate::ffi::canonicalize_uri(&t);
+    percent_encoding::percent_decode_str(&canon).decode_utf8_lossy().replace('\\', "/")
+}
+
 pub fn url_parent(u: &str) -> String {
     let t = trim_url(u);
     match t.rfind('/') {
@@ -129,26 +138,28 @@ pub struct AuthzProbe<'a> {
 impl<'a> AuthzProbe<'a> {
     pub fn new(engine: &'a SvnEngine, sample_urls: &[String]) -> Self {
         let sample = sample_urls.first().map(|s| s.as_str()).unwrap_or("");
-        let rr = if !sample.is_empty() {
+        let rr_raw = if !sample.is_empty() {
             engine.resolve_repos_root_for(sample)
         } else {
             trim_url(&engine.repo_root)
         };
+        let rr = url_for_compare(&rr_raw);
         Self { engine, repo_root: trim_url(&rr), cache: Mutex::new(HashMap::new()) }
     }
 
     pub fn within_repo(&self, url: &str) -> bool {
-        let u = trim_url(url);
+        let u = url_for_compare(url);
         if u.is_empty() || self.repo_root.is_empty() { return false; }
         u == self.repo_root || u.starts_with(&(self.repo_root.clone() + "/"))
     }
 
     pub fn dir_access(&self, url: &str) -> Result<DirAccess, String> {
         let u = trim_url(url);
+        let cmp_key = url_for_compare(&u);
         if !self.within_repo(&u) {
             return Ok(DirAccess::ForbiddenOrNonDir);
         }
-        if let Some(v) = self.cache.lock().unwrap().get(&u).cloned() {
+        if let Some(v) = self.cache.lock().unwrap().get(&cmp_key).cloned() {
             return v;
         }
         let res = self.engine.with_session_anchored(&u, |s| s.stat("", -1));
@@ -164,7 +175,7 @@ impl<'a> AuthzProbe<'a> {
             Err(e) if e.contains("E160013") || e.contains("E200009") || e.to_ascii_lowercase().contains("not found") => Ok(DirAccess::NotFound),
             Err(e) => Err(e),
         };
-        self.cache.lock().unwrap().insert(u, normalized.clone());
+        self.cache.lock().unwrap().insert(cmp_key, normalized.clone());
         normalized
     }
 
@@ -180,35 +191,45 @@ pub struct PlannedGroup {
 }
 
 fn covers_all(base: &str, urls: &[String]) -> bool {
-    let b = trim_url(base);
+    let b = url_for_compare(base);
     urls.iter().all(|u| {
-        let t = trim_url(u);
+        let t = url_for_compare(u);
         t == b || t.starts_with(&(b.clone() + "/"))
     })
 }
 
 fn repo_ancestors_up_to_root(u: &str, repo_root: &str) -> Vec<String> {
-    let rr = trim_url(repo_root);
-    url_ancestors_inclusive(u).into_iter().take_while(|anc| anc == &rr || anc.len() > rr.len()).filter(|anc| anc == &rr || anc.starts_with(&(rr.clone() + "/"))).collect()
+    let rr = url_for_compare(repo_root);
+    url_ancestors_inclusive(u)
+        .into_iter()
+        .filter(|anc| {
+            let a = url_for_compare(anc);
+            (a == rr || a.starts_with(&(rr.clone() + "/"))) && (a == rr || a.len() > rr.len())
+        })
+        .collect()
 }
 
 fn check_intermediate_chain_readable(probe: &AuthzProbe, root: &str, target_urls: &[String]) -> Result<bool, String> {
-    let r = trim_url(root);
-    let mut dirs_to_check: HashSet<String> = HashSet::new();
+    let r = url_for_compare(root);
+    let mut dirs_to_check: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for u in target_urls {
         let parent_dir = url_parent(u);
         for anc in repo_ancestors_up_to_root(&parent_dir, &probe.repo_root) {
-            if anc == r || anc.len() <= r.len() {
+            let ac = url_for_compare(&anc);
+            if ac == r || ac.len() <= r.len() {
                 break;
             }
-            dirs_to_check.insert(anc);
+            if seen.insert(ac) {
+                dirs_to_check.push(anc);
+            }
         }
     }
     if dirs_to_check.is_empty() {
         return Ok(true);
     }
-    let mut list: Vec<String> = dirs_to_check.into_iter().collect();
-    list.sort();
+    let mut list: Vec<String> = dirs_to_check;
+    list.sort_by_key(|a| url_for_compare(a));
     for chunk in list.chunks(12) {
         let mut results = Vec::new();
         std::thread::scope(|sc| {

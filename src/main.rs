@@ -416,6 +416,16 @@ enum ReviewAction {
         #[arg(long)]
         out: Option<String>,
     },
+    /// Export a Codex Visualize inline fragment and print its visualize reference token
+    Visualize {
+        id: Option<String>,
+        /// Path to a self-contained .html review bundle
+        #[arg(long = "file")]
+        file: Option<String>,
+        /// Codex thread id (defaults to CODEX_THREAD_ID / CODEX_SESSION_ID)
+        #[arg(long = "thread-id")]
+        thread_id: Option<String>,
+    },
     /// Commit a reviewed HTML bundle or review ID
     Commit {
         id: Option<String>,
@@ -574,16 +584,24 @@ fn run(cli: &Cli, data_dir: &PathBuf) -> Result<Value, String> {
 }
 
 fn dispatch_via_best_route(cli: &Cli, data_dir: &PathBuf, tool_name: &str, args: &Value) -> Result<Value, String> {
+    let mut args = args.clone();
+    if review::viz::is_codex_environment(&args) {
+        if let Some(tid) = review::viz::resolve_thread_id(&args) {
+            if let Some(obj) = args.as_object_mut() {
+                obj.entry("_codex_thread_id".to_string()).or_insert(json!(tid));
+            }
+        }
+    }
     if cli.daemon {
         let timeout = match tool_name {
-            "grep" | "merge" | "commit" | "cat_many" | "compare" | "find_paths" | "review_create" => Duration::from_secs(300),
+            "grep" | "merge" | "commit" | "cat_many" | "compare" | "find_paths" | "review_create" | "review_visualize" => Duration::from_secs(300),
             _ => Duration::from_secs(60),
         };
-        match daemon::try_daemon_tool(data_dir, tool_name, args, timeout) {
+        match daemon::try_daemon_tool(data_dir, tool_name, &args, timeout) {
             Ok(v) => return Ok(v),
             Err(_) => {
                 let _ = daemon::ensure_daemon_running(cli.repo_root.as_deref(), data_dir);
-                if let Ok(v) = daemon::try_daemon_tool(data_dir, tool_name, args, timeout) {
+                if let Ok(v) = daemon::try_daemon_tool(data_dir, tool_name, &args, timeout) {
                     return Ok(v);
                 }
                 // fall through to in-process execution
@@ -594,7 +612,7 @@ fn dispatch_via_best_route(cli: &Cli, data_dir: &PathBuf, tool_name: &str, args:
     if tool_name == "local_wcs" || tool_name == "scan_local_wcs" {
         engine.scan_local_wcs(&[]);
     }
-    tools::call_tool(&engine, tool_name, args)
+    tools::call_tool(&engine, tool_name, &args)
 }
 
 fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str, Value), String> {
@@ -809,6 +827,13 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
                 Ok(("review_open", v))
+            }
+            ReviewAction::Visualize { id, file, thread_id } => {
+                let mut v = json!({});
+                if let Some(i) = id { v["review_id"] = json!(i); }
+                if let Some(f) = file { v["review_file"] = json!(f); }
+                if let Some(t) = thread_id { v["codex_thread_id"] = json!(t); }
+                Ok(("review_visualize", v))
             }
             ReviewAction::DryRun { id, file, message, expect_sha256, files } => {
                 let mut v = json!({"message": message});

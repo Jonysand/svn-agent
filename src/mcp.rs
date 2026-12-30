@@ -46,6 +46,9 @@ pub fn run_mcp(repo_root: Option<String>, data_dir: Option<PathBuf>, use_daemon:
 
         let resp = match method {
             "initialize" => {
+                if let Some(ci) = req.get("params").and_then(|p| p.get("clientInfo")).and_then(|c| c.get("name")).and_then(|n| n.as_str()) {
+                    crate::review::viz::record_mcp_client_info(ci);
+                }
                 let client_ver = req
                     .get("params")
                     .and_then(|p| p.get("protocolVersion"))
@@ -63,7 +66,7 @@ pub fn run_mcp(repo_root: Option<String>, data_dir: Option<PathBuf>, use_daemon:
                             "name": "svn-agent",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "SVN review workflow (applies in EVERY working directory): Never commit to remote SVN without explicit user confirmation. Before commit/merge/edit with review=true or svn_review_create, svn-agent exports a self-contained simplified-diff .html file and returns review_html_path (also review_url as a file:// URL). Give review_html_path to the user as a clickable local file link for review — it opens directly via file:// with pure diff, no background server needed, and works across sessions/Codex restarts. Only after the user reviews it and explicitly asks to commit in chat, call svn_review_commit(review_file=review_html_path, approve_first=true, message=..., included_files=...). For branch diff comparison use svn_compare with review=true (read-only)."
+                        "instructions": "SVN review workflow (applies in EVERY working directory): Never commit to remote SVN without explicit user confirmation. Before commit/merge/edit with review=true or svn_review_create, svn-agent exports a self-contained simplified-diff .html file and returns review_html_path. In Codex environments it ALSO returns codex_visualize_ref (a ready-made Codex Visualize reference token for an inline interactive diff preview): when codex_visualize_ref is present, you MUST emit its exact value verbatim ALONE on its own line (NO other text on that line, NOT in a code block, NOT in commentary) in your FINAL response of that turn so Codex renders the inline diff preview directly in the conversation; still keep review_html_path available as the full review HTML and commit target. Only after the user reviews the diff and explicitly confirms in chat, call svn_review_commit(review_file=review_html_path, expected_content_sha256=<reviewed content_sha256>, approve_first=true, message=..., included_files=...). To present an existing review_html_path via Codex visualize later, call svn_review_visualize(review_file=...). Outside Codex (no codex_visualize_ref), give review_html_path to the user as a clickable local file link for review. For branch diff comparison use svn_compare with review=true (read-only)."
                     }
                 })
             }
@@ -74,8 +77,17 @@ pub fn run_mcp(repo_root: Option<String>, data_dir: Option<PathBuf>, use_daemon:
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let inner = dispatch_tool_name(name, &args);
+                // Forward per-call Codex thread metadata (injected by Codex into params._meta) so the
+                // visualize directory belongs to the calling thread even when MCP processes are pooled.
+                if let Some(meta) = params.get("_meta") {
+                    if let Some(tid) = crate::review::viz::thread_id_from_meta(meta) {
+                        if let Some(obj) = args.as_object_mut() {
+                            obj.entry("_codex_thread_id".to_string()).or_insert(json!(tid));
+                        }
+                    }
+                }
 
                 let result_val: Result<Value, String> = if use_daemon {
                     let dd = data_dir.clone().unwrap_or_else(crate::cache::default_data_dir);

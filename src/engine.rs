@@ -142,7 +142,7 @@ impl SvnEngine {
     pub fn normalize_url(&self, input: &str) -> String {
         let s = input.trim();
         if s.contains("://") {
-            return s.trim_end_matches('/').to_string();
+            return crate::ffi::canonicalize_uri(s).trim_end_matches('/').to_string();
         }
         if !self.repo_root.is_empty() {
             if s.starts_with("^/") {

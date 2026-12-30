@@ -52,6 +52,21 @@ char *sh_dup_buf(const char *data, size_t len, size_t *out_len) {
     return p;
 }
 
+SHIM_EXPORT char *shim_canonicalize_uri(const char *uri) {
+    if (!uri || !*uri) return nullptr;
+    apr_pool_t *pool = svn_pool_create(NULL);
+    const char *cu = NULL;
+    svn_error_t *err = svn_uri_canonicalize_safe(&cu, NULL, uri, pool, pool);
+    if (err) {
+        svn_error_clear(err);
+        const char *plain = svn_uri_canonicalize(uri, pool);
+        cu = (plain && svn_uri_is_canonical(plain, pool)) ? plain : uri;
+    }
+    char *out = sh_dup_cstr(cu);
+    svn_pool_destroy(pool);
+    return out;
+}
+
 void sh_make_opt_rev(svn_opt_revision_t *r, svn_revnum_t revnum, bool head_if_invalid) {
     memset(r, 0, sizeof(*r));
     if (revnum >= 0) {

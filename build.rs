@@ -458,6 +458,21 @@ fn emit_common_build_metadata() {
             }
         }
     }
+    if let Ok(js) = std::fs::read_to_string("src/review/viz_ui.js") {
+        if let Ok(tmp) = std::env::var("OUT_DIR") {
+            let p = PathBuf::from(tmp).join("viz_ui_check.js");
+            if std::fs::write(&p, js).is_ok() {
+                if let Ok(out) = std::process::Command::new("node").arg("--check").arg(&p).output() {
+                    if !out.status.success() {
+                        panic!(
+                            "Embedded Codex visualize JS syntax error:\n{}",
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn collect_files_rec(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -567,6 +567,7 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
         "review_open" => crate::review::open_review_tool(engine, args),
         "review_commit" => crate::review::commit_review_tool(engine, args),
         "review_export" => crate::review::bundle::export_review_bundle_tool(engine, args),
+        "review_visualize" => crate::review::review_visualize_tool(engine, args),
         _ => Err(format!("unknown tool '{}'", name)),
     }
 }
@@ -899,7 +900,7 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_review_create",
-            "description": "Create a persistent pre-commit review artifact BEFORE committing to SVN. Returns review_html_path: a self-contained single-file simplified-diff HTML bundle. Present review_html_path to the user; after user confirms in chat, commit via svn_review_commit(review_file=review_html_path, approve_first=true) (or review_id + expected_content_sha256). IMPORTANT for multi-branch / multi-directory changes (e.g. branch A + branch B): prefer ONE kind='ops' review containing all desired changes (ops[].path may be full SVN URLs or paths relative to base_url like '/trunk/...', '/branches/...') — commit engine automatically opens authorized subtree transaction roots and splits into separate per-branch revisions ONLY when common parent dirs are authz-restricted, NEVER failing on unreadable '/branches' or '/'. No manual splitting into multiple wc_local reviews needed. For kind='wc_local', pass include_files to restrict which local modified files are included (avoids unrelated dirty files).",
+            "description": "Create a persistent pre-commit review artifact BEFORE committing to SVN. Always returns review_html_path (self-contained simplified-diff HTML bundle); in Codex it also returns codex_visualize_ref for an inline Codex Visualize diff preview — emit that exact string verbatim on its own line in your FINAL response (not in a code block, not in commentary) to render the diff inline in chat. After user confirms in chat, commit via svn_review_commit(review_file=review_html_path, expected_content_sha256=<content_sha256>, approve_first=true). IMPORTANT for multi-branch / multi-directory changes (e.g. branch A + branch B): prefer ONE kind='ops' review containing all desired changes (ops[].path may be full SVN URLs or paths relative to base_url like '/trunk/...', '/branches/...') — commit engine automatically opens authorized subtree transaction roots and splits into separate per-branch revisions ONLY when common parent dirs are authz-restricted, NEVER failing on unreadable '/branches' or '/'. No manual splitting into multiple wc_local reviews needed. For kind='wc_local', pass include_files to restrict which local modified files are included (avoids unrelated dirty files).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -926,7 +927,7 @@ pub fn tool_specs() -> Value {
                     "resolved_overrides": {"type": "object", "additionalProperties": {"type": "string"}},
                     "wc_path": {"type": "string", "description": "For kind='wc_local': local working copy directory"},
                     "include_files": {"type": "array", "items": {"type": "string"}, "description": "For kind='wc_local': only include these local files (relative to wc_path, filenames, or glob patterns) so unrelated dirty files are never included"},
-                    "open": {"type": "boolean", "default": true, "description": "Open review_html_path in the default browser via file://. Pass false to only export without opening."},
+                    "open": {"type": "boolean", "description": "Pass true to force-open review_html_path in the desktop browser. In Codex (default) a Codex Visualize inline preview is generated instead of opening an external browser; outside Codex default is true."},
                     "html_out": {"type": "string", "description": "Optional custom output path for the self-contained .html review bundle"}
                 }
             }
@@ -1011,7 +1012,7 @@ pub fn tool_specs() -> Value {
                     "approve_first": {"type": "boolean", "default": false, "description": "Set true only when user explicitly instructed to commit this content"},
                     "message": {"type": "string", "description": "Optional commit message override (user-specified)"},
                     "included_files": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of file IDs or paths to commit (e.g. ['f1','f3'])"},
-                    "expected_content_sha256": {"type": "string", "description": "Optional content_sha256 shown on the reviewed HTML; when review_id is used, reject if local review content differs"},
+                    "expected_content_sha256": {"type": "string", "description": "Optional content_sha256 shown on the reviewed HTML/viz card; reject if content differs (supported for both review_file and review_id)"},
                     "allow_placeholder_message": {"type": "boolean", "default": false},
                     "force_recommit": {"type": "boolean", "default": false, "description": "Override duplicate-commit receipt protection (dangerous; only on explicit user instruction)"}
                 }
@@ -1026,6 +1027,18 @@ pub fn tool_specs() -> Value {
                     "review_id": {"type": "string"},
                     "review_file": {"type": "string"},
                     "out": {"type": "string", "description": "Optional output .html file path"}
+                }
+            }
+        },
+        {
+            "name": "svn_review_visualize",
+            "description": "Generate a Codex Visualize inline diff preview (interactive split/inline diff, intraline highlights, prev/next diff jump, and a confirm-commit-to-agent action) for an existing review_file (.html bundle) or review_id, and return codex_visualize_ref. After calling it, emit the returned codex_visualize_ref string verbatim ALONE on its own line (with NO other text on that line, never in a code block, never in commentary) in your FINAL response so Codex renders the preview inline in the conversation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "review_file": {"type": "string", "description": "Path to a self-contained .html review bundle"},
+                    "review_id": {"type": "string", "description": "Review ID in local store (alternative to review_file)"},
+                    "codex_thread_id": {"type": "string", "description": "Optional Codex thread id override (auto-detected from Codex MCP _meta / env otherwise)"}
                 }
             }
         }
@@ -1063,6 +1076,7 @@ pub fn dispatch_tool_name<'a>(name: &'a str, _args: &Value) -> &'a str {
         "svn_review_open" => "review_open",
         "svn_review_commit" => "review_commit",
         "svn_review_export" => "review_export",
+        "svn_review_visualize" => "review_visualize",
         other => other,
     }
 }
