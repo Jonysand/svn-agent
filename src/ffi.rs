@@ -51,6 +51,14 @@ extern "C" {
         err_out: *mut *mut c_char,
     ) -> *mut c_char;
     fn shim_free(ptr: *mut c_void);
+    fn shim_normalize_eol_to_repo_form(
+        data: *const c_char,
+        len: usize,
+        eol_style_value: *const c_char,
+        repair: c_int,
+        out_len: *mut usize,
+        err_out: *mut *mut c_char,
+    ) -> *mut c_char;
     fn shim_log(
         sess: *mut c_void,
         path: *const c_char,
@@ -553,27 +561,48 @@ pub struct CommitOp {
     pub src_rev: i64,
     pub prop_name: Option<String>,
     pub prop_val: Option<String>,
+    pub skip_eol_normalize: bool,
 }
 
 impl CommitOp {
     pub fn put(path: &str, data: Vec<u8>, base_rev: i64) -> Self {
-        Self { kind: 1, path: path.to_string(), data: Some(data), base_rev, src_url: None, src_rev: -1, prop_name: None, prop_val: None }
+        Self { kind: 1, path: path.to_string(), data: Some(data), base_rev, src_url: None, src_rev: -1, prop_name: None, prop_val: None, skip_eol_normalize: false }
     }
     pub fn mkdir(path: &str) -> Self {
-        Self { kind: 2, path: path.to_string(), data: None, base_rev: -1, src_url: None, src_rev: -1, prop_name: None, prop_val: None }
+        Self { kind: 2, path: path.to_string(), data: None, base_rev: -1, src_url: None, src_rev: -1, prop_name: None, prop_val: None, skip_eol_normalize: false }
     }
     pub fn rm(path: &str, base_rev: i64) -> Self {
-        Self { kind: 3, path: path.to_string(), data: None, base_rev, src_url: None, src_rev: -1, prop_name: None, prop_val: None }
+        Self { kind: 3, path: path.to_string(), data: None, base_rev, src_url: None, src_rev: -1, prop_name: None, prop_val: None, skip_eol_normalize: false }
     }
     pub fn cp(path: &str, src_url: &str, src_rev: i64) -> Self {
-        Self { kind: 4, path: path.to_string(), data: None, base_rev: -1, src_url: Some(src_url.to_string()), src_rev, prop_name: None, prop_val: None }
+        Self { kind: 4, path: path.to_string(), data: None, base_rev: -1, src_url: Some(src_url.to_string()), src_rev, prop_name: None, prop_val: None, skip_eol_normalize: false }
     }
     pub fn prop_set(path: &str, name: &str, val: &str, is_dir: bool) -> Self {
-        Self { kind: if is_dir { 7 } else { 5 }, path: path.to_string(), data: None, base_rev: -1, src_url: None, src_rev: -1, prop_name: Some(name.to_string()), prop_val: Some(val.to_string()) }
+        Self { kind: if is_dir { 7 } else { 5 }, path: path.to_string(), data: None, base_rev: -1, src_url: None, src_rev: -1, prop_name: Some(name.to_string()), prop_val: Some(val.to_string()), skip_eol_normalize: false }
     }
     pub fn prop_del(path: &str, name: &str, is_dir: bool) -> Self {
-        Self { kind: if is_dir { 8 } else { 6 }, path: path.to_string(), data: None, base_rev: -1, src_url: None, src_rev: -1, prop_name: Some(name.to_string()), prop_val: None }
+        Self { kind: if is_dir { 8 } else { 6 }, path: path.to_string(), data: None, base_rev: -1, src_url: None, src_rev: -1, prop_name: Some(name.to_string()), prop_val: None, skip_eol_normalize: false }
     }
+}
+
+pub fn normalize_eol_to_repo_form(data: &[u8], eol_style_value: &str, repair: bool) -> Result<Vec<u8>, String> {
+    let ce = CString::new(eol_style_value).map_err(|e| e.to_string())?;
+    let mut out_len: usize = 0;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let p = unsafe {
+        shim_normalize_eol_to_repo_form(
+            data.as_ptr() as *const c_char,
+            data.len(),
+            ce.as_ptr(),
+            repair as c_int,
+            &mut out_len,
+            &mut err,
+        )
+    };
+    if p.is_null() {
+        return Err(unsafe { take_err(err) });
+    }
+    Ok(unsafe { take_bytes(p, out_len) })
 }
 
 pub fn diff_urls(ctx: &SvnContext, url1: &str, rev1: i64, url2: &str, rev2: i64, depth: i32, git_format: bool, ignore_props: bool, ignore_ancestry: Option<bool>) -> Result<String, String> {

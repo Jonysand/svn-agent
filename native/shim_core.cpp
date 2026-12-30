@@ -1094,6 +1094,45 @@ SHIM_EXPORT void shim_free(void *ptr) {
     free(ptr);
 }
 
+namespace {
+svn_error_t *sh_mem_sink_write(void *baton, const char *data, apr_size_t *len) {
+    std::string *out = (std::string *)baton;
+    if (data && len && *len > 0) out->append(data, *len);
+    return SVN_NO_ERROR;
+}
+}
+
+SHIM_EXPORT char *shim_normalize_eol_to_repo_form(const char *data, size_t len, const char *eol_style_value, int repair, size_t *out_len, char **err_out) {
+    if (!eol_style_value || !eol_style_value[0]) {
+        if (err_out) *err_out = sh_dup_cstr("empty svn:eol-style value passed to normalizer");
+        return NULL;
+    }
+    apr_pool_t *tp = NULL;
+    apr_pool_create(&tp, NULL);
+    svn_subst_eol_style_t style = svn_subst_eol_style_none;
+    const char *eol_str = NULL;
+    svn_subst_eol_style_from_value(&style, &eol_str, eol_style_value);
+
+    svn_stringbuf_t *in_sb = svn_stringbuf_ncreate(data ? data : "", len, tp);
+    svn_stream_t *src = svn_stream_from_stringbuf(in_sb, tp);
+    svn_stream_t *tr = NULL;
+    svn_error_t *e = svn_subst_stream_translated_to_normal_form(&tr, src, style, eol_str, repair ? TRUE : FALSE, NULL, tp);
+    std::string out;
+    if (!e) {
+        svn_stream_t *sink = svn_stream_create(&out, tp);
+        svn_stream_set_write(sink, sh_mem_sink_write);
+        e = svn_stream_copy3(tr, sink, NULL, NULL, tp);
+    }
+    char *result = NULL;
+    if (e) {
+        if (err_out) *err_out = sh_format_err(e);
+    } else {
+        result = sh_dup_buf(out.data(), out.size(), out_len);
+    }
+    apr_pool_destroy(tp);
+    return result;
+}
+
 SHIM_EXPORT char *shim_log(void *sess_h, const char *path, int64_t start_rev, int64_t end_rev, int limit, int discover_paths, int message_only, char **err_out) {
     ShSession *s = (ShSession *)sess_h;
     LogCollector lc;

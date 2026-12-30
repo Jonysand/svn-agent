@@ -844,6 +844,7 @@ impl SvnEngine {
             let base_rev = op.get("base_rev").and_then(|v| v.as_i64()).unwrap_or(-1);
             match action {
                 "put" => {
+                    let is_binary_md5 = op.get("binary_md5").and_then(|v| v.as_str()).is_some();
                     let bytes = if let Some(bmd5) = op.get("binary_md5").and_then(|v| v.as_str()) {
                         let b = self.cache.get_blob(bmd5).ok_or_else(|| format!("binary_md5 '{}' not found in local CAS for '{}'", bmd5, path_raw))?;
                         if crate::review::store::md5_hex_of(&b) != bmd5 {
@@ -863,7 +864,11 @@ impl SvnEngine {
                     } else {
                         return Err(format!("put op on '{}' missing content", path_raw));
                     };
-                    native_ops.push(CommitOp::put(&rel, bytes, base_rev));
+                    let mut put_op = CommitOp::put(&rel, bytes, base_rev);
+                    if is_binary_md5 {
+                        put_op.skip_eol_normalize = true;
+                    }
+                    native_ops.push(put_op);
                 }
                 "rm" => native_ops.push(CommitOp::rm(&rel, base_rev)),
                 "mkdir" => native_ops.push(CommitOp::mkdir(&rel)),
@@ -941,6 +946,8 @@ impl SvnEngine {
     }
 
     pub(crate) fn commit_native_ops_with_authz_plan_opts(&self, base_url: &str, native_ops: &[CommitOp], target_urls: &[String], log_msg: &str, dry_run: bool, preflight_already_done: bool) -> Result<Value, String> {
+        let (native_ops_guarded, eol_normalized_files) = crate::eol_guard::apply_eol_guard(self, native_ops, target_urls)?;
+        let native_ops = &native_ops_guarded;
         let groups = crate::commit_plan::plan_groups(self, base_url, target_urls)?;
         if groups.is_empty() {
             return Err("没有可提交的变更操作".into());
@@ -963,6 +970,7 @@ impl SvnEngine {
                 obj.insert("commit_base_url".into(), json!(g.root_url));
                 obj.insert("split_by_authz".into(), json!(false));
                 obj.insert("total_ops".into(), json!(native_ops.len()));
+                obj.insert("eol_normalized_files".into(), json!(eol_normalized_files));
             }
             return Ok(res);
         }
@@ -998,6 +1006,7 @@ impl SvnEngine {
             return Ok(json!({
                 "committed": false, "aborted": true, "dry_run": true,
                 "split_by_authz": true, "authz_group_count": groups.len(), "total_ops": native_ops.len(),
+                "eol_normalized_files": eol_normalized_files,
                 "revisions": revisions, "commits": preflight_ok_results,
                 "commit_base_urls": groups.iter().map(|g| g.root_url.clone()).collect::<Vec<_>>(),
                 "committed_file_urls": committed_urls_flat,
@@ -1038,6 +1047,7 @@ impl SvnEngine {
             "split_by_authz": true,
             "authz_group_count": groups.len(),
             "total_ops": native_ops.len(),
+            "eol_normalized_files": eol_normalized_files,
             "revision": if revisions.len() == 1 { json!(revisions[0]) } else { Value::Null },
             "max_revision": max_rev,
             "revisions": revisions,

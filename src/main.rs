@@ -5,6 +5,7 @@ mod compare;
 mod commit_plan;
 mod config;
 mod daemon;
+mod eol_guard;
 mod engine;
 mod ffi;
 mod mcp;

@@ -38,6 +38,7 @@
 #include <svn_checksum.h>
 #include <svn_mergeinfo.h>
 #include <svn_props.h>
+#include <svn_subst.h>
 #include <svn_opt.h>
 #include <svn_path.h>
 #include <svn_dirent_uri.h>

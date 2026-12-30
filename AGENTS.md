@@ -26,6 +26,11 @@
      - **部分提交恢复**：正式提交时若前序子组成功、后续子组失败，引擎返回 `__PARTIAL_COMMIT__{...}` 结构化错误并附 `committed_file_urls`；`ReviewStore::commit_review`（含 `review_file` 渠道，自动重导出 HTML）会**自动将已提交成功的文件标记 `included=false`**，重试同一审阅单只会提交剩余未提交文件，绝不重复提交已入库内容。
      - `build_commit_ops_with_binary_opts` 构造提交 ops 时**一律使用 `files[].url` 绝对 URL**，不再使用相对 `base_url` 的 `path`（跨分支 `base_url` 下 `path` 可能是 URL 或深层相对路径，避免前缀错位）。
      - `merge.rs` 直接合并提交同样调用 `commit_native_ops_with_authz_plan`（以 `dst_url` 为基准），不得在 `repo_root` 直接开事务。
+   - **零 WC EOL 归一化铁律（`src/eol_guard.rs`）**：所有零 WC 写入统一在 `engine.commit_native_ops_with_authz_plan_opts` 入口先执行 `eol_guard::apply_eol_guard`（在 `plan_groups` / RA 事务预演 / 正式提交之前，确保 `dry_run` 预演与正式提交行为一致）。
+     - 转换必须调用 libsvn 原生函数（`shim_normalize_eol_to_repo_form` -> `svn_subst_eol_style_from_value` + `svn_subst_stream_translated_to_normal_form`，纯内存回调流 `svn_stream_copy3`），**绝不自己写死「仓库一律存 LF」**（SVN 1.16 中 `svn:eol-style=CRLF` 的仓库 normal form 直接存 CRLF）。`repair` 对 `CRLF`/`LF`/`CR` 传 `true`、对 `native` 传 `false`，与官方 `svn commit` 一致。
+     - 优先级：同一事务内的 `propset`/`propdel svn:eol-style` > 远端目标文件 `svn:eol-style`；远端属性通过组内并行 `proplist` 预取（`with_session_anchored`），文件不存在（`E160013`/`E200009`）视为无属性；其他属性读取错误必须中止提交，绝不静默绕过。无 `svn:eol-style` 的文件保持原字节不动。
+     - 显式二进制（`CommitOp::skip_eol_normalize = true`，由 `binary_md5` 或零 WC 二进制合并设置）保持原始字节不做 EOL 转换；若远端同时有二进制 `svn:mime-type`（非 `text/*`）与 `svn:eol-style`，返回明确错误拒绝混淆提交。
+     - 同一文件的内容与属性修改由 `shim_commit.cpp` 合并进单次 `open/add` → `props` → `close` 周期，EOL 保护在 `CommitOp` 阶段处理字节即可，无需改变编辑器调用顺序。
 4. **服务器权限与 SVN API 边界情况**：
    - 部分服务器限制根路径浏览，`svn_ra_get_log2` 的 `paths` 参数**必须传非空数组**（空字符串表示 session 根），传 `NULL` 会被解释为仓库根而触发权限拒绝（`Item is not readable`）。
    - 若仓库根本身无读权限，仅传非空 `paths` 仍可能报 `E175013 Access to '/svn/!svn/rvr/<rev>' forbidden`；此时使用 `with_session_anchored(url, |s| s.log("", ...))` 将 session reparent 到目标子树再请求。
@@ -82,6 +87,7 @@
 - Windows: `py -3 build.py` / macOS: `python3 build.py`（零警告编译）
 - `py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t.test_local_full_lifecycle()"`（macOS: `python3` 替代 `py -3`）
 - `tests/e2e_review_ui.py`、`tests/e2e_compare_review.py`、`tests/e2e_grep_remote.py`、`tests/e2e_authz_commit.py`（本地 `svnserve` + `authz-db`）、`tests/e2e_review_bundle.py`、`tests/e2e_merge_zero_wc.py`、`tests/e2e_mobile_handoff.py`、`tests/verify_remote_https_abort_and_mcp.py` 均已支持 Windows 与 macOS（macOS 下使用 `python3` 运行，测试内自动使用 `svn-agent` 与 `Path.as_uri()`）。
+- `tests/e2e_eol_guard.py`（本地隔离仓库验证零 WC 提交 EOL 保护：CRLF 归一化防 `--store-pristine no` 工作副本 E155017、同批 propset/propdel 覆盖、混合换行拦截、二进制保护；兼容 Windows 与 macOS）
 - `node tests/browser_ui_check.mjs`（本机有 Edge/Chrome 时）
 - `py -3 tests/e2e_review_bundle.py`
 - `node tests/offline_bundle_browser_check.mjs`

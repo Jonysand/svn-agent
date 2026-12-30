@@ -636,7 +636,9 @@ impl SvnEngine {
                 }));
                 if commit && !dry_run {
                     let (b, _rev, _m, _s) = self.cat(&src_u, src_r)?;
-                    ops.push(CommitOp::put(&d_url, b, base_revs.get(rel).copied().unwrap_or(-1)));
+                    let mut bin_put = CommitOp::put(&d_url, b, base_revs.get(rel).copied().unwrap_or(-1));
+                    bin_put.skip_eol_normalize = true;
+                    ops.push(bin_put);
                 }
                 continue;
             }

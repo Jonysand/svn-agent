@@ -755,7 +755,7 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_edit",
-            "description": "Edit a remote SVN file WITHOUT checkout: fetch latest content via RA, apply exact old_text->new_text (unique match) or regex replacement or full content, compute diff, and commit atomically with optimistic concurrency lock (created_rev / expected_rev). Supports dry_run.",
+            "description": "Edit a remote SVN file WITHOUT checkout: fetch latest content via RA, apply exact old_text->new_text (unique match) or regex replacement or full content, compute diff, and commit atomically with optimistic concurrency lock (created_rev / expected_rev). Supports dry_run. Zero-WC writes automatically enforce svn:eol-style normalization via native libsvn (CRLF->LF for native/LF, CRLF for CRLF; mixed EOL on native is rejected before commit; binary_md5/skipped binary merges keep exact bytes).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -775,7 +775,7 @@ pub fn tool_specs() -> Value {
         },
         {
             "name": "svn_commit",
-            "description": "Atomically commit multiple zero-WC operations (put/mkdir/rm/cp/propset/propdel) in ONE new revision using native RA commit editor. Automatic parent dir creation and optimistic concurrency checks.",
+            "description": "Atomically commit multiple zero-WC operations (put/mkdir/rm/cp/propset/propdel) in ONE new revision using native RA commit editor. Automatic parent dir creation and optimistic concurrency checks. Enforces svn:eol-style normalization before commit (same-tx propset svn:eol-style overrides remote property; files without svn:eol-style are untouched; eol_normalized_files count returned).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
