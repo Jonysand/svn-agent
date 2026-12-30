@@ -67,8 +67,18 @@ if [ "$need_install" = "1" ]; then
 
   mkdir -p "${WORK}/unpack" "$INSTALL_DIR"
   tar -xf "$archive" -C "${WORK}/unpack"
-  cp -R "${WORK}/unpack/." "${INSTALL_DIR}/"
-  chmod +x "$EXE"
+  # Atomic binary replacement so running MCP processes holding the old inode never see SIGKILL (Code Signature Invalid).
+  for item in "${WORK}/unpack"/*; do
+    base="$(basename "$item")"
+    if [ "$base" = "svn-agent" ]; then
+      cp "$item" "${INSTALL_DIR}/.svn-agent.new.$$"
+      chmod 755 "${INSTALL_DIR}/.svn-agent.new.$$"
+      mv -f "${INSTALL_DIR}/.svn-agent.new.$$" "${INSTALL_DIR}/svn-agent"
+    else
+      cp -R "$item" "${INSTALL_DIR}/"
+    fi
+  done
+  chmod 755 "$EXE"
   printf '%s\n' "$PKG_VERSION" > "$VER_FILE"
 fi
 

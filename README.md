@@ -105,6 +105,14 @@ claude mcp add svn-agent -- "$HOME/Library/Application Support/SvnCliForAgent/bi
 - 本地工作副本搜索：`wc_search_roots` 中填 macOS 路径（如 `"/Users/<你>/work"`）；环境变量 `SVNAGENT_WC_ROOTS` 在 macOS/Linux 下同时支持 `:`、`,` 分隔。
 - 诊断命令：`otool -L target/release/svn-agent` 可确认所有 `libsvn_*-1.0.dylib` / `libapr` 均指向 Homebrew 绝对路径（已内置 rpath，不依赖 `DYLD_LIBRARY_PATH`）。
 
+#### macOS 认证与常用环境变量
+macOS 下 `svn-agent` 直接调用 libsvn 读取 `~/.subversion/auth` 与 macOS 钥匙串凭据（不会把钥匙串密码写成明文文件）。常用环境变量：
+- `SVNAGENT_SVN_USERNAME` / `SVNAGENT_SVN_PASSWORD`：显式指定账号密码（此时自动禁止把凭据写入磁盘或钥匙串缓存）。
+- `SVNAGENT_SVN_NON_INTERACTIVE`：默认 `1`（非交互模式，钥匙串不弹窗）；若钥匙串条目 ACL 尚未信任当前编译产物（例如每次 `cargo build` 后 ad-hoc 签名 CDHash 改变），可临时设为 `0` 发起一次认证并在系统弹窗点 **“始终允许”**，之后恢复默认即可静默读取。
+- `SVNAGENT_SVN_CONFIG_DIR`：指定 libsvn 配置目录（默认 `~/.subversion`），测试/多环境隔离时使用。
+- `SVNAGENT_SVN_NO_AUTH_CACHE=1`：禁止写入任何认证缓存（例如测试环境）。
+- `SVNAGENT_NO_OPEN=1`：禁止自动打开桌面浏览器（测试或远程/无头环境使用）。
+
 ### 3.1 前置条件（Windows）
 - Rust stable（MSVC toolchain）与 Visual Studio C++ 构建工具（含 `lib.exe` / `link.exe` / Windows SDK）
 - 已安装 TortoiseSVN（其 `bin` 目录含 `libsvn_tsvn.dll`、`libapr_tsvn.dll`、`libaprutil_tsvn.dll`），或通过环境变量 `SVNAGENT_SVN_BIN` 指定含这些 DLL 的目录。

@@ -9,6 +9,8 @@ def __file_uri__(path):
     return Path(path).resolve().as_uri()
 
 
+ISOLATED_SVN_CFG = os.path.join(tempfile.gettempdir(), f"svn-agent-test-cfg-{os.getpid()}")
+os.makedirs(os.path.join(ISOLATED_SVN_CFG, "auth"), exist_ok=True)
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
@@ -218,7 +220,7 @@ def test_sparse_and_local_wc_reviews():
 
         print("=== wc_local review + review_update edit -> HTML commit writes back to local file ===")
         wc_path = os.path.join(work, "wc_local_dir")
-        subprocess.run(["svn", "co", "-q", ru + "/branches/b1", wc_path], check=True, timeout=30)
+        subprocess.run(["svn", "--config-dir", ISOLATED_SVN_CFG, "co", "-q", ru + "/branches/b1", wc_path], check=True, timeout=30)
         lp = os.path.join(wc_path, "m.py")
         with open(lp, "w", encoding="utf-8") as f:
             f.write("def f():\n    return 99  # local edit\n")

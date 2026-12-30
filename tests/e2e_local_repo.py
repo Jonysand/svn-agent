@@ -10,6 +10,8 @@ def __file_uri__(path):
     return Path(path).resolve().as_uri()
 
 
+ISOLATED_SVN_CFG = os.path.join(tempfile.gettempdir(), f"svn-agent-test-cfg-{os.getpid()}")
+os.makedirs(os.path.join(ISOLATED_SVN_CFG, "auth"), exist_ok=True)
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 import os
@@ -31,7 +33,7 @@ def run_tool(engine_args, tool, payload):
 
 
 def svn(*args):
-    p = subprocess.run(["svn", "--non-interactive"] + list(args), capture_output=True, timeout=30)
+    p = subprocess.run(["svn", "--config-dir", ISOLATED_SVN_CFG, "--non-interactive"] + list(args), capture_output=True, timeout=30)
     if p.returncode != 0:
         raise RuntimeError(f"svn {args} failed: {p.stderr.decode('utf-8', 'replace')}")
     return p.stdout.decode("utf-8", "replace")

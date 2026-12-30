@@ -17,6 +17,8 @@ def __file_uri__(path):
     return Path(path).resolve().as_uri()
 
 
+ISOLATED_SVN_CFG = os.path.join(tempfile.gettempdir(), f"svn-agent-test-cfg-{os.getpid()}")
+os.makedirs(os.path.join(ISOLATED_SVN_CFG, "auth"), exist_ok=True)
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
@@ -71,7 +73,19 @@ class LocalSvnserve:
             except OSError:
                 time.sleep(0.1)
         self.root_url = "svn://127.0.0.1:" + str(self.port) + "/repo"
-        self.env = dict(os.environ, SVNAGENT_SVN_USERNAME="tester", SVNAGENT_SVN_PASSWORD="secretpw")
+        # Isolate libsvn config/auth dir so local tests NEVER write credentials into the user's
+        # ~/.subversion/auth or macOS Keychain, and never read unrelated cached credentials.
+        svn_cfg = os.path.join(work_dir, "svn_cfg")
+        os.makedirs(os.path.join(svn_cfg, "auth"), exist_ok=True)
+        with open(os.path.join(svn_cfg, "servers"), "w", encoding="utf-8") as sf:
+            sf.write("[global]\nstore-passwords = no\nstore-auth-creds = no\npassword-stores =\n")
+        self.svn_config_dir = svn_cfg
+        self.env = dict(
+            os.environ,
+            SVNAGENT_SVN_USERNAME="tester",
+            SVNAGENT_SVN_PASSWORD="secretpw",
+            SVNAGENT_SVN_CONFIG_DIR=svn_cfg,
+        )
 
     def default_authz(self):
         return (
@@ -104,7 +118,7 @@ class LocalSvnserve:
 
     def run_cli(self, args, use_auth=True, check=True):
         cmd = [EXE, "--compact", "--repo-root", self.root_url, "--data-dir", self.data_dir] + args
-        env = self.env if use_auth else dict(os.environ)
+        env = self.env if use_auth else dict(os.environ, SVNAGENT_SVN_CONFIG_DIR=self.svn_config_dir, SVNAGENT_SVN_NO_AUTH_CACHE="1")
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=env)
         if check and p.returncode != 0:
             raise AssertionError("CLI failed rc=%s: %s\nstdout=%s\nstderr=%s" % (p.returncode, " ".join(args), p.stdout, p.stderr))
@@ -319,7 +333,7 @@ def main():
         print("[7] wc_local include_files filter + local pristine baseline lookup...")
         wc_path = os.path.join(work, "wc_test")
         p_co = subprocess.run([
-            "svn", "checkout", "--non-interactive", "--username", "tester", "--password", "secretpw",
+            "svn", "--config-dir", ISOLATED_SVN_CFG, "checkout", "--non-interactive", "--username", "tester", "--password", "secretpw",
             root + "/wc_dir", wc_path,
         ], capture_output=True, text=True, env=env.env, timeout=30)
         assert p_co.returncode == 0, p_co.stderr

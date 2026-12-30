@@ -379,6 +379,13 @@ SHIM_EXPORT void *shim_context_create(const char *config_dir, const char *userna
     if (password) ctx->password = password;
     ctx->non_interactive = non_interactive != 0;
     ctx->trust_all_certs = trust_all_certs != 0;
+    if (const char *nc = getenv("SVNAGENT_SVN_NO_AUTH_CACHE")) {
+        if (nc[0] == '1' || strcmp(nc, "true") == 0) ctx->no_auth_cache = true;
+    }
+    if (!ctx->username.empty() && !ctx->password.empty()) {
+        // Never persist explicit password credentials passed via environment/flags into ~/.subversion or Keychain.
+        ctx->no_auth_cache = true;
+    }
     apr_pool_create(&ctx->pool, NULL);
 
     svn_error_t *e = svn_config_get_config(&ctx->cfg, ctx->config_dir.empty() ? NULL : ctx->config_dir.c_str(), ctx->pool);
@@ -393,7 +400,7 @@ SHIM_EXPORT void *shim_context_create(const char *config_dir, const char *userna
                                       ctx->username.empty() ? NULL : ctx->username.c_str(),
                                       ctx->password.empty() ? NULL : ctx->password.c_str(),
                                       ctx->config_dir.empty() ? NULL : ctx->config_dir.c_str(),
-                                      FALSE,
+                                      ctx->no_auth_cache ? TRUE : FALSE,
                                       ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
                                       ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
                                       ctx->trust_all_certs ? TRUE : FALSE, cfg_c, NULL, NULL, ctx->pool);
@@ -426,6 +433,7 @@ SHIM_EXPORT void *shim_session_open(void *ctx_h, const char *url, char **err_out
     s->password = ctx->password;
     s->non_interactive = ctx->non_interactive;
     s->trust_all_certs = ctx->trust_all_certs;
+    s->no_auth_cache = ctx->no_auth_cache;
     s->scratch = svn_pool_create(s->pool);
     const char *in_url = url ? url : "";
     const char *canon_url = in_url;
@@ -448,7 +456,7 @@ SHIM_EXPORT void *shim_session_open(void *ctx_h, const char *url, char **err_out
                                           ctx->username.empty() ? NULL : ctx->username.c_str(),
                                           ctx->password.empty() ? NULL : ctx->password.c_str(),
                                           ctx->config_dir.empty() ? NULL : ctx->config_dir.c_str(),
-                                          FALSE,
+                                          s->no_auth_cache ? TRUE : FALSE,
                                           ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
                                           ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
                                           ctx->trust_all_certs ? TRUE : FALSE, cfg_c, NULL, NULL, s->pool);
@@ -1190,7 +1198,7 @@ static svn_error_t *make_isolated_client_ctx(ShContext *ctx, apr_pool_t *tp, svn
                                           ctx->username.empty() ? NULL : ctx->username.c_str(),
                                           ctx->password.empty() ? NULL : ctx->password.c_str(),
                                           ctx->config_dir.empty() ? NULL : ctx->config_dir.c_str(),
-                                          FALSE,
+                                          ctx->no_auth_cache ? TRUE : FALSE,
                                           ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
                                           ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
                                           ctx->trust_all_certs ? TRUE : FALSE, cfg_c, NULL, NULL, tp));

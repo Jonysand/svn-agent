@@ -14,6 +14,8 @@ def __file_uri__(path):
     return Path(path).resolve().as_uri()
 
 
+ISOLATED_SVN_CFG = os.path.join(tempfile.gettempdir(), f"svn-agent-test-cfg-{os.getpid()}")
+os.makedirs(os.path.join(ISOLATED_SVN_CFG, "auth"), exist_ok=True)
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
@@ -35,8 +37,8 @@ def write_commit(repo_root, rel, content, msg="commit"):
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with open(full, "w", encoding="utf-8", newline="\n") as f:
         f.write(content)
-    run(["svn", "add", "--force", "--parents", full])
-    r = run(["svn", "commit", repo_root, "-m", msg])
+    run(["svn", "--config-dir", ISOLATED_SVN_CFG, "add", "--force", "--parents", full])
+    r = run(["svn", "--config-dir", ISOLATED_SVN_CFG, "commit", repo_root, "-m", msg])
     if r.returncode != 0:
         raise RuntimeError(f"commit failed: {r.stderr}")
 
@@ -50,7 +52,7 @@ def main():
         url = __file_uri__(repo)
 
         wc_co = os.path.join(tmp, "wc_co")
-        r = run(["svn", "checkout", url, wc_co, "--quiet"])
+        r = run(["svn", "--config-dir", ISOLATED_SVN_CFG, "checkout", url, wc_co, "--quiet"])
         assert r.returncode == 0, r.stderr
 
         write_commit(wc_co, "mod_a/launcher.py", 'PATCH_LEVEL_DEFAULT = "low"\nalpha_call = 1\n')
@@ -72,7 +74,7 @@ def main():
 
         # Tainted local WC on disk covering the exact same URL: grep must NEVER read its working files.
         taint_wc = os.path.join(tmp, "taint_wc")
-        r = run(["svn", "checkout", url, taint_wc, "--quiet"])
+        r = run(["svn", "--config-dir", ISOLATED_SVN_CFG, "checkout", url, taint_wc, "--quiet"])
         assert r.returncode == 0, r.stderr
         with open(os.path.join(taint_wc, "mod_a", "launcher.py"), "w", encoding="utf-8") as f:
             f.write("SUPER_SECRET_LOCAL_UNCOMMITTED_MARKER_999 = True\nPATCH_LEVEL_DEFAULT = 'dirty_wc'\n")

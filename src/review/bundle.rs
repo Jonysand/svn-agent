@@ -1067,6 +1067,11 @@ pub fn commit_review_from_file_tool(engine: &Arc<SvnEngine>, args: &Value) -> Re
         "allow_placeholder_message": args.get("allow_placeholder_message").and_then(|v| v.as_bool()).unwrap_or(false),
         "by": args.get("by").and_then(|v| v.as_str()).unwrap_or("agent-html-bundle"),
     });
+    if let Some(edits) = crate::review::resolved_overrides_edits(&store, &local_id, args) {
+        // Apply resolved_overrides BEFORE commit_review so conflict markers are cleared,
+        // blobs persisted and approved_fingerprint matches the resolved content.
+        store.apply_client_patch(&local_id, &json!({"file_edits": edits}))?;
+    }
     let commit_attempt = store.commit_review(&local_id, "agent", &opts);
     if let Err(e) = &commit_attempt {
         if e.contains("部分子树已提交成功") {

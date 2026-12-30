@@ -66,6 +66,7 @@ struct ShContext {
     std::string password;
     bool non_interactive = true;
     bool trust_all_certs = false;
+    bool no_auth_cache = false;
     // Serializes WC mutations and shared-state client operations.
     std::mutex client_mutex;
 };
@@ -81,6 +82,7 @@ struct ShSession {
     std::string password;
     bool non_interactive = true;
     bool trust_all_certs = false;
+    bool no_auth_cache = false;
 };
 
 std::once_flag &sh_init_flag();

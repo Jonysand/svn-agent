@@ -529,6 +529,9 @@ pub fn commit_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
     if let Some(bov) = args.get("binary_file_overrides") {
         patch.insert("binary_file_overrides".into(), bov.clone());
     }
+    if let Some(edits) = resolved_overrides_edits(&store, id, args) {
+        patch.insert("file_edits".into(), json!(edits));
+    }
     let mut eff_meta = cur_meta.clone();
     if let Some(m) = patch.get("message").and_then(|v| v.as_str()) {
         eff_meta["message"] = json!(m);
@@ -545,6 +548,21 @@ pub fn commit_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
     }
     if let Some(bov) = patch.get("binary_file_overrides") {
         eff_meta["binary_file_overrides"] = bov.clone();
+    }
+    if let Some(edits) = patch.get("file_edits").and_then(|v| v.as_array()) {
+        if let Some(files) = eff_meta.get_mut("files").and_then(|v| v.as_array_mut()) {
+            for fe in edits {
+                let fid = fe.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(f) = files.iter_mut().find(|f| f.get("id").and_then(|x| x.as_str()) == Some(fid)) {
+                    if let Some(t) = fe.get("content").and_then(|x| x.as_str()) {
+                        let bytes = t.as_bytes();
+                        f["new_blob"] = json!(store.save_blob(id, bytes));
+                        f["new_size"] = json!(bytes.len());
+                        f["binary"] = json!(crate::review::diff::is_probably_binary(bytes));
+                    }
+                }
+            }
+        }
     }
     let commit_sha_for_rcp = bundle::compute_commit_sha256(&bundle::hydrate_meta_hunks(&store, &eff_meta));
     if !force_recommit {
@@ -567,6 +585,31 @@ pub fn commit_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value
         res["commit_sha256"] = json!(final_sha);
     }
     Ok(res)
+}
+
+/// Convert `resolved_overrides: { <file path or file id>: "<new full content>" }` into
+/// `file_edits` entries accepted by `ReviewStore::apply_client_patch`.
+pub fn resolved_overrides_edits(store: &ReviewStore, id: &str, args: &Value) -> Option<Vec<Value>> {
+    let ov = args.get("resolved_overrides").and_then(|v| v.as_object())?;
+    if ov.is_empty() {
+        return None;
+    }
+    let meta = store.get_meta(id).ok()?;
+    let files = meta.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut edits = Vec::new();
+    for (k, v) in ov {
+        if let Some(content) = v.as_str() {
+            if let Some(f) = files.iter().find(|f| {
+                f.get("path").and_then(|x| x.as_str()) == Some(k.as_str())
+                    || f.get("id").and_then(|x| x.as_str()) == Some(k.as_str())
+            }) {
+                if let Some(fid) = f.get("id").and_then(|x| x.as_str()) {
+                    edits.push(json!({"id": fid, "content": content}));
+                }
+            }
+        }
+    }
+    if edits.is_empty() { None } else { Some(edits) }
 }
 
 pub fn dry_run_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, String> {

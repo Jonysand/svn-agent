@@ -214,12 +214,18 @@ impl SvnContext {
         let pass = std::env::var("SVNAGENT_SVN_PASSWORD").ok().filter(|s| !s.is_empty());
         let user_c = user.as_ref().and_then(|s| CString::new(s.as_str()).ok());
         let pass_c = pass.as_ref().and_then(|s| CString::new(s.as_str()).ok());
+        let config_dir = std::env::var("SVNAGENT_SVN_CONFIG_DIR").ok().filter(|s| !s.trim().is_empty());
+        let config_dir_c = config_dir.as_ref().and_then(|s| CString::new(s.as_str()).ok());
+        let non_interactive = std::env::var("SVNAGENT_SVN_NON_INTERACTIVE")
+            .ok()
+            .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let ptr = unsafe {
             shim_context_create(
-                std::ptr::null(),
+                config_dir_c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
                 user_c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
                 pass_c.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
-                1,
+                non_interactive as c_int,
                 1, // trust SSL cert failures (same as internal corporate CA setups; auth still enforced)
                 &mut err,
             )

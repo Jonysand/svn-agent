@@ -67,9 +67,24 @@ def main():
     install_dir = default_install_dir()
     os.makedirs(install_dir, exist_ok=True)
     dst = os.path.join(install_dir, exe_name)
+    # Atomic replacement via temp file in the same directory + os.replace:
+    # On macOS, overwriting an executable's inode while an MCP/daemon process has it mapped
+    # invalidates its code signature and makes every new exec of that inode die with SIGKILL (137).
+    # Renaming a fresh inode over dst leaves running processes on the old inode untouched.
+    import tempfile
+    fd, tmp_path = tempfile.mkstemp(prefix=".svn-agent-install-", dir=install_dir)
+    os.close(fd)
     try:
-        shutil.copy2(src, dst)
-    except PermissionError:
+        shutil.copy2(src, tmp_path)
+        if sys.platform != "win32":
+            os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, dst)
+    except OSError:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
         stale = dst + f".old.{int(__import__('time').time())}"
         try:
             os.rename(dst, stale)
@@ -77,6 +92,13 @@ def main():
             print(f"Replaced running executable (old binary parked at {stale}; restart Codex/MCP to load new version)")
         except Exception as e:
             raise RuntimeError(f"Cannot replace {dst} (it is locked by a running process): {e}")
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     print(f"Installed: {dst}")
 
     if args.path:

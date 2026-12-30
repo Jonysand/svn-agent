@@ -195,68 +195,91 @@ svn_error_t *drive_dir(Driver *drv, DirNode *dn, void *parent_baton, void *opene
         if (e) return e;
     }
 
-    // 4. PUT and CP (files)
+    // 4 + 5. Merge PUT / CP and file property changes for the SAME file into ONE open/add -> props -> close cycle.
+    // Subversion's commit editor forbids opening/closing the same file twice in one transaction (and re-opening a
+    // file just added via add_file in this txn fails with "path not found").
+    std::set<std::string> seen_files;
+    std::vector<std::string> ordered_files;
     for (size_t idx = 0; idx < dn->file_indices.size(); idx++) {
-        CommitItem &it = drv->items[dn->file_indices[idx]];
-        if (it.kind != OP_PUT && it.kind != OP_CP) continue;
-
-        bool found = false;
-        svn_dirent_t *dent = NULL;
-        e = remote_stat_cached(drv->s, it.rel.c_str(), drv->stat_cache, &found, &dent, dpool);
-        if (e) return e;
-
-        void *fb = NULL;
-        if (it.kind == OP_CP && it.src_url) {
-            if (found) {
-                e = drv->ed->delete_entry(it.rel.c_str(), dent->created_rev, my_b, dpool);
-                if (e) return e;
-            }
-            e = drv->ed->add_file(it.rel.c_str(), my_b, it.src_url, (svn_revnum_t)it.src_rev, dpool, &fb);
-            if (!e && it.data != NULL) {
-                e = push_fulltext(it.data, it.len, drv->ed, fb, dpool);
-            }
-            if (!e) e = drv->ed->close_file(fb, NULL, dpool);
-            if (e) return e;
-        } else {
-            // PUT (also used if CP has payload and src_url null)
-            if (found) {
-                if (it.base_rev >= 0 && dent->created_rev > it.base_rev) {
-                    return svn_error_createf(SVN_ERR_RA_OUT_OF_DATE, NULL,
-                                             "Out of date: '%s' modified in r%ld after your base r%ld",
-                                             it.rel.c_str(), (long)dent->created_rev, (long)it.base_rev);
-                }
-                svn_revnum_t open_rev = (it.base_rev >= 0) ? (svn_revnum_t)it.base_rev : dent->created_rev;
-                e = drv->ed->open_file(it.rel.c_str(), my_b, open_rev, dpool, &fb);
-            } else {
-                if (it.base_rev >= 0) {
-                    // Caller expected file to exist at some revision
-                    return svn_error_createf(SVN_ERR_FS_NOT_FOUND, NULL,
-                                             "Out of date: '%s' expected at base r%ld but does not exist (deleted?)", it.rel.c_str(), (long)it.base_rev);
-                }
-                e = drv->ed->add_file(it.rel.c_str(), my_b, NULL, SVN_INVALID_REVNUM, dpool, &fb);
-            }
-            if (!e) e = push_fulltext(it.data, it.len, drv->ed, fb, dpool);
-            if (!e) e = drv->ed->close_file(fb, NULL, dpool);
-            if (e) return e;
+        const CommitItem &it = drv->items[dn->file_indices[idx]];
+        if (it.kind == OP_PUT || it.kind == OP_CP || it.kind == OP_FPROPSET || it.kind == OP_FPROPDEL) {
+            if (seen_files.insert(it.rel).second) ordered_files.push_back(it.rel);
         }
     }
 
-    // 5. Standalone file properties (only if file wasn't already written? Standalone props after PUT is safe: open/change_prop/close)
-    for (size_t idx = 0; idx < dn->file_indices.size(); idx++) {
-        CommitItem &it = drv->items[dn->file_indices[idx]];
-        if (it.kind != OP_FPROPSET && it.kind != OP_FPROPDEL) continue;
+    for (const std::string &frel : ordered_files) {
+        // Locate content op (PUT/CP) if any for this file
+        int content_op_idx = -1;
+        for (size_t idx = 0; idx < dn->file_indices.size(); idx++) {
+            int item_idx = dn->file_indices[idx];
+            const CommitItem &it = drv->items[item_idx];
+            if (it.rel == frel && (it.kind == OP_PUT || it.kind == OP_CP)) {
+                if (content_op_idx >= 0) {
+                    return svn_error_createf(SVN_ERR_BAD_FILENAME, NULL,
+                                             "Duplicate content operation (PUT/CP) for '%s' in one commit", frel.c_str());
+                }
+                content_op_idx = item_idx;
+            }
+        }
+
         bool found = false;
         svn_dirent_t *dent = NULL;
-        e = remote_stat_cached(drv->s, it.rel.c_str(), drv->stat_cache, &found, &dent, dpool);
+        e = remote_stat_cached(drv->s, frel.c_str(), drv->stat_cache, &found, &dent, dpool);
         if (e) return e;
-        if (!found) return svn_error_createf(SVN_ERR_FS_NOT_FOUND, NULL, "Cannot propset non-existent '%s'", it.rel.c_str());
+
         void *fb = NULL;
-        e = drv->ed->open_file(it.rel.c_str(), my_b, dent->created_rev, dpool, &fb);
-        if (!e) {
+        if (content_op_idx >= 0) {
+            CommitItem &it = drv->items[content_op_idx];
+            if (it.kind == OP_CP && it.src_url) {
+                if (found) {
+                    e = drv->ed->delete_entry(frel.c_str(), dent->created_rev, my_b, dpool);
+                    if (e) return e;
+                }
+                e = drv->ed->add_file(frel.c_str(), my_b, it.src_url, (svn_revnum_t)it.src_rev, dpool, &fb);
+                if (!e && it.data != NULL) {
+                    e = push_fulltext(it.data, it.len, drv->ed, fb, dpool);
+                }
+            } else {
+                // PUT (also used if CP has payload and src_url null)
+                if (found) {
+                    if (it.base_rev >= 0 && dent->created_rev > it.base_rev) {
+                        return svn_error_createf(SVN_ERR_RA_OUT_OF_DATE, NULL,
+                                                 "Out of date: '%s' modified in r%ld after your base r%ld",
+                                                 frel.c_str(), (long)dent->created_rev, (long)it.base_rev);
+                    }
+                    svn_revnum_t open_rev = (it.base_rev >= 0) ? (svn_revnum_t)it.base_rev : dent->created_rev;
+                    e = drv->ed->open_file(frel.c_str(), my_b, open_rev, dpool, &fb);
+                } else {
+                    if (it.base_rev >= 0) {
+                        return svn_error_createf(SVN_ERR_FS_NOT_FOUND, NULL,
+                                                 "Out of date: '%s' expected at base r%ld but does not exist (deleted?)", frel.c_str(), (long)it.base_rev);
+                    }
+                    e = drv->ed->add_file(frel.c_str(), my_b, NULL, SVN_INVALID_REVNUM, dpool, &fb);
+                }
+                if (!e && it.data != NULL) {
+                    e = push_fulltext(it.data, it.len, drv->ed, fb, dpool);
+                }
+            }
+        } else {
+            // Property-only change on an existing file
+            if (!found) {
+                return svn_error_createf(SVN_ERR_FS_NOT_FOUND, NULL, "Cannot propset non-existent '%s'", frel.c_str());
+            }
+            e = drv->ed->open_file(frel.c_str(), my_b, dent->created_rev, dpool, &fb);
+        }
+        if (e) return e;
+
+        // Apply all property changes for this file within the single open file handle
+        for (size_t idx = 0; idx < dn->file_indices.size(); idx++) {
+            CommitItem &it = drv->items[dn->file_indices[idx]];
+            if (it.rel != frel) continue;
+            if (it.kind != OP_FPROPSET && it.kind != OP_FPROPDEL) continue;
             svn_string_t *val = it.has_prop_val ? svn_string_ncreate(it.prop_val.data(), it.prop_val.size(), dpool) : NULL;
             e = drv->ed->change_file_prop(fb, it.prop_name.c_str(), val, dpool);
+            if (e) return e;
         }
-        if (!e) e = drv->ed->close_file(fb, NULL, dpool);
+
+        e = drv->ed->close_file(fb, NULL, dpool);
         if (e) return e;
     }
 

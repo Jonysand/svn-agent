@@ -55,10 +55,11 @@ impl SvnEngine {
         let wc_index = Arc::new(LocalWcIndex::new(cache.clone()));
         let cfg = crate::config::load_config(&data_dir);
         let root = repo_root.or_else(|| cfg.repo_root.clone()).unwrap_or_default();
-        let mut known_roots: Vec<(String, String)> = Vec::new();
-        if !root.is_empty() {
-            known_roots.push((root.clone(), root.clone()));
-        }
+        // Do NOT assume `--repo-root` equals the SVN repository root (`repos_root`).
+        // `--repo-root` is only an anchor URL (it may be a deep subdirectory or a not-yet-created path).
+        // Treating a subdirectory as `repos_root` corrupts `^/`-relative paths and authz ancestor probing.
+        // `roots_cache` entries are only populated once `repos_root()` (svn_ra_get_repos_root2) is confirmed.
+        let known_roots: Vec<(String, String)> = Vec::new();
         Ok(Arc::new(Self {
             ctx,
             cache,
@@ -183,8 +184,11 @@ impl SvnEngine {
         F: FnOnce(&RawSession) -> Result<T, String>,
     {
         let full = self.normalize_url(target_url);
-        let root = self.root_for_url(&full);
-        let key = if root.is_empty() { full.clone() } else { format!("{}|anchor", root) };
+        // Pool by the anchor URL itself, NOT by root_for_url(full):
+        // `full` may be a not-yet-created directory (e.g. committing into a new subfolder) or
+        // engine.repo_root may point to a directory that does not exist yet; borrowing from that
+        // pool would try open_session on a non-existent URL and fail before probing real ancestors.
+        let key = format!("{}|anchor", full);
         let arc = self.borrow_session_slot(&key)?;
         let guard = arc.lock().unwrap();
         let want = full.trim_end_matches('/');
@@ -648,14 +652,18 @@ impl SvnEngine {
         let u1 = self.normalize_url(url1);
         let u2 = url2.map(|u| self.normalize_url(u)).unwrap_or_else(|| u1.clone());
 
-        let is_file1 = self.is_file_url(&u1, rev1);
-        let is_file2 = if url2.is_some() { self.is_file_url(&u2, rev2) } else { is_file1 };
+        let kind1 = self.file_kind_at(&u1, rev1)?;
+        let kind2 = if url2.is_some() { self.file_kind_at(&u2, rev2)? } else { kind1 };
+        let is_file1 = kind1 == Some(1);
+        let is_file2 = kind2 == Some(1);
 
         if is_file1 || is_file2 {
             if !(is_file1 && is_file2) {
+                let desc1 = match kind1 { None => "指定 revision 下不存在".to_string(), Some(1) => "文件".to_string(), _ => "目录".to_string() };
+                let desc2 = match kind2 { None => "指定 revision 下不存在".to_string(), Some(1) => "文件".to_string(), _ => "目录".to_string() };
                 return Err(format!(
-                    "diff 两端节点类型不一致（一端是文件、另一端是目录）：{} (is_file={}) vs {} (is_file={})",
-                    u1, is_file1, u2, is_file2
+                    "diff 两端节点类型不一致或某端不存在：{} ({}) vs {} ({})",
+                    u1, desc1, u2, desc2
                 ));
             }
             let b1 = if rev1 >= 0 { self.with_session_at(&u1, |s| s.get_file(&u1, rev1).map(|(b, _)| b)) } else { self.cat(&u1, -1).map(|(b, _, _, _)| b) }?;
@@ -682,10 +690,19 @@ impl SvnEngine {
         diff_urls(&self.ctx, &u1, rev1, &u2, rev2, depth, use_git, ignore_props, ignore_anc)
     }
 
+    pub(crate) fn file_kind_at(&self, url: &str, rev: i64) -> Result<Option<i64>, String> {
+        self.with_session_at(url, |s| s.stat(url, rev)).map(|v| {
+            let exists = v.get("exists").and_then(|x| x.as_bool()).unwrap_or(false);
+            if exists {
+                v.get("kind").and_then(|k| k.as_i64())
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn is_file_url(&self, url: &str, rev: i64) -> bool {
-        self.with_session_at(url, |s| s.stat(url, rev))
-            .map(|v| v.get("kind").and_then(|k| k.as_i64()) == Some(1))
-            .unwrap_or(false)
+        self.file_kind_at(url, rev).ok().flatten() == Some(1)
     }
 
     fn diff_label(&self, url: &str) -> String {
@@ -888,29 +905,33 @@ impl SvnEngine {
         if let Some(r) = self.cached_root_for(sample_url) {
             return r;
         }
-        // Try opening session directly at sample_url (usually an authorized subtree)
-        if let Ok(s) = self.ctx.open_session(sample_url) {
-            if let Ok(rr) = s.repos_root() {
-                if !rr.is_empty() {
+        // Walk from sample_url up through its ancestors until a session opens and reports `repos_root`.
+        // Handles sample_url being a not-yet-created directory: `open_session` fails with E160013 on it,
+        // so fall back to its closest readable ancestor to obtain the real repository root.
+        let mut cur = crate::commit_plan::trim_url(sample_url);
+        loop {
+            if let Ok(rr) = self.ctx.open_session(&cur).and_then(|s| s.repos_root()) {
+                if !rr.trim().is_empty() {
                     let r = rr.trim_end_matches('/').to_string();
-                    self.roots_cache.lock().unwrap().push((sample_url.to_string(), r.clone()));
+                    self.roots_cache.lock().unwrap().push((cur.clone(), r.clone()));
+                    self.roots_cache.lock().unwrap().push((crate::commit_plan::trim_url(sample_url), r.clone()));
                     return r;
                 }
             }
-        }
-        // Walk up from sample_url until a session can open and report repos_root
-        let mut cur = crate::commit_plan::trim_url(sample_url);
-        loop {
             let p = crate::commit_plan::url_parent(&cur);
-            if p.len() >= cur.len() || p.len() <= 8 { break; }
-            if let Ok(s) = self.ctx.open_session(&p) {
-                if let Ok(rr) = s.repos_root() {
-                    if !rr.is_empty() {
-                        return rr.trim_end_matches('/').to_string();
-                    }
+            if p == cur || p.len() <= 8 || p.len() >= cur.len() || !cur.contains("://") { break; }
+            cur = p;
+        }
+        if !self.repo_root.is_empty() {
+            let anchor = crate::commit_plan::trim_url(&self.repo_root);
+            if let Ok(rr) = self.ctx.open_session(&anchor).and_then(|s| s.repos_root()) {
+                if !rr.is_empty() {
+                    let r = rr.trim_end_matches('/').to_string();
+                    self.roots_cache.lock().unwrap().push((anchor, r.clone()));
+                    self.roots_cache.lock().unwrap().push((crate::commit_plan::trim_url(sample_url), r.clone()));
+                    return r;
                 }
             }
-            cur = p;
         }
         self.repo_root.clone()
     }
