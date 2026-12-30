@@ -25,10 +25,10 @@ pub fn read_server_info(data_dir: &Path) -> Option<ReviewServerInfo> {
 /// Open a local `.html` file via ShellExecuteW (Windows) / xdg-open (Linux/macOS). Never starts an HTTP server.
 pub fn open_file_in_browser(path: &Path) -> bool {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw_str = canon.to_string_lossy().to_string();
-    let clean_path = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str).replace('/', "\\");
     #[cfg(windows)]
     unsafe {
+        let raw_str = canon.to_string_lossy().to_string();
+        let clean_path = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str).replace('/', "\\");
         use std::os::windows::ffi::OsStrExt;
         unsafe extern "system" {
             fn ShellExecuteW(
@@ -45,11 +45,25 @@ pub fn open_file_in_browser(path: &Path) -> bool {
         let r = ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 5);
         return (r as usize) > 32;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let path_str = clean_path.replace('\\', "/");
-        let url = format!("file://{}", path_str);
-        std::process::Command::new("xdg-open").arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
+        return std::process::Command::new("open")
+            .arg(&canon)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        return std::process::Command::new("xdg-open")
+            .arg(&canon)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok();
     }
 }
 

@@ -386,7 +386,7 @@ impl ReviewStore {
                         continue;
                     }
                     let rel = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    let lp = wc_path.join(rel.replace('/', "\\"));
+                    let lp = wc_path.join(rel);
                     if let Some(nk) = f.get("new_blob").and_then(|v| v.as_str()) {
                         if !nk.is_empty() {
                             if let Some(b) = self.load_blob(id, nk) {

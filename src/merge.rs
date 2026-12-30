@@ -890,7 +890,7 @@ impl SvnEngine {
         let dir_paths: Vec<PathBuf> = parent_dirs
             .iter()
             .filter(|s| !s.is_empty())
-            .map(|s| wc_path.join(s.replace('/', "\\")))
+            .map(|s| wc_path.join(s))
             .collect();
         if !dir_paths.is_empty() {
             wc_update(&self.ctx, &dir_paths, 0, true, true, -1)?;
@@ -898,7 +898,7 @@ impl SvnEngine {
 
         let file_paths: Vec<PathBuf> = rel_files
             .iter()
-            .map(|s| wc_path.join(s.replace('/', "\\")))
+            .map(|s| wc_path.join(s))
             .collect();
         if !file_paths.is_empty() {
             wc_update(&self.ctx, &file_paths, 1, true, true, -1)?;

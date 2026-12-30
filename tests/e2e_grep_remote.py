@@ -9,8 +9,13 @@ import shutil
 import subprocess
 import tempfile
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
 
 def run(cmd, **kw):
@@ -42,7 +47,7 @@ def main():
         repo = os.path.join(tmp, "repo")
         r = run(["svnadmin", "create", repo])
         assert r.returncode == 0, r.stderr
-        url = "file:///" + repo.replace("\\", "/")
+        url = __file_uri__(repo)
 
         wc_co = os.path.join(tmp, "wc_co")
         r = run(["svn", "checkout", url, wc_co, "--quiet"])

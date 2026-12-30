@@ -25,6 +25,43 @@ fn open_flag(args: &Value, default_val: bool) -> bool {
     args.get("open").or_else(|| args.get("open_browser")).and_then(|v| v.as_bool()).unwrap_or(default_val)
 }
 
+/// Accept either a filesystem path or a `file://` URL and return a local PathBuf.
+pub fn local_path_from_input(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let mut unc_host = false;
+        let path_part = if let Some(after_localhost) = rest.strip_prefix("localhost/") {
+            format!("/{}", after_localhost)
+        } else if rest.starts_with('/') {
+            rest.to_string()
+        } else {
+            // Non-local authority: file://server/share on Windows is a UNC path.
+            unc_host = true;
+            format!("//{}", rest)
+        };
+        let no_query = path_part.split(['?', '#']).next().unwrap_or(&path_part);
+        let decoded = percent_encoding::percent_decode_str(no_query).decode_utf8_lossy();
+        #[cfg(windows)]
+        {
+            let s = decoded.replace('/', "\\");
+            if unc_host {
+                return std::path::PathBuf::from(format!("\\\\{}", s.trim_start_matches('\\')));
+            }
+            let trimmed_s = s.trim_start_matches('\\');
+            if trimmed_s.as_bytes().get(1) == Some(&b':') {
+                return std::path::PathBuf::from(trimmed_s);
+            }
+            return std::path::PathBuf::from(s);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = unc_host;
+            return std::path::PathBuf::from(decoded.into_owned());
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
 pub fn review_html_file_url(store: &ReviewStore, id: &str) -> String {
     let meta = store.get_meta(id).unwrap_or_else(|_| serde_json::json!({"id": id}));
     let p = bundle::default_html_path(store, &meta);
@@ -35,6 +72,7 @@ pub fn path_to_file_url(p: &std::path::Path) -> String {
     const PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
         .add(b' ')
         .add(b'"')
+        .add(b'%')
         .add(b'#')
         .add(b'<')
         .add(b'>')
@@ -43,9 +81,20 @@ pub fn path_to_file_url(p: &std::path::Path) -> String {
         .add(b'{')
         .add(b'}');
     let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let raw = canon.to_string_lossy().replace('\\', "/");
-    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw).to_string();
-    format!("file:///{}", percent_encoding::utf8_percent_encode(&stripped, PATH_ENCODE_SET))
+    #[cfg(windows)]
+    {
+        let raw = canon.to_string_lossy().replace('\\', "/");
+        let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+        if let Some(unc) = stripped.strip_prefix("//") {
+            return format!("file://{}", percent_encoding::utf8_percent_encode(unc, PATH_ENCODE_SET));
+        }
+        format!("file:///{}", percent_encoding::utf8_percent_encode(stripped, PATH_ENCODE_SET))
+    }
+    #[cfg(not(windows))]
+    {
+        let raw = canon.to_string_lossy();
+        format!("file://{}", percent_encoding::utf8_percent_encode(&raw, PATH_ENCODE_SET))
+    }
 }
 
 pub fn open_review_view(store: &ReviewStore, id: &str, open_browser: bool) -> Result<Value, String> {
@@ -544,14 +593,14 @@ pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, 
     let store = ReviewStore::new(engine.clone());
     let open_browser = open_flag(args, true);
     if let Some(fp) = args.get("review_file").or_else(|| args.get("file")).and_then(|v| v.as_str()) {
-        let p = std::path::PathBuf::from(fp);
+        let p = local_path_from_input(fp);
         if !p.is_file() {
             return Err(format!("HTML 审阅文件不存在: {}", p.display()));
         }
         let canon = std::fs::canonicalize(&p).unwrap_or(p);
         let clean_str = canon.to_string_lossy().strip_prefix(r"\\?\").map(|s| s.to_string()).unwrap_or_else(|| canon.to_string_lossy().to_string());
         let abs = std::path::PathBuf::from(&clean_str);
-        let file_url = format!("file:///{}", clean_str.replace('\\', "/"));
+        let file_url = path_to_file_url(&abs);
         let opened = if open_browser { server::open_file_in_browser(&abs) } else { false };
         return Ok(json!({
             "review_file": abs.to_string_lossy(),
@@ -575,4 +624,24 @@ pub fn open_review_tool(engine: &Arc<SvnEngine>, args: &Value) -> Result<Value, 
         "pending_reviews": items,
         "server_running": false,
     }))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn path_to_file_url_roundtrip_with_spaces_and_unicode() {
+        let dir = std::env::temp_dir().join(format!("svn agent 测试 {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("review 示例.html");
+        std::fs::write(&p, b"ok").unwrap();
+        let url = path_to_file_url(&p);
+        assert!(url.starts_with("file:///"), "unexpected url: {}", url);
+        assert!(url.contains("%20") && !url.contains(' '));
+        let back = local_path_from_input(&url);
+        assert_eq!(std::fs::canonicalize(back).unwrap(), std::fs::canonicalize(&p).unwrap());
+        assert_eq!(local_path_from_input("plain.html"), std::path::PathBuf::from("plain.html"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

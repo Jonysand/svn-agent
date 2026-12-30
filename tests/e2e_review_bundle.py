@@ -9,8 +9,13 @@ import shutil
 import subprocess
 import tempfile
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
 
 def cli(args, expect_ok=True, timeout=60):
@@ -51,7 +56,7 @@ def main():
     try:
         repo = os.path.join(work, "repo")
         subprocess.run(["svnadmin", "create", repo], check=True, timeout=30)
-        root_url = "file:///" + repo.replace("\\", "/")
+        root_url = __file_uri__(repo)
 
         # 1. Seed repository
         base_ops = [
@@ -83,6 +88,9 @@ def main():
         assert not os.path.exists(os.path.join(data_dir1, "review_server.json")), "review_server.json must not exist after --no-open"
         rurl = str(create_res.get("review_url") or "")
         assert rurl.startswith("file:///") and rurl.endswith(".html"), f"review_url must be a file:// URL to .html, got {rurl}"
+        # Passing the file:// URL directly as review_file must work too
+        via_url = cli(["--compact", "--data-dir", data_dir2, "review", "show", "--file", rurl, "--brief"])
+        assert via_url.get("id") == create_res["review_id"], via_url
         from urllib.parse import unquote, urlparse
         parsed_u = urlparse(rurl)
         decoded_path = unquote(parsed_u.path)

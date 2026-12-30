@@ -43,15 +43,14 @@
 #include <svn_dirent_uri.h>
 #include <svn_wc.h>
 #include <svn_version.h>
-#include <svn_editor.h>
 
+#ifdef _WIN32
+#include <svn_editor.h>
 extern "C" {
 svn_error_t *svn_ra__register_editor_shim_callbacks(svn_ra_session_t *session, svn_delta_shim_callbacks_t *callbacks);
 svn_delta_shim_callbacks_t *svn_client__get_shim_callbacks(svn_wc_context_t *wc_ctx, apr_hash_t *relpath_map, apr_pool_t *result_pool);
 const svn_version_t *svn_subr_version(void);
 }
-
-#ifdef _WIN32
 #include <windows.h>
 #define SHIM_EXPORT extern "C" __declspec(dllexport)
 #else
@@ -67,17 +66,25 @@ struct ShContext {
     std::string password;
     bool non_interactive = true;
     bool trust_all_certs = false;
+    // Serializes WC mutations and shared-state client operations.
+    std::mutex client_mutex;
 };
 
 struct ShSession {
-    ShContext *ctx = nullptr;
     apr_pool_t *pool = nullptr;
     apr_pool_t *scratch = nullptr;
+    apr_hash_t *cfg = nullptr;
     svn_ra_session_t *ra = nullptr;
     std::string url;
+    std::string config_dir;
+    std::string username;
+    std::string password;
+    bool non_interactive = true;
+    bool trust_all_certs = false;
 };
 
 std::once_flag &sh_init_flag();
+std::mutex &global_open_mutex();
 char *sh_format_err(svn_error_t *err);
 char *sh_dup_cstr(const char *s);
 char *sh_dup_buf(const char *data, size_t len, size_t *out_len = nullptr);

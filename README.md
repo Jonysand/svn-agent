@@ -4,7 +4,7 @@
 
 > **核心目标**：不 checkout 完整分支、不逐个 `export`，让 AI Agent 按需高速阅读任意分支代码；修改代码时**不 checkout 直接原子提交**（带并发乐观锁保护）；合并时**完全不 checkout（纯内存三方合并）**，或在工具自带的**极小稀疏工作副本**上调用官方 `svn merge` 引擎，绝不动你的用户工作副本；提交前可先生成**审阅单（Review Sheet）**在浏览器中审阅 diff、批注、改代码、解决冲突，确认后再提交。
 
-纯 **Rust + C++17** 原生实现，运行时**不依赖 Python**、**不 fork `svn.exe` / `svnmucc.exe`**。
+纯 **Rust + C++17** 原生实现，运行时**不依赖 Python**、**不 fork `svn.exe` / `svnmucc.exe`**（支持 **Windows** 与 **macOS**，Apple Silicon 与 Intel 均可从源码构建）。
 
 ---
 
@@ -14,9 +14,9 @@
 
 `svn-agent` 的做法：
 
-1. **直接链接本机 TortoiseSVN 原生 `libsvn_tsvn.dll`**（SVN 1.16，内置 serf WebDAV 客户端与全部 RA / diff / mergeinfo API）。在 Windows 上通过读取 PE 导出表自动生成 `.def` 和导入库 `.lib`。
+1. **直接链接本机原生 Subversion 库**：Windows 直接链接 TortoiseSVN 的 `libsvn_tsvn.dll`（SVN 1.16，通过 PE 导出表自动生成 `.lib` 导入库）；macOS 直接链接 Homebrew `subversion` 的 `libsvn_*-1.dylib` 与 `libapr*`（优先使用本机安装的同版本头文件保证 ABI 一致），内置 serf WebDAV 客户端与全部 RA / diff / mergeinfo API。
 2. **进程内 RA Session 长连接池**：按仓库根缓存复用 HTTPS keep-alive 连接，`reparent()` 零网络切换路径；开启常驻守护进程或 MCP 常驻会话后，多数请求只需 **1 个 HTTP RTT（~10–20ms）**。如果传的是完整仓库内文件/目录 URL，**未配置 `repo_root` 时也能自动发现所属仓库根**。
-3. **原生认证缓存复用**：调用官方 `svn_cmdline_create_auth_baton2`，自动使用 `%APPDATA%\Subversion\auth` 下已有的凭据缓存（Wincrypt DPAPI），无需在工具里保存密码。内部自签名证书支持 `trust_all_certs`（可在 shim 中调整）。
+3. **原生认证缓存复用**：调用官方 `svn_cmdline_create_auth_baton2`，自动使用 Subversion 用户配置目录（Windows `%APPDATA%\Subversion\auth`，macOS `~/.subversion/auth`）下已有的凭据缓存，无需在工具里保存密码。内部自签名证书支持 `trust_all_certs`（可在 shim 中调整）。
 4. **内容寻址缓存（CAS）与不可变版本缓存**：拉过的文件内容按哈希写入本地 CAS；显式请求历史版本时直接命中本地磁盘。本地已有的 SVN 工作副本 `.svn/wc.db` **仅以只读 `mode=ro&immutable=1` 方式**读取元数据与 SHA1 校验和用于加速，**绝不修改用户工作副本、绝不触发 textbase 回写**。
 5. **直接驱动 RA Commit Editor（与 `svnmucc` 同一底层机制）**：
    - 支持 `put` / `mkdir` / `rm` / `cp` / `propset` / `propdel` 混合在**一次原子事务**提交。
@@ -47,6 +47,63 @@
 ---
 
 ## 3. 构建与安装
+
+### 3.0 macOS（Homebrew Subversion）
+
+#### 前置条件
+- macOS（Apple Silicon arm64 或 Intel x86_64），已安装 Xcode Command Line Tools（`xcode-select --install`）
+- Rust stable（`rustup` 或 Homebrew）
+- Homebrew 的 `subversion`（会自动带上 `apr`、`apr-util` 及对应开发头文件和动态库）：
+  ```bash
+  brew install subversion
+  ```
+  说明：macOS 系统自带（或 Xcode 内）的 `svn` 是精简运行时，通常不含 C 头文件与开发用动态库，无法用于编译原生桥接；请使用 `brew install subversion`。默认支持 Intel `/usr/local` 与 Apple Silicon `/opt/homebrew` 前缀，非标准安装位置可通过环境变量 `SVNAGENT_SVN_PREFIX` / `SVNAGENT_SVN_INCLUDE_DIR` / `SVNAGENT_SVN_LIB_DIR` 指定。
+
+#### 一键构建与安装
+```bash
+# 1. 编译 release 二进制（也可直接 cargo build --release）
+python3 build.py
+
+# 2. 安装到 ~/Library/Application Support/SvnCliForAgent/bin（目录名与 Windows 版保持一致）
+#    可用 SVNAGENT_INSTALL_DIR 覆盖安装目录
+python3 install.py --path
+# 可选：同时注册到 Codex MCP
+python3 install.py --path --codex-mcp
+```
+
+#### 接入 MCP 客户端（macOS）
+```bash
+# Codex CLI（若已通过 install.py --path 加入 PATH，也可直接写 svn-agent）
+codex mcp add svn-agent -- "$HOME/Library/Application Support/SvnCliForAgent/bin/svn-agent" mcp
+```
+或在 `~/.codex/config.toml`：
+```toml
+[mcp_servers.svn-agent]
+command = '/Users/<YourUser>/Library/Application Support/SvnCliForAgent/bin/svn-agent'
+args = ["mcp"]
+```
+Claude Code / Cursor / 标准 MCP JSON：
+```bash
+claude mcp add svn-agent -- "$HOME/Library/Application Support/SvnCliForAgent/bin/svn-agent" mcp
+```
+```json
+{
+  "mcpServers": {
+    "svn-agent": {
+      "type": "stdio",
+      "command": "/Users/<YourUser>/Library/Application Support/SvnCliForAgent/bin/svn-agent",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+也可以直接把仓库内编译产物 `target/release/svn-agent` 配给任意 MCP 客户端（无需安装步骤）。`scripts/launcher.sh` 是面向 Unix/macOS 的 stdio 自更新启动器（预编译包上传 Release 后可用 `SVNAGENT_PKG_SHA256` 启用 SHA-256 强校验）；macOS 本地直接从源码构建最省事可靠，首次审阅打开浏览器走系统 `open`。
+
+#### macOS 数据与配置目录
+- 默认数据目录：`~/Library/Application Support/SvnCliForAgent`（与 Windows `%LOCALAPPDATA%\SvnCliForAgent` 等价；可用全局 `--data-dir` 或环境变量 `SVNAGENT_DATA_DIR` 覆盖）
+- 配置文件：`<data_dir>/config.json`（例如 `~/Library/Application Support/SvnCliForAgent/config.json`）
+- 本地工作副本搜索：`wc_search_roots` 中填 macOS 路径（如 `"/Users/<你>/work"`）；环境变量 `SVNAGENT_WC_ROOTS` 在 macOS/Linux 下同时支持 `:`、`,` 分隔。
+- 诊断命令：`otool -L target/release/svn-agent` 可确认所有 `libsvn_*-1.0.dylib` / `libapr` 均指向 Homebrew 绝对路径（已内置 rpath，不依赖 `DYLD_LIBRARY_PATH`）。
 
 ### 3.1 前置条件（Windows）
 - Rust stable（MSVC toolchain）与 Visual Studio C++ 构建工具（含 `lib.exe` / `link.exe` / Windows SDK）
@@ -105,6 +162,7 @@ args = ["mcp"]
 如需配置默认仓库根、默认工作 URL、自动搜索本地工作副本的根目录、或提交说明（commit message）的格式校验（例如部分仓库要求提交说明带工单号前缀），可创建配置文件：
 
 - 默认路径：`%LOCALAPPDATA%\SvnCliForAgent\config.json`（即 `<data_dir>/config.json`，`<data_dir>` 可通过全局 `--data-dir` 或环境变量 `SVNAGENT_DATA_DIR` 修改）
+- macOS 默认路径：`~/Library/Application Support/SvnCliForAgent/config.json`（同样支持 `--data-dir` / `SVNAGENT_DATA_DIR` 覆盖）
 - 也可通过环境变量 `SVNAGENT_CONFIG` 指定任意配置文件路径。
 
 参考 [`config.example.json`](config.example.json)：
@@ -392,4 +450,4 @@ SVNAGENT_BENCH_URL=https://svn.example.com/repos/myproject/trunk/src py -3 tests
 
 本项目代码采用 MIT License（见 `LICENSE`）。
 
-`native/include/` 下包含 Apache Subversion 与 Apache Portable Runtime (APR) 的 C 头文件，用于与 `libsvn_tsvn.dll` ABI 匹配编译，遵循 **Apache License 2.0**（见 `NOTICE` 与 `native/include/` 内各文件头部版权声明）。运行时依赖的 `libsvn_tsvn.dll` / `libapr_tsvn.dll` / `libaprutil_tsvn.dll` 来自用户本机安装的 TortoiseSVN，本仓库不分发这些二进制文件。
+`native/include/` 下包含 Apache Subversion 与 Apache Portable Runtime (APR) 的 C 头文件（Windows 版），用于与 `libsvn_tsvn.dll` ABI 匹配编译，遵循 **Apache License 2.0**（见 `NOTICE` 与 `native/include/` 内各文件头部版权声明）。运行时依赖的 Subversion 库来自用户本机安装：Windows 使用 TortoiseSVN 的 `libsvn_tsvn.dll` / `libapr_tsvn.dll` / `libaprutil_tsvn.dll`；macOS 使用 Homebrew Subversion 的 `libsvn_*-1.dylib` 与本机对应头文件。本仓库不分发这些二进制文件。

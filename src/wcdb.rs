@@ -52,7 +52,8 @@ impl LocalWcIndex {
                 v.push(r.clone());
             }
             if let Ok(env_roots) = std::env::var("SVNAGENT_WC_ROOTS") {
-                for p in env_roots.split([';', ',']) {
+                let sep = if cfg!(windows) { ';' } else { ':' };
+                for p in env_roots.split([sep, ',']) {
                     let t = p.trim();
                     if !t.is_empty() {
                         v.push(PathBuf::from(t));

@@ -139,27 +139,37 @@ pub fn init_svn_env() {
     static INIT: Once = Once::new();
     INIT.call_once(|| unsafe {
         shim_init();
-        // Ensure TortoiseSVN DLL directory is searched for its dependencies (intl3_tsvn, libsasl, etc.)
-        let svn_bin = default_svn_bin();
-        if svn_bin.exists() {
-            let wide: Vec<u16> = svn_bin.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe extern "system" {
-                fn SetDllDirectoryW(path: *const u16) -> i32;
-                fn SetDefaultDllDirectories(flags: u32) -> i32;
-                fn AddDllDirectory(path: *const u16) -> *mut c_void;
+        #[cfg(windows)]
+        {
+            // Ensure TortoiseSVN DLL directory is searched for its dependencies (intl3_tsvn, libsasl, etc.)
+            let svn_bin = default_svn_bin();
+            if svn_bin.exists() {
+                let wide: Vec<u16> = svn_bin.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe extern "system" {
+                    fn SetDllDirectoryW(path: *const u16) -> i32;
+                    fn AddDllDirectory(path: *const u16) -> *mut c_void;
+                }
+                AddDllDirectory(wide.as_ptr());
+                SetDllDirectoryW(wide.as_ptr());
             }
-            // LoadLibraryEx flags already resolved dependencies of statically linked DLLs at process start via PE import table.
-            // Adding DLL directory helps any dynamically loaded modules (e.g., iconv/sasl).
-            AddDllDirectory(wide.as_ptr());
-            SetDllDirectoryW(wide.as_ptr());
         }
     });
 }
 
+#[cfg(windows)]
 pub fn default_svn_bin() -> PathBuf {
     std::env::var("SVNAGENT_SVN_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("SVNAGENT_DEFAULT_SVN_BIN")))
+}
+
+#[inline]
+fn local_path_for_svn(p: &std::path::Path) -> String {
+    if cfg!(windows) {
+        p.to_string_lossy().replace('/', "\\")
+    } else {
+        p.to_string_lossy().into_owned()
+    }
 }
 
 pub unsafe fn take_err(err_ptr: *mut c_char) -> String {
@@ -668,7 +678,7 @@ pub fn mergeinfo_log(ctx: &SvnContext, src_url: &str, tgt_url: &str, finding_mer
 
 pub fn wc_checkout(ctx: &SvnContext, url: &str, local_path: &std::path::Path, depth: i32, rev: i64) -> Result<i64, String> {
     let cu = CString::new(url).map_err(|e| e.to_string())?;
-    let cl = CString::new(local_path.to_string_lossy().replace('/', "\\")).map_err(|e| e.to_string())?;
+    let cl = CString::new(local_path_for_svn(local_path)).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
     let p = unsafe { shim_wc_checkout(ctx.ptr, cu.as_ptr(), cl.as_ptr(), depth, rev, &mut err) };
     if p.is_null() {
@@ -679,7 +689,7 @@ pub fn wc_checkout(ctx: &SvnContext, url: &str, local_path: &std::path::Path, de
 }
 
 pub fn wc_update(ctx: &SvnContext, paths: &[PathBuf], depth: i32, sticky: bool, make_parents: bool, rev: i64) -> Result<Vec<i64>, String> {
-    let cpaths: Vec<CString> = paths.iter().map(|p| CString::new(p.to_string_lossy().replace('/', "\\")).unwrap()).collect();
+    let cpaths: Vec<CString> = paths.iter().map(|p| CString::new(local_path_for_svn(p)).unwrap()).collect();
     let ptrs: Vec<*const c_char> = cpaths.iter().map(|p| p.as_ptr()).collect();
     let mut err: *mut c_char = std::ptr::null_mut();
     let p = unsafe { shim_wc_update(ctx.ptr, ptrs.as_ptr(), ptrs.len() as c_int, depth, sticky as c_int, make_parents as c_int, rev, &mut err) };
@@ -692,7 +702,7 @@ pub fn wc_update(ctx: &SvnContext, paths: &[PathBuf], depth: i32, sticky: bool, 
 
 pub fn wc_merge_ranges(ctx: &SvnContext, src_url: &str, ranges: &[(i64, i64)], target_wcpath: &std::path::Path, depth: i32, dry_run: bool, ignore_mergeinfo: bool) -> Result<(), String> {
     let cu = CString::new(src_url).map_err(|e| e.to_string())?;
-    let ct = CString::new(target_wcpath.to_string_lossy().replace('/', "\\")).map_err(|e| e.to_string())?;
+    let ct = CString::new(local_path_for_svn(target_wcpath)).map_err(|e| e.to_string())?;
     let mut flat: Vec<i64> = Vec::with_capacity(ranges.len() * 2);
     for (s, e) in ranges {
         flat.push(*s);
@@ -710,7 +720,7 @@ pub fn wc_merge_ranges(ctx: &SvnContext, src_url: &str, ranges: &[(i64, i64)], t
 }
 
 pub fn wc_status(ctx: &SvnContext, path: &std::path::Path, depth: i32) -> Result<Vec<serde_json::Value>, String> {
-    let cp = CString::new(path.to_string_lossy().replace('/', "\\")).map_err(|e| e.to_string())?;
+    let cp = CString::new(local_path_for_svn(path)).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
     let p = unsafe { shim_wc_status(ctx.ptr, cp.as_ptr(), depth, &mut err) };
     if p.is_null() {
@@ -721,7 +731,7 @@ pub fn wc_status(ctx: &SvnContext, path: &std::path::Path, depth: i32) -> Result
 }
 
 pub fn wc_commit(ctx: &SvnContext, paths: &[PathBuf], log_msg: &str, depth: i32) -> Result<serde_json::Value, String> {
-    let cpaths: Vec<CString> = paths.iter().map(|p| CString::new(p.to_string_lossy().replace('/', "\\")).unwrap()).collect();
+    let cpaths: Vec<CString> = paths.iter().map(|p| CString::new(local_path_for_svn(p)).unwrap()).collect();
     let ptrs: Vec<*const c_char> = cpaths.iter().map(|p| p.as_ptr()).collect();
     let cm = CString::new(log_msg).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
@@ -783,7 +793,7 @@ extern "C" {
 }
 
 pub fn wc_revert(ctx: &SvnContext, path: &std::path::Path, recursive: bool) -> Result<(), String> {
-    let cp = CString::new(path.to_string_lossy().replace('/', "\\")).map_err(|e| e.to_string())?;
+    let cp = CString::new(local_path_for_svn(path)).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
     let p = unsafe { shim_wc_revert(ctx.ptr, cp.as_ptr(), recursive as c_int, &mut err) };
     if p.is_null() {
@@ -794,7 +804,7 @@ pub fn wc_revert(ctx: &SvnContext, path: &std::path::Path, recursive: bool) -> R
 }
 
 pub fn wc_cleanup(ctx: &SvnContext, path: &std::path::Path) -> Result<(), String> {
-    let cp = CString::new(path.to_string_lossy().replace('/', "\\")).map_err(|e| e.to_string())?;
+    let cp = CString::new(local_path_for_svn(path)).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
     let p = unsafe { shim_wc_cleanup(ctx.ptr, cp.as_ptr(), &mut err) };
     if p.is_null() {
@@ -809,7 +819,7 @@ extern "C" {
 }
 
 pub fn wc_resolve_paths(ctx: &SvnContext, paths: &[PathBuf], choice: &str) -> Result<(), String> {
-    let cpaths: Vec<CString> = paths.iter().map(|p| CString::new(p.to_string_lossy().replace('/', "\\")).unwrap()).collect();
+    let cpaths: Vec<CString> = paths.iter().map(|p| CString::new(local_path_for_svn(p)).unwrap()).collect();
     let ptrs: Vec<*const c_char> = cpaths.iter().map(|p| p.as_ptr()).collect();
     let cc = CString::new(choice).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();

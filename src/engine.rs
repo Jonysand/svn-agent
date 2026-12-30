@@ -489,7 +489,7 @@ impl SvnEngine {
             if let Some(wc) = self.wc_index.find_covering_wc(&url) {
                 let rel_wc = url.strip_prefix(&(wc.wc_url.clone() + "/")).unwrap_or("").to_string();
                 if let Some(row) = self.wc_index.query_file(&wc, &rel_wc) {
-                    let local_path = wc.wc_root.join(row.local_relpath.replace('/', "\\"));
+                    let local_path = wc.wc_root.join(&row.local_relpath);
                     if let Ok(data) = std::fs::read(&local_path) {
                         let sha = format!("{:x}", Sha1::digest(&data));
                         if sha.eq_ignore_ascii_case(&row.sha1_hex) {
@@ -550,7 +550,7 @@ impl SvnEngine {
                     if rev == wc.base_rev {
                         let rel_wc = full_u.strip_prefix(&(wc.wc_url.clone() + "/")).unwrap_or("");
                         if let Some(row) = self.wc_index.query_file(&wc, rel_wc) {
-                            let local_p = wc.wc_root.join(row.local_relpath.replace('/', "\\"));
+                            let local_p = wc.wc_root.join(&row.local_relpath);
                             if let Ok(data) = std::fs::read(&local_p) {
                                 if format!("{:x}", Sha1::digest(&data)).eq_ignore_ascii_case(&row.sha1_hex) {
                                     pre_filled[i] = Some(json!({

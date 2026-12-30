@@ -45,7 +45,24 @@ pub fn read_daemon_info(data_dir: &Path) -> Option<DaemonInfo> {
 fn write_daemon_info(data_dir: &Path, info: &DaemonInfo) -> Result<(), String> {
     fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
     let s = serde_json::to_string_pretty(info).map_err(|e| e.to_string())?;
-    fs::write(daemon_info_path(data_dir), s).map_err(|e| e.to_string())
+    let p = daemon_info_path(data_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&p)
+            .map_err(|e| e.to_string())?;
+        f.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(p, s).map_err(|e| e.to_string())
+    }
 }
 
 pub fn try_daemon_request(data_dir: &Path, method: &str, params: &Value, timeout: Duration) -> Result<Value, String> {
@@ -128,19 +145,34 @@ pub fn ensure_daemon_running(repo_root: Option<&str>, data_dir: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
+    let _ = fs::create_dir_all(data_dir);
+    let abs_data_dir = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(data_dir)).unwrap_or_else(|_| data_dir.to_path_buf())
+    };
     let mut cmd = Command::new(exe);
     cmd.arg("daemon").arg("run");
     if let Some(rr) = repo_root {
         cmd.arg("--repo-root").arg(rr);
     }
-    cmd.arg("--data-dir").arg(data_dir);
+    cmd.arg("--data-dir").arg(&abs_data_dir);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
+    cmd.current_dir("/");
+    #[cfg(unix)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        use std::os::unix::process::CommandExt;
+        unsafe extern "C" {
+            fn setsid() -> i32;
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     if cmd.spawn().is_err() {
         return false;

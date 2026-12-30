@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-One-click build helper for svn-agent (Windows MSVC + Rust).
-Automatically locates Visual Studio Build Tools via vswhere and sets INCLUDE/LIB/PATH,
-then runs `cargo build --release`. No manual vcvars prompt required.
+One-click build helper for svn-agent.
+On Windows: locates Visual Studio Build Tools via vswhere and sets INCLUDE/LIB/PATH.
+On macOS/Linux: ensures Homebrew/MacPorts subversion prefix is discoverable, then runs cargo.
+Runtime does NOT depend on Python.
 """
 import os
+import shutil
 import subprocess
 import sys
 
@@ -31,6 +33,26 @@ def find_kit_ver():
     return "10.0.19041.0"
 
 def main():
+    if sys.platform != "win32":
+        env = os.environ.copy()
+        extra_paths = []
+        if shutil.which("brew"):
+            try:
+                r = subprocess.run(["brew", "--prefix", "subversion"], capture_output=True, text=True, timeout=15)
+                svn_prefix = r.stdout.strip()
+                if r.returncode == 0 and svn_prefix:
+                    env.setdefault("SVNAGENT_SVN_PREFIX", svn_prefix)
+                    extra_paths.append(os.path.join(svn_prefix, "bin"))
+            except Exception:
+                pass
+            brew_bin = os.path.dirname(shutil.which("brew"))
+            extra_paths.append(brew_bin)
+        env["PATH"] = os.pathsep.join(extra_paths + [env.get("PATH", "")])
+        cmd = ["cargo", "build", "--release"] + sys.argv[1:]
+        print("Running:", " ".join(cmd), flush=True)
+        r = subprocess.run(cmd, cwd=PROJ, env=env)
+        sys.exit(r.returncode)
+
     vs = find_vs_install()
     msvc_root = os.path.join(vs, "VC", "Tools", "MSVC")
     msvc_ver = sorted(os.listdir(msvc_root))[-1]

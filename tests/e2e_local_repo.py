@@ -5,8 +5,13 @@ import subprocess
 import tempfile
 import time
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 import os
 PY_URL = os.environ.get("SVNAGENT_TEST_REMOTE_URL", "")
 OL_URL = os.environ.get("SVNAGENT_TEST_REMOTE_BRANCH_URL", "")
@@ -88,7 +93,7 @@ def test_remote_readonly_and_safe_abort():
 def build_local_repo(work):
     repo_path = os.path.join(work, "repo")
     subprocess.run(["svnadmin", "create", repo_path], check=True, timeout=30)
-    root_url = "file:///" + repo_path.replace("\\", "/")
+    root_url = __file_uri__(repo_path)
     # Build initial tree via zero-WC commit_ops itself! This also tests mkdir + put + propset in one atomic commit!
     ops = [
         {"action": "mkdir", "path": "trunk"},

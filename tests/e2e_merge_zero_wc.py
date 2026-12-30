@@ -9,8 +9,13 @@ import shutil
 import subprocess
 import tempfile
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
 
 def cli(args, data_dir, expect_ok=True, timeout=60):
@@ -47,16 +52,25 @@ def cat_bytes(url, data_dir):
     from urllib.parse import urlparse, unquote
     parsed = urlparse(url)
     assert parsed.scheme == "file", "test only supports file:// URLs"
-    local_fs_path = unquote(parsed.path).lstrip("/")
+    local_fs_path = unquote(parsed.path)
+    if os.name == "nt":
+        local_fs_path = local_fs_path.lstrip("/")
+    local_fs_path = os.path.normpath(local_fs_path)
     # Find repo root containing db/revprops (walk up)
     probe = local_fs_path
-    while probe and probe not in ("C:\\", "C:/"):
+    repo_root = None
+    while probe:
         if os.path.isdir(os.path.join(probe, "db", "revprops")):
-            rel = local_fs_path[len(probe):].lstrip("\\/").replace("\\", "/")
+            rel = os.path.relpath(local_fs_path, probe).replace("\\", "/")
             repo_root = probe
             break
-        probe = os.path.dirname(probe.rstrip("\\/"))
+        parent = os.path.dirname(probe.rstrip("\\/"))
+        if parent == probe:
+            break
+        probe = parent
     else:
+        raise AssertionError("repo root not found for " + url)
+    if not repo_root or not os.path.isdir(os.path.join(repo_root, "db", "revprops")):
         raise AssertionError("repo root not found for " + url)
     out = subprocess.run(["svnlook", "cat", repo_root, rel], capture_output=True, timeout=60)
     assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
@@ -71,7 +85,7 @@ def main():
     try:
         repo = os.path.join(work, "repo")
         subprocess.run(["svnadmin", "create", repo], check=True, timeout=30)
-        root_url = "file:///" + repo.replace("\\", "/")
+        root_url = __file_uri__(repo)
         src_url = root_url + "/trunk"
         dst_url = root_url + "/branches/online"
 

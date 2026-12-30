@@ -4,8 +4,13 @@ import shutil
 import subprocess
 import tempfile
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
 
 def run_cli(data_dir, args, expect_ok=True, repo_root=None):
@@ -36,7 +41,7 @@ def test_offline_review_lifecycle():
         print("=== [0] Local isolated SVN repository setup (NO HTTP review server) ===")
         repo_dir = os.path.join(work, "repo")
         subprocess.run(["svnadmin", "create", repo_dir], check=True, capture_output=True, timeout=30)
-        root_url = "file:///" + repo_dir.replace("\\", "/")
+        root_url = __file_uri__(repo_dir)
         run_cli(data_dir, [
             "call", "commit",
             json.dumps({
@@ -163,7 +168,7 @@ def test_sparse_and_local_wc_reviews():
     try:
         rd = os.path.join(work, "repo")
         subprocess.run(["svnadmin", "create", rd], check=True, capture_output=True)
-        ru = "file:///" + rd.replace("\\", "/")
+        ru = __file_uri__(rd)
         run_cli(data_dir, ["call", "commit", json.dumps({
             "base_url": ru, "message": "init",
             "ops": [

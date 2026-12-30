@@ -510,7 +510,7 @@ pub fn extract_json_from_html(html: &str) -> Result<Value, String> {
 }
 
 pub fn load_bundle_from_file(path_str: &str) -> Result<LoadedBundle, String> {
-    let path = PathBuf::from(path_str.trim().trim_matches('"'));
+    let path = crate::review::local_path_from_input(path_str);
     if !path.is_file() {
         return Err(format!("审阅 HTML 文件不存在: {}", path.display()));
     }

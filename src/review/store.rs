@@ -991,6 +991,6 @@ fn sparse_local_path(meta: &Value, f: &Value) -> Option<PathBuf> {
     if wc.is_empty() || rel.is_empty() {
         return None;
     }
-    Some(PathBuf::from(wc).join(rel.replace('/', "\\")))
+    Some(PathBuf::from(wc).join(rel))
 }
 

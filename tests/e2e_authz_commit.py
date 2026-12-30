@@ -12,8 +12,13 @@ import subprocess
 import tempfile
 import time
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
 
 class LocalSvnserve:
@@ -23,7 +28,7 @@ class LocalSvnserve:
         self.work = work_dir
         self.repo = os.path.join(work_dir, "repo")
         self.data_dir = os.path.join(work_dir, "agent_data")
-        self.root_url = self.file_url = "file:///" + self.repo.replace("\\", "/")
+        self.root_url = self.file_url = __file_uri__(self.repo)
         subprocess.run(["svnadmin", "create", self.repo], check=True)
 
         seed_ops = [
@@ -243,23 +248,36 @@ def main():
             "open": False,
         })
         p_html = p_create["review_html_path"]
-        bat_path = os.path.join(env.repo, "hooks", "pre-commit.bat")
-        with open(bat_path, "w", encoding="ascii", newline="\r\n") as hf:
-            hf.write(
-                "@echo off\r\n"
-                "set \"REPOS=%~1\"\r\n"
-                "set \"TXN=%~2\"\r\n"
-                "svnlook changed -t \"%TXN%\" \"%REPOS%\" | findstr /i \"blocked_sub\" >nul\r\n"
-                "if %errorlevel%==0 (\r\n"
-                "  echo blocked_by_test_precommit_hook 1>&2\r\n"
-                "  exit /b 1\r\n"
-                ")\r\n"
-                "exit /b 0\r\n"
-            )
-        svnlook = "C:\\Program Files\\TortoiseSVN\\bin\\svnlook.exe"
-        # Use absolute svnlook path in hook so PATH is not required by svnserve child process
-        content_bat = open(bat_path, "r").read().replace("svnlook changed", '"%s" changed' % svnlook)
-        open(bat_path, "w").write(content_bat)
+        svnlook = shutil.which("svnlook") or (
+            "C:\\Program Files\\TortoiseSVN\\bin\\svnlook.exe"
+            if os.path.isfile("C:\\Program Files\\TortoiseSVN\\bin\\svnlook.exe")
+            else "C:\\Program Files\\Subversion\\bin\\svnlook.exe"
+        )
+        if os.name == "nt":
+            hook_path = os.path.join(env.repo, "hooks", "pre-commit.bat")
+            with open(hook_path, "w", encoding="ascii", newline="\r\n") as hf:
+                hf.write(
+                    "@echo off\r\n"
+                    f'"{svnlook}" changed -t "%~2" "%~1" | findstr /i "blocked_sub" >nul\r\n'
+                    "if %errorlevel%==0 (\r\n"
+                    "  echo blocked_by_test_precommit_hook 1>&2\r\n"
+                    "  exit /b 1\r\n"
+                    ")\r\n"
+                    "exit /b 0\r\n"
+                )
+        else:
+            hook_path = os.path.join(env.repo, "hooks", "pre-commit")
+            with open(hook_path, "w", encoding="utf-8", newline="\n") as hf:
+                hf.write(
+                    "#!/bin/sh\n"
+                    f'"{svnlook}" changed -t "$2" "$1" | grep -qi "blocked_sub"\n'
+                    "if [ $? -eq 0 ]; then\n"
+                    "  echo blocked_by_test_precommit_hook 1>&2\n"
+                    "  exit 1\n"
+                    "fi\n"
+                    "exit 0\n"
+                )
+            os.chmod(hook_path, 0o755)
 
         rc, p_err = env.call("review_commit", {"review_file": p_html, "approve_first": True}, check=False)
         assert rc != 0 or p_err.get("committed") is not True, (rc, p_err)
@@ -274,7 +292,7 @@ def main():
         assert inc_paths == [root + "/blocked_sub/b.txt"], (inc_paths, err_text[:600])
 
         # Remove pre-commit hook and retry the exact same HTML -> should commit ONLY the remaining file
-        os.remove(bat_path)
+        os.remove(hook_path)
         _, retry_res = env.call("review_commit", {"review_file": p_html, "approve_first": True}, check=True)
         assert retry_res.get("committed") is True, retry_res
         assert env.admin_cat(root + "/blocked_sub/b.txt") == "committed on retry\n"

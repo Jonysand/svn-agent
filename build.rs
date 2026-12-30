@@ -128,9 +128,222 @@ fn make_import_lib(def_path: &Path, out_lib: &Path) {
     assert!(status.success(), "lib.exe failed for {}", def_path.display());
 }
 
+fn brew_prefix(formula: &str) -> Option<PathBuf> {
+    let out = Command::new("brew").args(["--prefix", formula]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        let p = PathBuf::from(s);
+        if p.is_dir() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+fn find_subdir_with_file(prefixes: &[PathBuf], rel_subdir: &str, marker: &str) -> Option<PathBuf> {
+    for p in prefixes {
+        let d = p.join(rel_subdir);
+        if d.join(marker).is_file() {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn configure_unix_svn(out_dir: &Path, target_os: &str) {
+    let mut prefixes: Vec<PathBuf> = Vec::new();
+    for key in ["SVNAGENT_SVN_PREFIX", "SVNAGENT_SVN_BIN"] {
+        if let Ok(v) = env::var(key) {
+            let p = PathBuf::from(v);
+            if p.is_dir() {
+                prefixes.push(p.clone());
+                if p.file_name().map(|n| n == "bin").unwrap_or(false) {
+                    if let Some(parent) = p.parent() {
+                        prefixes.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(p) = brew_prefix("subversion") {
+        prefixes.push(p);
+    }
+    for cand in [
+        "/opt/homebrew/opt/subversion",
+        "/usr/local/opt/subversion",
+        "/opt/local",
+        "/usr/local",
+        "/usr",
+    ] {
+        prefixes.push(PathBuf::from(cand));
+    }
+
+    let svn_include = if let Ok(v) = env::var("SVNAGENT_SVN_INCLUDE_DIR") {
+        let p = PathBuf::from(v);
+        assert!(p.join("svn_ra.h").is_file(), "svn_ra.h not found in {}", p.display());
+        p
+    } else {
+        let mut inc_candidates: Vec<PathBuf> = Vec::new();
+        for p in &prefixes {
+            inc_candidates.push(p.join("include/subversion-1"));
+            inc_candidates.push(p.join("include/subversion-2"));
+            inc_candidates.push(p.join("include"));
+        }
+        inc_candidates
+            .into_iter()
+            .find(|d| d.join("svn_ra.h").is_file() && d.join("svn_client.h").is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "Subversion development headers not found on {}. Install them first (macOS: `brew install subversion`), or set SVNAGENT_SVN_INCLUDE_DIR / SVNAGENT_SVN_PREFIX.",
+                    target_os
+                )
+            })
+    };
+
+    let svn_lib = if let Ok(v) = env::var("SVNAGENT_SVN_LIB_DIR") {
+        PathBuf::from(v)
+    } else {
+        let lib_dir = find_subdir_with_file(&prefixes, "lib", "libsvn_client-1.dylib")
+            .or_else(|| find_subdir_with_file(&prefixes, "lib", "libsvn_client-1.so"))
+            .or_else(|| find_subdir_with_file(&prefixes, "lib64", "libsvn_client-1.so"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "Subversion shared libraries (libsvn_client-1) not found. Set SVNAGENT_SVN_LIB_DIR or SVNAGENT_SVN_PREFIX."
+                )
+            });
+        lib_dir
+    };
+
+    let mut apr_prefixes: Vec<PathBuf> = Vec::new();
+    if let Ok(v) = env::var("SVNAGENT_APR_PREFIX") {
+        apr_prefixes.push(PathBuf::from(v));
+    }
+    if let Some(p) = brew_prefix("apr") {
+        apr_prefixes.push(p);
+    }
+    for cand in ["/opt/homebrew/opt/apr", "/usr/local/opt/apr", "/opt/local", "/usr/local", "/usr"] {
+        apr_prefixes.push(PathBuf::from(cand));
+    }
+    let apr_include = if let Ok(v) = env::var("SVNAGENT_APR_INCLUDE_DIR") {
+        PathBuf::from(v)
+    } else {
+        find_subdir_with_file(&apr_prefixes, "include/apr-1", "apr.h")
+            .or_else(|| find_subdir_with_file(&apr_prefixes, "include", "apr.h"))
+            .unwrap_or_else(|| panic!("APR headers (apr.h) not found. Install apr or set SVNAGENT_APR_INCLUDE_DIR."))
+    };
+    let apr_lib_dir = find_subdir_with_file(&apr_prefixes, "lib", "libapr-1.dylib")
+        .or_else(|| find_subdir_with_file(&apr_prefixes, "lib", "libapr-1.so"));
+
+    let mut apu_prefixes: Vec<PathBuf> = Vec::new();
+    if let Ok(v) = env::var("SVNAGENT_APR_UTIL_PREFIX") {
+        apu_prefixes.push(PathBuf::from(v));
+    }
+    if let Some(p) = brew_prefix("apr-util") {
+        apu_prefixes.push(p);
+    }
+    for cand in ["/opt/homebrew/opt/apr-util", "/usr/local/opt/apr-util", "/opt/local", "/usr/local", "/usr"] {
+        apu_prefixes.push(PathBuf::from(cand));
+    }
+    let apu_include = if let Ok(v) = env::var("SVNAGENT_APR_UTIL_INCLUDE_DIR") {
+        PathBuf::from(v)
+    } else {
+        find_subdir_with_file(&apu_prefixes, "include/apr-1", "apu.h")
+            .or_else(|| find_subdir_with_file(&apu_prefixes, "include", "apu.h"))
+            .unwrap_or_else(|| panic!("APR-util headers (apu.h) not found. Install apr-util or set SVNAGENT_APR_UTIL_INCLUDE_DIR."))
+    };
+    let apu_lib_dir = find_subdir_with_file(&apu_prefixes, "lib", "libaprutil-1.dylib")
+        .or_else(|| find_subdir_with_file(&apu_prefixes, "lib", "libaprutil-1.so"));
+
+    let fallback_bin = svn_bin_dir_fallback();
+    let svn_bin_dir = prefixes
+        .iter()
+        .map(|p| p.join("bin"))
+        .find(|d| d.join("svn").is_file())
+        .unwrap_or_else(|| PathBuf::from(&fallback_bin));
+    println!("cargo:rustc-env=SVNAGENT_DEFAULT_SVN_BIN={}", svn_bin_dir.display());
+    println!("cargo:rerun-if-env-changed=SVNAGENT_SVN_PREFIX");
+    println!("cargo:rerun-if-env-changed=SVNAGENT_SVN_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=SVNAGENT_SVN_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=SVNAGENT_APR_PREFIX");
+    println!("cargo:rerun-if-env-changed=SVNAGENT_APR_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=SVNAGENT_APR_UTIL_PREFIX");
+    println!("cargo:rerun-if-env-changed=SVNAGENT_APR_UTIL_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=SVNAGENT_SVN_BIN");
+
+    println!("cargo:rustc-link-search=native={}", svn_lib.display());
+    for lib in [
+        "svn_client-1",
+        "svn_ra-1",
+        "svn_wc-1",
+        "svn_delta-1",
+        "svn_diff-1",
+        "svn_subr-1",
+    ] {
+        if target_os == "macos" {
+            println!("cargo:rustc-link-lib=dylib={}", lib);
+        } else {
+            println!("cargo:rustc-link-lib={}", lib);
+        }
+    }
+    if let Some(d) = &apr_lib_dir {
+        println!("cargo:rustc-link-search=native={}", d.display());
+    }
+    if let Some(d) = &apu_lib_dir {
+        println!("cargo:rustc-link-search=native={}", d.display());
+    }
+    if target_os == "macos" {
+        println!("cargo:rustc-link-lib=dylib=apr-1");
+        println!("cargo:rustc-link-lib=dylib=aprutil-1");
+        for rpath in std::iter::once(&svn_lib).chain(apr_lib_dir.iter()).chain(apu_lib_dir.iter()) {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", rpath.display());
+        }
+    } else {
+        println!("cargo:rustc-link-lib=apr-1");
+        println!("cargo:rustc-link-lib=aprutil-1");
+    }
+
+    let _ = out_dir;
+    // Do NOT include native/include on non-Windows: it contains Win32-generated apr.h/apu.h
+    // whose type layouts and macros are ABI-incompatible with Unix APR.
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++17")
+        .file("native/shim_core.cpp")
+        .file("native/shim_commit.cpp")
+        .include(&svn_include)
+        .include(&apr_include)
+        .include(&apu_include)
+        .warnings(false);
+    build.flag_if_supported("-Wno-deprecated-declarations");
+    build.compile("svn_agent_shim");
+}
+
+fn svn_bin_dir_fallback() -> String {
+    if let Ok(path) = env::var("PATH") {
+        for d in env::split_paths(&path) {
+            if d.join("svn").is_file() {
+                return d.to_string_lossy().to_string();
+            }
+        }
+    }
+    "/usr/bin".to_string()
+}
+
 fn main() {
-    let _manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    if target_os != "windows" {
+        configure_unix_svn(&out_dir, &target_os);
+        emit_common_build_metadata();
+        return;
+    }
 
     let mut svn_bin = env::var("SVNAGENT_SVN_BIN").unwrap_or_else(|_| r"C:\Program Files\TortoiseSVN\bin".to_string());
     let mut search_dirs = vec![PathBuf::from(&svn_bin)];
@@ -190,10 +403,13 @@ fn main() {
         .define("_CRT_SECURE_NO_WARNINGS", None)
         .compile("svn_agent_shim");
 
+    emit_common_build_metadata();
+}
+
+fn emit_common_build_metadata() {
     println!("cargo:rerun-if-changed=native/shim_core.cpp");
     println!("cargo:rerun-if-changed=native/shim_commit.cpp");
     println!("cargo:rerun-if-changed=native/shim_internal.h");
-    println!("cargo:rerun-if-changed=native/include");
     println!("cargo:rerun-if-changed=src/review/ui.html");
     println!("cargo:rerun-if-changed=src/review/bundle_ui.js");
 
@@ -201,7 +417,13 @@ fn main() {
     let mut code_hash: u64 = 1469598103934665603;
     let mut src_files: Vec<PathBuf> = Vec::new();
     collect_files_rec(&PathBuf::from("src"), &mut src_files);
-    collect_files_rec(&PathBuf::from("native"), &mut src_files);
+    for entry in ["native/shim_core.cpp", "native/shim_commit.cpp", "native/shim_internal.h"] {
+        src_files.push(PathBuf::from(entry));
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=native/include");
+        collect_files_rec(&PathBuf::from("native/include"), &mut src_files);
+    }
     src_files.sort();
     for p in &src_files {
         if let Ok(bytes) = fs::read(p) {

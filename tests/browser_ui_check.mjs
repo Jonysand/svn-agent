@@ -2,13 +2,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PROJ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const EXE = path.join(PROJ, 'target', 'release', 'svn-agent.exe');
-const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const BROWSER = fs.existsSync(EDGE) ? EDGE : CHROME;
+const EXE = path.join(PROJ, 'target', 'release', process.platform === 'win32' ? 'svn-agent.exe' : 'svn-agent');
+const BROWSER_CANDIDATES = process.platform === 'darwin' ? [
+  process.env.CHROME_BIN || '',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+] : [
+  process.env.CHROME_BIN || '',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+];
+const BROWSER = BROWSER_CANDIDATES.find(p => p && fs.existsSync(p)) || BROWSER_CANDIDATES.find(Boolean) || '';
 
 function runCli(dataDir, args, repoRoot) {
   const full = ['--compact', '--data-dir', dataDir];
@@ -67,7 +76,7 @@ class CDP {
   }
 }
 
-function fileUrl(p) { return 'file:///' + p.replace(/\\/g, '/'); }
+function fileUrl(p) { return pathToFileURL(p).href; }
 
 async function main() {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'svn-ui-check-'));
@@ -77,7 +86,7 @@ async function main() {
   fs.mkdirSync(shotsDir, { recursive: true });
   fs.mkdirSync(dataDir, { recursive: true });
   execFileSync('svnadmin', ['create', repoDir]);
-  const rootUrl = 'file:///' + repoDir.replace(/\\/g, '/');
+  const rootUrl = pathToFileURL(repoDir).href;
 
   const baseContent = [
     '"""Batch manifest helper for demo project."""', '',
@@ -195,7 +204,7 @@ async function main() {
     }
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '02_split_diff.png'));
-    fs.copyFileSync(path.join(shotsDir, '02_split_diff.png'), path.join(PROJ, 'docs', 'review_split_diff.png'));
+    if (process.env.UPDATE_DOCS_SCREENSHOTS === '1') fs.copyFileSync(path.join(shotsDir, '02_split_diff.png'), path.join(PROJ, 'docs', 'review_split_diff.png'));
 
     console.log('[2] Font settings (default 14px, yahei/SF Mono, switch, persistence)...');
     const fontCheck = await cdp.eval(`(async () => {
@@ -221,7 +230,7 @@ async function main() {
     await sleep(100);
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '09_font_popover.png'));
-    fs.copyFileSync(path.join(shotsDir, '09_font_popover.png'), path.join(PROJ, 'docs', 'review_font_settings.png'));
+    if (process.env.UPDATE_DOCS_SCREENSHOTS === '1') fs.copyFileSync(path.join(shotsDir, '09_font_popover.png'), path.join(PROJ, 'docs', 'review_font_settings.png'));
     await cdp.eval(`closeFontPopover();`);
 
     console.log('[3] Diff navigation (buttons, shortcuts, cross-file wrap)...');
@@ -275,7 +284,7 @@ async function main() {
     if (hsCheck.overflowA < 200 || hsCheck.aLeft < 200 || hsCheck.bLeft < 100 || hsCheck.inlineScroll < 200) throw new Error('horizontal scroll failed');
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '10_horizontal_scrolled_split.png'));
-    fs.copyFileSync(path.join(shotsDir, '10_horizontal_scrolled_split.png'), path.join(PROJ, 'docs', 'review_horizontal_scroll.png'));
+    if (process.env.UPDATE_DOCS_SCREENSHOTS === '1') fs.copyFileSync(path.join(shotsDir, '10_horizontal_scrolled_split.png'), path.join(PROJ, 'docs', 'review_horizontal_scroll.png'));
 
     console.log('[5] Cross-branch branch_compare read-only HTML & CLI commit flow...');
     const trunkDir = rootUrl + '/trunk';
@@ -300,7 +309,7 @@ async function main() {
     await sleep(80);
     await cleanDomForScreenshot();
     await cdp.screenshot(path.join(shotsDir, '08_branch_compare_readonly.png'));
-    fs.copyFileSync(path.join(shotsDir, '08_branch_compare_readonly.png'), path.join(PROJ, 'docs', 'review_branch_compare.png'));
+    if (process.env.UPDATE_DOCS_SCREENSHOTS === '1') fs.copyFileSync(path.join(shotsDir, '08_branch_compare_readonly.png'), path.join(PROJ, 'docs', 'review_branch_compare.png'));
 
     if (errs.length) throw new Error('Runtime exceptions occurred: ' + errs.join(' || '));
     console.log('ALL OFFLINE HTML UI BROWSER E2E CHECKS PASSED!');

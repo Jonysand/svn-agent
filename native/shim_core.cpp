@@ -11,6 +11,11 @@ std::once_flag &sh_init_flag() {
     return flag;
 }
 
+std::mutex &global_open_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 char *sh_format_err(svn_error_t *err) {
     if (!err) return nullptr;
     std::string s;
@@ -366,6 +371,7 @@ SHIM_EXPORT void shim_init(void) {
 
 SHIM_EXPORT void *shim_context_create(const char *config_dir, const char *username, const char *password,
                                       int non_interactive, int trust_all_certs, char **err_out) {
+    std::lock_guard<std::mutex> open_lk(global_open_mutex());
     shim_init();
     ShContext *ctx = new ShContext();
     if (config_dir) ctx->config_dir = config_dir;
@@ -405,9 +411,21 @@ SHIM_EXPORT void shim_context_free(void *ctx_h) {
 
 SHIM_EXPORT void *shim_session_open(void *ctx_h, const char *url, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
+    // Serializing handshake/auth protects:
+    //  - macOS Keychain SecKeychain* dispatch_once init on first credential lookup;
+    //  - Cyrus SASL plugin global init (crammd5, etc.);
+    //  - shared ~/.subversion/auth cache files.
+    // Established sessions perform network I/O on their own pools/connections without this lock.
+    std::lock_guard<std::mutex> open_lk(global_open_mutex());
     ShSession *s = new ShSession();
-    s->ctx = ctx;
-    apr_pool_create(&s->pool, ctx->pool);
+    // Independent root pool (parent = NULL): never linked into ctx->pool's child list,
+    // so apr_pool_create / apr_pool_destroy on sibling sessions from different threads never race.
+    apr_pool_create(&s->pool, NULL);
+    s->config_dir = ctx->config_dir;
+    s->username = ctx->username;
+    s->password = ctx->password;
+    s->non_interactive = ctx->non_interactive;
+    s->trust_all_certs = ctx->trust_all_certs;
     s->scratch = svn_pool_create(s->pool);
     const char *in_url = url ? url : "";
     const char *canon_url = in_url;
@@ -418,11 +436,30 @@ SHIM_EXPORT void *shim_session_open(void *ctx_h, const char *url, char **err_out
         }
     }
     s->url = canon_url;
-    svn_ra_callbacks2_t *cbs = NULL;
-    svn_error_t *e = svn_ra_create_callbacks(&cbs, s->pool);
+
+    // Per-session cfg hash copy and per-session auth_baton:
+    // libsvn auth_baton and svn_ra_reparent must never be shared across concurrent sessions.
+    s->cfg = NULL;
+    svn_error_t *e = svn_config_get_config(&s->cfg, ctx->config_dir.empty() ? NULL : ctx->config_dir.c_str(), s->pool);
+    svn_auth_baton_t *ab = NULL;
     if (!e) {
-        cbs->auth_baton = ctx->client_ctx->auth_baton;
-        e = svn_ra_open5(&s->ra, NULL, NULL, canon_url, NULL, cbs, NULL, ctx->cfg, s->pool);
+        svn_config_t *cfg_c = (svn_config_t *)apr_hash_get(s->cfg, SVN_CONFIG_CATEGORY_CONFIG, APR_HASH_KEY_STRING);
+        e = svn_cmdline_create_auth_baton2(&ab, ctx->non_interactive ? TRUE : FALSE,
+                                          ctx->username.empty() ? NULL : ctx->username.c_str(),
+                                          ctx->password.empty() ? NULL : ctx->password.c_str(),
+                                          ctx->config_dir.empty() ? NULL : ctx->config_dir.c_str(),
+                                          FALSE,
+                                          ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
+                                          ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
+                                          ctx->trust_all_certs ? TRUE : FALSE, cfg_c, NULL, NULL, s->pool);
+    }
+    svn_ra_callbacks2_t *cbs = NULL;
+    if (!e) {
+        e = svn_ra_create_callbacks(&cbs, s->pool);
+    }
+    if (!e) {
+        cbs->auth_baton = ab;
+        e = svn_ra_open5(&s->ra, NULL, NULL, canon_url, NULL, cbs, NULL, s->cfg, s->pool);
     }
     if (e) {
         if (err_out) *err_out = sh_format_err(e);
@@ -442,6 +479,7 @@ SHIM_EXPORT void shim_session_free(void *sess_h) {
 
 SHIM_EXPORT int shim_session_reparent(void *sess_h, const char *url, char **err_out) {
     ShSession *s = (ShSession *)sess_h;
+    std::lock_guard<std::mutex> open_lk(global_open_mutex());
     const char *canon_url = url ? url : "";
     if (strstr(canon_url, "://") != NULL) {
         const char *cu = svn_uri_canonicalize(canon_url, s->scratch);
@@ -1143,8 +1181,20 @@ static std::mutex &client_diff_mutex() {
 
 static svn_error_t *make_isolated_client_ctx(ShContext *ctx, apr_pool_t *tp, svn_client_ctx_t **out_ctx) {
     svn_client_ctx_t *c = NULL;
-    SVN_ERR(svn_client_create_context2(&c, ctx->cfg, tp));
-    c->auth_baton = ctx->client_ctx->auth_baton;
+    apr_hash_t *cfg = NULL;
+    SVN_ERR(svn_config_get_config(&cfg, ctx->config_dir.empty() ? NULL : ctx->config_dir.c_str(), tp));
+    SVN_ERR(svn_client_create_context2(&c, cfg, tp));
+    svn_config_t *cfg_c = (svn_config_t *)apr_hash_get(cfg, SVN_CONFIG_CATEGORY_CONFIG, APR_HASH_KEY_STRING);
+    svn_auth_baton_t *ab = NULL;
+    SVN_ERR(svn_cmdline_create_auth_baton2(&ab, ctx->non_interactive ? TRUE : FALSE,
+                                          ctx->username.empty() ? NULL : ctx->username.c_str(),
+                                          ctx->password.empty() ? NULL : ctx->password.c_str(),
+                                          ctx->config_dir.empty() ? NULL : ctx->config_dir.c_str(),
+                                          FALSE,
+                                          ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
+                                          ctx->trust_all_certs ? TRUE : FALSE, ctx->trust_all_certs ? TRUE : FALSE,
+                                          ctx->trust_all_certs ? TRUE : FALSE, cfg_c, NULL, NULL, tp));
+    c->auth_baton = ab;
     *out_ctx = c;
     return SVN_NO_ERROR;
 }
@@ -1216,12 +1266,12 @@ svn_error_t *diff_sum_receiver(const svn_client_diff_summarize_t *s, void *baton
 }
 
 struct TimeoutBaton {
-    volatile LONG cancelled;
+    std::atomic<int> cancelled;
 };
 
 svn_error_t *timeout_cancel_func(void *baton) {
     TimeoutBaton *tb = (TimeoutBaton *)baton;
-    if (tb && InterlockedCompareExchange(&tb->cancelled, 0, 0) != 0) {
+    if (tb && tb->cancelled.load(std::memory_order_relaxed) != 0) {
         return svn_error_create(SVN_ERR_CANCELLED, NULL, "operation timed out");
     }
     return SVN_NO_ERROR;
@@ -1246,7 +1296,7 @@ SHIM_EXPORT char *shim_diff_summarize(void *ctx_h, const char *url1, int64_t rev
     sh_make_opt_rev(&r2, (svn_revnum_t)rev2, true);
 
     TimeoutBaton tb;
-    tb.cancelled = 0;
+    tb.cancelled.store(0, std::memory_order_relaxed);
     std::atomic<bool> done{false};
     std::thread timer([&]() {
         int ms = timeout_ms > 0 ? timeout_ms : 30000;
@@ -1255,7 +1305,7 @@ SHIM_EXPORT char *shim_diff_summarize(void *ctx_h, const char *url1, int64_t rev
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
             if (done.load(std::memory_order_relaxed)) return;
         }
-        InterlockedExchange(&tb.cancelled, 1);
+        tb.cancelled.store(1, std::memory_order_relaxed);
     });
 
     client_ctx->cancel_func = timeout_cancel_func;
@@ -1339,7 +1389,11 @@ SHIM_EXPORT char *shim_diff_strings(const char *a_data, size_t a_len, const char
 
 SHIM_EXPORT char *shim_blame(void *ctx_h, const char *url, int64_t peg_rev, int64_t start_rev, int64_t end_rev, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     std::string js = "[";
     svn_opt_revision_t peg, start, end;
     sh_make_opt_rev(&peg, (svn_revnum_t)peg_rev, true);
@@ -1348,7 +1402,7 @@ SHIM_EXPORT char *shim_blame(void *ctx_h, const char *url, int64_t peg_rev, int6
     sh_make_opt_rev(&end, (svn_revnum_t)end_rev, true);
     svn_diff_file_options_t *opts = svn_diff_file_options_create(tp);
     svn_revnum_t sr = 0, er = 0;
-    svn_error_t *e = svn_client_blame6(&sr, &er, url, &peg, &start, &end, opts, TRUE, FALSE, blame_receiver4, &js, ctx->client_ctx, tp);
+    svn_error_t *e = svn_client_blame6(&sr, &er, url, &peg, &start, &end, opts, TRUE, FALSE, blame_receiver4, &js, client_ctx, tp);
     js += "]";
     char *res = e ? NULL : sh_dup_cstr(js.c_str());
     if (e && err_out) *err_out = sh_format_err(e);
@@ -1394,7 +1448,11 @@ SHIM_EXPORT char *shim_mergeinfo_get(void *sess_h, const char *path, int64_t rev
 // Mergeinfo log (eligible = 0, merged = 1) using official svn_client_mergeinfo_log2 with timeout-friendly parameters
 SHIM_EXPORT char *shim_mergeinfo_log(void *ctx_h, const char *src_url, const char *tgt_url, int finding_merged, int limit, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     LogCollector lc;
     svn_opt_revision_t peg_s, peg_t, sstart, send;
     sh_make_opt_rev(&peg_s, -1, true);
@@ -1403,7 +1461,7 @@ SHIM_EXPORT char *shim_mergeinfo_log(void *ctx_h, const char *src_url, const cha
     memset(&send, 0, sizeof(send)); send.kind = svn_opt_revision_unspecified;
     svn_error_t *e = svn_client_mergeinfo_log2(finding_merged ? TRUE : FALSE, tgt_url, &peg_t, src_url, &peg_s,
                                                &sstart, &send, log_receiver, &lc, FALSE /* discover_changed_paths */,
-                                               svn_depth_infinity, NULL, ctx->client_ctx, tp);
+                                               svn_depth_infinity, NULL, client_ctx, tp);
     lc.json += "]";
     char *res = e ? NULL : sh_dup_cstr(lc.json.c_str());
     if (e && err_out) *err_out = sh_format_err(e);
@@ -1417,12 +1475,16 @@ SHIM_EXPORT char *shim_mergeinfo_log(void *ctx_h, const char *src_url, const cha
 // Checkout URL with given depth into local_abs_path. Returns revision string or null on error.
 SHIM_EXPORT char *shim_wc_checkout(void *ctx_h, const char *url, const char *local_abs_path, int depth, int64_t rev, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     svn_opt_revision_t orev, peg;
     sh_make_opt_rev(&orev, (svn_revnum_t)rev, true);
     peg = orev;
     svn_revnum_t result_rev = 0;
-    svn_error_t *e = svn_client_checkout3(&result_rev, url, local_abs_path, &peg, &orev, (svn_depth_t)depth, TRUE, FALSE, ctx->client_ctx, tp);
+    svn_error_t *e = svn_client_checkout3(&result_rev, url, local_abs_path, &peg, &orev, (svn_depth_t)depth, TRUE, FALSE, client_ctx, tp);
     char *out = e ? NULL : sh_dup_cstr(std::to_string((long long)result_rev).c_str());
     if (e && err_out) *err_out = sh_format_err(e);
     apr_pool_destroy(tp);
@@ -1431,14 +1493,18 @@ SHIM_EXPORT char *shim_wc_checkout(void *ctx_h, const char *url, const char *loc
 
 SHIM_EXPORT char *shim_wc_update(void *ctx_h, const char **paths, int n_paths, int depth, int sticky_depth, int make_parents, int64_t rev, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     apr_array_header_t *arr = apr_array_make(tp, n_paths > 0 ? n_paths : 1, sizeof(const char *));
     for (int i = 0; i < n_paths; i++) APR_ARRAY_PUSH(arr, const char *) = paths[i];
     svn_opt_revision_t orev;
     sh_make_opt_rev(&orev, (svn_revnum_t)rev, true);
     apr_array_header_t *res_revs = NULL;
     svn_error_t *e = svn_client_update4(&res_revs, arr, &orev, (svn_depth_t)depth, sticky_depth ? TRUE : FALSE,
-                                        TRUE, TRUE, TRUE, make_parents ? TRUE : FALSE, ctx->client_ctx, tp);
+                                        TRUE, TRUE, TRUE, make_parents ? TRUE : FALSE, client_ctx, tp);
     std::string js = "[";
     if (res_revs) {
         for (int i = 0; i < res_revs->nelts; i++) {
@@ -1458,7 +1524,11 @@ SHIM_EXPORT char *shim_wc_update(void *ctx_h, const char **paths, int n_paths, i
 SHIM_EXPORT char *shim_wc_merge_ranges(void *ctx_h, const char *src_url, const int64_t *ranges_pairs, int n_pairs,
                                        const char *target_wcpath, int depth, int dry_run, int ignore_mergeinfo, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     apr_array_header_t *ranges = NULL;
     if (n_pairs > 0) {
         ranges = apr_array_make(tp, n_pairs, sizeof(svn_opt_revision_range_t *));
@@ -1476,7 +1546,7 @@ SHIM_EXPORT char *shim_wc_merge_ranges(void *ctx_h, const char *src_url, const i
                                           TRUE /* diff_ignore_ancestry for unrelated file paths */,
                                           FALSE /* force_delete */, FALSE /* record_only */,
                                           dry_run ? TRUE : FALSE, TRUE /* allow_mixed_rev */,
-                                          NULL, ctx->client_ctx, tp);
+                                          NULL, client_ctx, tp);
     char *out = e ? NULL : sh_dup_cstr("{\"ok\":true}");
     if (e && err_out) *err_out = sh_format_err(e);
     apr_pool_destroy(tp);
@@ -1485,12 +1555,16 @@ SHIM_EXPORT char *shim_wc_merge_ranges(void *ctx_h, const char *src_url, const i
 
 SHIM_EXPORT char *shim_wc_status(void *ctx_h, const char *path, int depth, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     std::string js = "[";
     svn_opt_revision_t rev;
     sh_make_opt_rev(&rev, -1, false); rev.kind = svn_opt_revision_working;
     svn_revnum_t rr = 0;
-    svn_error_t *e = svn_client_status6(&rr, ctx->client_ctx, path, &rev, (svn_depth_t)depth, TRUE, FALSE, TRUE, FALSE,
+    svn_error_t *e = svn_client_status6(&rr, client_ctx, path, &rev, (svn_depth_t)depth, TRUE, FALSE, TRUE, FALSE,
                                         TRUE, FALSE, NULL, status_receiver, &js, tp);
     js += "]";
     char *out = e ? NULL : sh_dup_cstr(js.c_str());
@@ -1502,17 +1576,17 @@ SHIM_EXPORT char *shim_wc_status(void *ctx_h, const char *path, int depth, char 
 // Commit explicit paths in WC (files + dirs for mergeinfo props), returns commit JSON
 SHIM_EXPORT char *shim_wc_commit(void *ctx_h, const char **paths, int n_paths, const char *log_msg, int depth, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     apr_array_header_t *arr = apr_array_make(tp, n_paths > 0 ? n_paths : 1, sizeof(const char *));
     for (int i = 0; i < n_paths; i++) APR_ARRAY_PUSH(arr, const char *) = paths[i];
-    svn_client_get_commit_log3_t old_fn = ctx->client_ctx->log_msg_func3;
-    void *old_baton = ctx->client_ctx->log_msg_baton3;
-    ctx->client_ctx->log_msg_func3 = wc_log_msg_func3;
-    ctx->client_ctx->log_msg_baton3 = (void *)log_msg;
+    client_ctx->log_msg_func3 = wc_log_msg_func3;
+    client_ctx->log_msg_baton3 = (void *)log_msg;
     struct Info { long long rev; std::string author, date; } info = {-1, "", ""};
-    svn_error_t *e = svn_client_commit6(arr, (svn_depth_t)depth, FALSE, FALSE, TRUE, FALSE, FALSE, NULL, NULL, commit_info_cb, &info, ctx->client_ctx, tp);
-    ctx->client_ctx->log_msg_func3 = old_fn;
-    ctx->client_ctx->log_msg_baton3 = old_baton;
+    svn_error_t *e = svn_client_commit6(arr, (svn_depth_t)depth, FALSE, FALSE, TRUE, FALSE, FALSE, NULL, NULL, commit_info_cb, &info, client_ctx, tp);
     std::string js = "{\"committed\":" + std::string(e ? "false" : "true");
     js += ",\"revision\":" + std::to_string(info.rev);
     js += ",\"author\":" + sh_json_escape(info.author);
@@ -1525,10 +1599,14 @@ SHIM_EXPORT char *shim_wc_commit(void *ctx_h, const char **paths, int n_paths, c
 
 SHIM_EXPORT char *shim_wc_revert(void *ctx_h, const char *path, int recursive, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     apr_array_header_t *arr = apr_array_make(tp, 1, sizeof(const char *));
     APR_ARRAY_PUSH(arr, const char *) = path;
-    svn_error_t *e = svn_client_revert2(arr, recursive ? svn_depth_infinity : svn_depth_empty, NULL, ctx->client_ctx, tp);
+    svn_error_t *e = svn_client_revert2(arr, recursive ? svn_depth_infinity : svn_depth_empty, NULL, client_ctx, tp);
     char *out = e ? NULL : sh_dup_cstr("{\"ok\":true}");
     if (e && err_out) *err_out = sh_format_err(e);
     apr_pool_destroy(tp);
@@ -1537,8 +1615,12 @@ SHIM_EXPORT char *shim_wc_revert(void *ctx_h, const char *path, int recursive, c
 
 SHIM_EXPORT char *shim_wc_cleanup(void *ctx_h, const char *path, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
-    svn_error_t *e = svn_client_cleanup(path, ctx->client_ctx, tp);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
+    svn_error_t *e = svn_client_cleanup(path, client_ctx, tp);
     char *out = e ? NULL : sh_dup_cstr("{\"ok\":true}");
     if (e && err_out) *err_out = sh_format_err(e);
     apr_pool_destroy(tp);
@@ -1547,7 +1629,11 @@ SHIM_EXPORT char *shim_wc_cleanup(void *ctx_h, const char *path, char **err_out)
 
 SHIM_EXPORT char *shim_wc_resolve_paths(void *ctx_h, const char **paths, int n_paths, const char *choice, char **err_out) {
     ShContext *ctx = (ShContext *)ctx_h;
-    apr_pool_t *tp = svn_pool_create(ctx->pool);
+    std::lock_guard<std::mutex> lk(client_diff_mutex());
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_client_ctx_t *client_ctx = NULL;
+    svn_error_t *ce = make_isolated_client_ctx(ctx, tp, &client_ctx);
+    if (ce) { if (err_out) *err_out = sh_format_err(ce); apr_pool_destroy(tp); return NULL; }
     svn_wc_conflict_choice_t cc = svn_wc_conflict_choose_merged; // --accept working / merged current working file
     if (choice) {
         if (strcmp(choice, "working") == 0 || strcmp(choice, "merged") == 0) cc = svn_wc_conflict_choose_merged;
@@ -1557,7 +1643,7 @@ SHIM_EXPORT char *shim_wc_resolve_paths(void *ctx_h, const char **paths, int n_p
     }
     for (int i = 0; i < n_paths; i++) {
         // Use depth infinity so resolving a dir resolves its conflicted children too
-        svn_error_t *e = svn_client_resolve(paths[i], svn_depth_infinity, cc, ctx->client_ctx, tp);
+        svn_error_t *e = svn_client_resolve(paths[i], svn_depth_infinity, cc, client_ctx, tp);
         if (e) {
             if (err_out) *err_out = sh_format_err(e);
             apr_pool_destroy(tp);

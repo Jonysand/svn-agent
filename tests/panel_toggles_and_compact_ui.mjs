@@ -8,13 +8,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PROJ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const EXE = path.join(PROJ, 'target', 'release', 'svn-agent.exe');
-const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const BROWSER = fs.existsSync(EDGE) ? EDGE : CHROME;
+const EXE = path.join(PROJ, 'target', 'release', process.platform === 'win32' ? 'svn-agent.exe' : 'svn-agent');
+const BROWSER_CANDIDATES = process.platform === 'darwin' ? [
+  process.env.CHROME_BIN || '',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+] : [
+  process.env.CHROME_BIN || '',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+];
+const BROWSER = BROWSER_CANDIDATES.find(p => p && fs.existsSync(p)) || BROWSER_CANDIDATES.find(Boolean) || '';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function runCli(args, dataDir, repoRoot) {
@@ -53,7 +62,7 @@ async function main() {
   const dataDir = path.join(work, 'data');
   const repoDir = path.join(work, 'repo');
   execFileSync('svnadmin', ['create', repoDir]);
-  const rootUrl = 'file:///' + repoDir.replace(/\\/g, '/');
+  const rootUrl = pathToFileURL(repoDir).href;
 
   const baseContent = Array.from({ length: 20 }, (_, i) => `line_${i + 1} = ${i + 1}`).join('\n') + '\n';
   const editContent = baseContent.replace('line_5 = 5', 'line_5 = 555 # modified').replace('line_15 = 15', 'line_15 = 1555');
@@ -104,7 +113,7 @@ async function main() {
     });
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false });
 
-    await cdp.send('Page.navigate', { url: 'file:///' + htmlA.replace(/\\/g, '/') });
+    await cdp.send('Page.navigate', { url: pathToFileURL(htmlA).href });
     await sleep(1200);
 
     console.log('[1] Simplified offline bundle contents check...');
@@ -322,13 +331,13 @@ async function main() {
     if (handoffCheck.promptText.indexOf('review_file=') === -1 || handoffCheck.promptText.indexOf('approve_first=true') === -1) throw new Error('copy prompt missing params');
     if (!handoffCheck.pathText.endsWith('.html') || handoffCheck.pathText.startsWith('file:')) throw new Error('copy path invalid: ' + handoffCheck.pathText);
 
-    await cdp.send('Page.navigate', { url: 'file:///' + htmlB.replace(/\\/g, '/') });
+    await cdp.send('Page.navigate', { url: pathToFileURL(htmlB).href });
     await sleep(1200);
     const bState = await cdp.eval(`({ title: state.review.title, files: state.review.files.length, noPending: !document.body.innerText.includes('待审阅'), verified: state.bundle.selfVerified })`);
     if (bState.title !== '第二份审阅包' || bState.files !== 1 || !bState.noPending || !bState.verified) throw new Error('second bundle loaded incorrectly');
 
     console.log('[7] File filter buttons, diff jump buttons and detail panel toggle on local HTML...');
-    await cdp.send('Page.navigate', { url: 'file:///' + htmlA.replace(/\\/g, '/') });
+    await cdp.send('Page.navigate', { url: pathToFileURL(htmlA).href });
     await sleep(1000);
     const localUiCheck = await cdp.eval(`(async () => {
       const sleep = ms => new Promise(r => setTimeout(r, ms));

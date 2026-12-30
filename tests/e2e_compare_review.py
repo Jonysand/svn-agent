@@ -8,8 +8,13 @@ import shutil
 import subprocess
 import tempfile
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
 
 def run_tool(engine_args, tool, payload):
@@ -39,7 +44,7 @@ def test_compare_diff_and_readonly_review():
     try:
         repo_path = os.path.join(work, "repo")
         subprocess.run(["svnadmin", "create", repo_path], check=True, timeout=30)
-        root_url = "file:///" + repo_path.replace("\\", "/")
+        root_url = __file_uri__(repo_path)
         engine_args = ["--repo-root", root_url, "--data-dir", os.path.join(work, "data")]
 
         ops = [

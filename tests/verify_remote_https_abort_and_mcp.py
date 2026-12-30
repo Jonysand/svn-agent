@@ -5,8 +5,13 @@ import subprocess
 import tempfile
 import time
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 REMOTE_URL = os.environ.get("SVNAGENT_TEST_REMOTE_URL", "")
 
 
@@ -74,11 +79,11 @@ def test_mcp_stdio():
         tmp_repo = tempfile.mkdtemp(prefix="svn_mcp_stdio_repo_")
         repo_path = os.path.join(tmp_repo, "repo")
         subprocess.run(["svnadmin", "create", repo_path], check=True, capture_output=True, timeout=20)
-        cat_url = "file:///" + repo_path.replace("\\", "/") + "/trunk/README"
+        cat_url = __file_uri__(repo_path) + "/trunk/README"
         data_dir = os.path.join(tmp_repo, "data")
-        cli("--repo-root", "file:///" + repo_path.replace("\\", "/"), "--data-dir", data_dir, "--compact", "call", "commit",
-            json.dumps({"base_url": "file:///" + repo_path.replace("\\", "/"), "ops": [{"action": "mkdir", "path": "trunk"}, {"action": "put", "path": "trunk/README", "content": "local MCP stdio test\nline2\nline3\n"}], "message": "init"}))
-        cat_args = ["mcp", "--repo-root", "file:///" + repo_path.replace("\\", "/"), "--data-dir", data_dir]
+        cli("--repo-root", __file_uri__(repo_path), "--data-dir", data_dir, "--compact", "call", "commit",
+            json.dumps({"base_url": __file_uri__(repo_path), "ops": [{"action": "mkdir", "path": "trunk"}, {"action": "put", "path": "trunk/README", "content": "local MCP stdio test\nline2\nline3\n"}], "message": "init"}))
+        cat_args = ["mcp", "--repo-root", __file_uri__(repo_path), "--data-dir", data_dir]
     msg1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}) + "\n"
     msg2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"
     try:

@@ -8,13 +8,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PROJ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const EXE = path.join(PROJ, 'target', 'release', 'svn-agent.exe');
-const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const BROWSER = fs.existsSync(EDGE) ? EDGE : CHROME;
+const EXE = path.join(PROJ, 'target', 'release', process.platform === 'win32' ? 'svn-agent.exe' : 'svn-agent');
+const BROWSER_CANDIDATES = process.platform === 'darwin' ? [
+  process.env.CHROME_BIN || '',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+] : [
+  process.env.CHROME_BIN || '',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+];
+const BROWSER = BROWSER_CANDIDATES.find(p => p && fs.existsSync(p)) || BROWSER_CANDIDATES.find(Boolean) || '';
 
 function runCli(args, dataDir, repoRoot) {
   const full = ['--compact', '--repo-root', repoRoot, '--data-dir', dataDir, ...args];
@@ -58,7 +67,7 @@ async function main() {
   const downloadDir = path.join(work, 'downloads');
   fs.mkdirSync(downloadDir, { recursive: true });
   execFileSync('svnadmin', ['create', repoDir]);
-  const rootUrl = 'file:///' + repoDir.replace(/\\/g, '/');
+  const rootUrl = pathToFileURL(repoDir).href;
 
   const baseA = 'def load_manifest(path):\n    with open(path) as f:\n        return f.read()\n\n' + Array.from({ length: 30 }, (_, i) => `VALUE_${i + 1} = ${i + 1}`).join('\n') + '\n';
   runCli(['call', 'commit', JSON.stringify({
@@ -108,7 +117,7 @@ async function main() {
     await cdp.send('Runtime.enable');
     await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloadDir, eventsEnabled: true });
 
-    const fileUrl = 'file:///' + htmlPath.replace(/\\/g, '/');
+    const fileUrl = pathToFileURL(htmlPath).href;
     const netUrls = [];
     ws.addEventListener('message', ev => {
       const m = JSON.parse(ev.data);
@@ -163,7 +172,7 @@ async function main() {
     if (!exportedFile) throw new Error('confirmed HTML was not downloaded to ' + downloadDir);
     console.log('  Exported file on disk:', exportedFile);
 
-    await cdp.send('Page.navigate', { url: 'file:///' + exportedFile.replace(/\\/g, '/') });
+    await cdp.send('Page.navigate', { url: pathToFileURL(exportedFile).href });
     await sleep(1200);
     const check2 = await cdp.eval(`({
       selfVerified: state.bundle && state.bundle.selfVerified,
@@ -188,7 +197,7 @@ async function main() {
     if (!bCat.content.includes('X = 1')) throw new Error('b.py should NOT be committed (unchecked in browser)');
     if (!cCat.content.includes('Y = 1')) throw new Error('c.py should NOT be committed (unchecked in browser)');
 
-    await cdp.send('Page.navigate', { url: 'file:///' + exportedFile.replace(/\\/g, '/') + '?after_commit=1' });
+    await cdp.send('Page.navigate', { url: pathToFileURL(exportedFile).href + '?after_commit=1' });
     await sleep(1200);
     const afterCommitView = await cdp.eval(`({
       selfVerified: state.bundle && state.bundle.selfVerified,

@@ -34,7 +34,7 @@ struct Cli {
     #[arg(long, global = true)]
     repo_root: Option<String>,
 
-    /// Data/cache directory (defaults to %LOCALAPPDATA%\\SvnCliForAgent)
+    /// Data/cache directory (defaults to %LOCALAPPDATA%\\SvnCliForAgent on Windows, ~/Library/Application Support/SvnCliForAgent on macOS)
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 

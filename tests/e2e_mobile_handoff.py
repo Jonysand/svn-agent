@@ -8,8 +8,13 @@ import re
 import subprocess
 import tempfile
 
+def __file_uri__(path):
+    from pathlib import Path
+    return Path(path).resolve().as_uri()
+
+
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 
 
 def run_cli(args, data_dir, repo_root, check=True):
@@ -30,7 +35,7 @@ def main():
         data_dir = os.path.join(work, "data")
         repo_dir = os.path.join(work, "repo")
         subprocess.run(["svnadmin", "create", repo_dir], check=True)
-        root_url = "file:///" + repo_dir.replace("\\", "/")
+        root_url = __file_uri__(repo_dir)
 
         def call(tool, payload, check=True):
             return run_cli(["call", tool, json.dumps(payload, ensure_ascii=False)], data_dir, root_url, check=check)

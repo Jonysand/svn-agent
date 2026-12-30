@@ -7,16 +7,27 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import time
 
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe")
+EXE = os.path.join(PROJ, "target", "release", "svn-agent.exe" if os.name == "nt" else "svn-agent")
 BASE = os.environ.get("SVNAGENT_BENCH_URL", "")
+
+
+def default_data_dir():
+    if os.environ.get("SVNAGENT_DATA_DIR"):
+        return os.environ["SVNAGENT_DATA_DIR"]
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        return os.path.join(os.environ["LOCALAPPDATA"], "SvnCliForAgent")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "SvnCliForAgent")
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share"), "svn-agent")
 
 
 def cli(*args):
     t0 = time.perf_counter()
-    p = subprocess.run([EXE, "--compact"] + list(args), capture_output=True, timeout=30)
+    p = subprocess.run([EXE, "--data-dir", default_data_dir(), "--compact"] + list(args), capture_output=True, timeout=30)
     dt = (time.perf_counter() - t0) * 1000
     out = p.stdout.decode("utf-8", "replace").strip()
     return dt, p.returncode, out[:180]
@@ -24,7 +35,7 @@ def cli(*args):
 
 def daemon_tool(port, tool, payload):
     s = socket.create_connection(("127.0.0.1", port), timeout=30)
-    info = json.loads(open(os.path.join(os.environ["LOCALAPPDATA"], "SvnCliForAgent", "daemon.json"), encoding="utf-8").read())
+    info = json.loads(open(os.path.join(default_data_dir(), "daemon.json"), encoding="utf-8").read())
     req = json.dumps({"id": 1, "token": info["token"], "method": "tool", "params": {"name": tool, "args": payload}}) + "\n"
     s.sendall(req.encode("utf-8"))
     buf = b""
@@ -50,9 +61,9 @@ def main():
         print(f"{label:12s} wall={dt:6.1f} ms rc={rc} out={out!r}")
 
     print("=== Warm daemon (reused keep-alive RA session) ===")
-    subprocess.run([EXE, "daemon", "stop"], capture_output=True, timeout=10)
-    subprocess.run([EXE, "daemon", "start"], capture_output=True, timeout=30)
-    info_path = os.path.join(os.environ["LOCALAPPDATA"], "SvnCliForAgent", "daemon.json")
+    subprocess.run([EXE, "--data-dir", default_data_dir(), "daemon", "stop"], capture_output=True, timeout=10)
+    subprocess.run([EXE, "--data-dir", default_data_dir(), "daemon", "start"], capture_output=True, timeout=30)
+    info_path = os.path.join(default_data_dir(), "daemon.json")
     port = json.load(open(info_path, encoding="utf-8"))["port"]
     cases = [
         ("ls root", "ls", {"url": BASE}),
@@ -68,7 +79,7 @@ def main():
             last = daemon_tool(port, tool, args)
             times.append((time.perf_counter() - t0) * 1000)
         print(f"{label:14s}: min={min(times):6.1f} avg={sum(times)/len(times):6.1f} ms")
-    subprocess.run([EXE, "daemon", "stop"], capture_output=True, timeout=10)
+    subprocess.run([EXE, "--data-dir", default_data_dir(), "daemon", "stop"], capture_output=True, timeout=10)
 
 
 if __name__ == "__main__":

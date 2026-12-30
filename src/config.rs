@@ -95,8 +95,9 @@ pub fn load_config(data_dir: &Path) -> AgentConfig {
         cfg.message_hint = non_empty(&v);
     }
     if let Ok(v) = std::env::var("SVNAGENT_WC_ROOTS") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
         let list: Vec<PathBuf> = v
-            .split([';', ','])
+            .split([sep, ','])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)

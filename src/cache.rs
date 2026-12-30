@@ -19,6 +19,19 @@ pub fn default_data_dir() -> PathBuf {
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(la).join("SvnCliForAgent");
     }
+    if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            return PathBuf::from(home).join("Library").join("Application Support").join("SvnCliForAgent");
+        }
+    }
+    if !cfg!(windows) {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
+            return PathBuf::from(xdg).join("svn-agent");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            return PathBuf::from(home).join(".local").join("share").join("svn-agent");
+        }
+    }
     PathBuf::from(".svn-agent-data")
 }
 
@@ -322,6 +335,5 @@ impl CacheManager {
 }
 
 pub fn wc_db_uri(wc_db: &Path) -> String {
-    let s = wc_db.to_string_lossy().replace('\\', "/");
-    format!("file:{}?mode=ro&immutable=1", s)
+    crate::review::path_to_file_url(wc_db) + "?mode=ro&immutable=1"
 }

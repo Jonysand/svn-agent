@@ -394,7 +394,7 @@ pub fn build_from_merge(store: &ReviewStore, args: &Value) -> Result<Value, Stri
             let prop_st = st.get("prop").and_then(|v| v.as_str()).unwrap_or("");
             let node_st = st.get("node").and_then(|v| v.as_str()).unwrap_or("");
             let is_conf = st.get("conflicted").and_then(|v| v.as_bool()).unwrap_or(false) || text_st == "conflicted";
-            if pstr.ends_with(".mine") || is_svn_rev_tmp(pstr) || pstr.contains("\\.svn\\") {
+            if pstr.ends_with(".mine") || is_svn_rev_tmp(pstr) || pstr.contains("\\.svn\\") || pstr.contains("/.svn/") {
                 continue;
             }
             let changed = (text_st != "normal" && text_st != "none" && text_st != "unversioned")

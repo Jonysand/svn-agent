@@ -3,10 +3,12 @@
 本工程是一个**零工作副本（Zero-Checkout）SVN 远程客户端、MCP 服务与提交前代码审阅工作台**，面向 AI 编码 Agent。
 
 ## 技术栈与构建约束
-- **纯 Rust + C++ 原生桥接**：严禁引入 Python 作为运行时依赖，严禁 fork `svn.exe` / `svnmucc.exe` 子进程（读取、提交、合并都直接调用 `libsvn_tsvn.dll` 的 RA / diff / merge / WC 接口）。
-- 构建辅助：`py -3 build.py` 自动定位 `vswhere` 与 Windows SDK 环境变量并执行 `cargo build --release`。
-- 链接库：通过 `build.rs` 读取 `libsvn_tsvn.dll` / `libapr_tsvn.dll` / `libaprutil_tsvn.dll`（默认在 `%ProgramFiles%\TortoiseSVN\bin` 或环境变量 `SVNAGENT_SVN_BIN` 下查找）的 PE 导出表生成 `.def` 与 `.lib` 导入库。
-- C++ 头文件位于 `native/include/`（Subversion / APR，Apache-2.0）。
+- **纯 Rust + C++ 原生桥接**：严禁引入 Python 作为运行时依赖，严禁 fork `svn.exe` / `svnmucc.exe` 子进程（读取、提交、合并都直接调用原生 libsvn 的 RA / diff / merge / WC 接口）。
+- 构建辅助：`py -3 build.py`（Windows 自动定位 `vswhere` 与 Windows SDK）；macOS / Linux 执行 `python3 build.py`（或直接 `cargo build --release`）。前置依赖：macOS 需 `brew install subversion`（Xcode/系统自带 svn 通常不含头文件）。
+- 链接库：
+  - Windows：`build.rs` 读取 `libsvn_tsvn.dll` / `libapr_tsvn.dll` / `libaprutil_tsvn.dll`（`%ProgramFiles%\TortoiseSVN\bin` 或 `SVNAGENT_SVN_BIN`）的 PE 导出表生成 `.lib`，头文件用 `native/include/`。
+  - macOS：`build.rs` 查找 Homebrew（`/opt/homebrew`、`/usr/local`，可用 `SVNAGENT_SVN_PREFIX` 等环境变量覆盖）的 `libsvn_*-1.dylib`、`libapr-1`、`libaprutil-1`，**优先使用系统安装的 Subversion/APR 头文件**（切勿在 macOS 包含 `native/include` 下的 Win32 `apr.h`，否则 ABI 不匹配），自动添加 rpath 保证脱离 `DYLD_LIBRARY_PATH` 运行。
+- 跨平台铁律：所有本地文件路径拼接用 `PathBuf::join`（禁止 `join(rel.replace('/', "\\"))`），传给 `libsvn` 的本地路径仅在 Windows 下转换分隔符（见 `src/ffi.rs` 的 `local_path_for_svn`）；`file://` URL 必须走 `review::path_to_file_url`（POSIX 下是 `file:///abs/path` 三斜杠）；打开 HTML 在 macOS 用 `open`、Linux 用 `xdg-open`、Windows 用 `ShellExecuteW`；默认数据目录 macOS 为 `~/Library/Application Support/SvnCliForAgent`。
 - **通用性铁律**：源码、测试与文档中**严禁硬编码任何特定公司/组织的内网 SVN 域名、内部路径、个人用户名或特定工单号格式**。仓库特定配置（默认仓库根、提交说明格式校验正则 `message_regex`、本地 WC 搜索目录等）统一放在仓库外的 `<data_dir>/config.json`（见 `src/config.rs`），通过环境变量覆盖。
 
 ## 重要开发铁律
@@ -30,6 +32,7 @@
    - `svn_client_diff7` 跨分支目录对比必须 `ignore_ancestry=TRUE` 且 `git_format=FALSE`（`git_format=TRUE` 叠加 `ignore_ancestry` 会把未变文件输出成假删除/假新增）；跨分支单文件 diff 使用 `engine.diff` 的内存双版本 diff；`ignore_props=true` 时 `properties_only` 必须为 `FALSE`（二者互斥）。
    - **`svn_client_ctx_t` 不可拷贝后调用**：libsvn 内部用 `offsetof(private_ctx, public_ctx)` 反推 `private_ctx` 指针，必须对 `svn_client_create_context2` 返回的原始指针设置字段并加锁串行使用，拷贝结构体会触发 `ctx.c magic_null` 断言。
    - 同一个 `svn_ra_session_t` 只能被单线程使用；并行网络请求通过 `Engine` 多槽会话池（`try_lock` 抢占独立 session 槽）实现。
+   - **libsvn 线程安全与池隔离铁律（尤其 macOS Keychain / Cyrus SASL）**：`auth_baton`（含 macOS 钥匙串 `SecKeychainSetUserInteractionAllowed` 首次 `dispatch_once` 与 `~/.subversion/auth` 文件读写）和 `svn_client_ctx_t` **绝不跨线程并发共享**；多个并发 `apr_pool_create`/`apr_pool_destroy` **绝不挂在同一个共享父池 `ctx->pool` 的子池链表上**（父池子链表非线程安全，会导致间歇性 `apr_thread_mutex_lock`/`_xzm_xzone_malloc` 段错误）。因此：每个 `ShSession` 必须用 `apr_pool_create(&pool, NULL)` 独立根池、独立的 `cfg` 哈希副本与独立的 `auth_baton`；`open_session`/`reparent` 及所有 `svn_client_*` 分别用 `global_open_mutex()` 与 `client_diff_mutex()` 串行保护握手/认证（keep-alive 数据请求仍在各 session 独立池上并行执行，不持锁）。
 5. **用户工作副本保护**：读取 `.svn/wc.db` 必须使用 `mode=ro&immutable=1` 只读方式。`sparse_wc` 目录属于工具自身，`reset`/`resolve`/`commit` 等破坏性操作必须做 `starts_with(engine.sparse_wc_root)` 硬路径校验，绝不触碰用户工作副本。
 6. **`grep` 纯远端零本地 WC 铁律与 `path_pattern` 契约**：
    - `grep`（`svn_grep`）**默认且始终**走纯远端 RA + 工具自有 CAS 缓存（`use_local_wc` 恒为 `false`），**绝不读取本地工作副本的 `wc.db` 或文件内容**（本地 WC 可能有未提交改动或版本落后，混入结果会导致误判行号和逻辑）。`call_tool` 入口也不得为 `grep` 触发 `wc_index.ensure_loaded`。
@@ -71,12 +74,9 @@
 - 移动端与跨设备约定：`store.get_meta()` 不含 `hunks`（只在导出 HTML 时重建），因此按 `review_id` 校验 `expected_content_sha256` 或计算跨渠道防重 `commit_sha256` 时**必须**使用 `bundle::content_sha256_for_store_meta` / `bundle::hydrate_meta_hunks`，保证与 HTML 内嵌哈希一致。行号列宽由 CSS 变量 `--gut-w`/`--sign-w` 与 `.gut-col`/`.sign-col` 统一驱动，修改断点时保持 `gut-sticky` 偏移与 `computeDiffTableMetrics` 一致。
 
 ## 修改后自检
-- `py -3 build.py`（零警告编译）
-- `py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t.test_local_full_lifecycle()"`
-- `py -3 tests/e2e_review_ui.py`
-- `py -3 tests/e2e_compare_review.py`
-- `py -3 tests/e2e_grep_remote.py`（纯远端 `grep` 正则路径剪枝、零本地 WC 污染、增量目录缓存与大小保护）
-- `py -3 tests/e2e_authz_commit.py`（本地 `svnserve` + `authz-db` 权限受限仓库：跨分支授权根自动分组、预检全回滚、部分提交重试、`wc_local` `include_files`）
+- Windows: `py -3 build.py` / macOS: `python3 build.py`（零警告编译）
+- `py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t.test_local_full_lifecycle()"`（macOS: `python3` 替代 `py -3`）
+- `tests/e2e_review_ui.py`、`tests/e2e_compare_review.py`、`tests/e2e_grep_remote.py`、`tests/e2e_authz_commit.py`（本地 `svnserve` + `authz-db`）、`tests/e2e_review_bundle.py`、`tests/e2e_merge_zero_wc.py`、`tests/e2e_mobile_handoff.py`、`tests/verify_remote_https_abort_and_mcp.py` 均已支持 Windows 与 macOS（macOS 下使用 `python3` 运行，测试内自动使用 `svn-agent` 与 `Path.as_uri()`）。
 - `node tests/browser_ui_check.mjs`（本机有 Edge/Chrome 时）
 - `py -3 tests/e2e_review_bundle.py`
 - `node tests/offline_bundle_browser_check.mjs`

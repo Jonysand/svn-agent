@@ -6,13 +6,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PROJ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const EXE = path.join(PROJ, 'target', 'release', 'svn-agent.exe');
-const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const BROWSER = fs.existsSync(EDGE) ? EDGE : CHROME;
+const EXE = path.join(PROJ, 'target', 'release', process.platform === 'win32' ? 'svn-agent.exe' : 'svn-agent');
+const BROWSER_CANDIDATES = process.platform === 'darwin' ? [
+  process.env.CHROME_BIN || '',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+] : [
+  process.env.CHROME_BIN || '',
+  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+];
+const BROWSER = BROWSER_CANDIDATES.find(p => p && fs.existsSync(p)) || BROWSER_CANDIDATES.find(Boolean) || '';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
@@ -58,7 +67,7 @@ async function emulateDevice(cdp, width, height, ua = IPHONE_UA, touch = true) {
   if (ua) await cdp.send('Emulation.setUserAgentOverride', { userAgent: ua });
 }
 
-function fileUrl(p) { return 'file:///' + p.replace(/\\/g, '/'); }
+function fileUrl(p) { return pathToFileURL(p).href; }
 
 async function main() {
   if (!fs.existsSync(BROWSER)) { console.log('SKIP: no Edge/Chrome installed'); return; }
@@ -68,7 +77,7 @@ async function main() {
   const shotsDir = path.join(PROJ, 'target', 'ui_screenshots');
   fs.mkdirSync(shotsDir, { recursive: true });
   execFileSync('svnadmin', ['create', repoDir]);
-  const rootUrl = 'file:///' + repoDir.replace(/\\/g, '/');
+  const rootUrl = pathToFileURL(repoDir).href;
 
   const mkLines = (tag, count = 110) => Array.from({ length: count }, (_, i) =>
     i === 0 ? `"""${tag} module"""` :
@@ -227,7 +236,7 @@ async function main() {
     })()`);
     await sleep(500);
     await cdp.screenshot(path.join(shotsDir, 'mobile_portrait.png'));
-    fs.copyFileSync(path.join(shotsDir, 'mobile_top.png'), path.join(PROJ, 'docs', 'review_mobile.png'));
+    if (process.env.UPDATE_DOCS_SCREENSHOTS === '1') fs.copyFileSync(path.join(shotsDir, 'mobile_top.png'), path.join(PROJ, 'docs', 'review_mobile.png'));
 
     console.log('[3] Drawers: open/close, backdrop, swipe-close, tap file auto-close, font sheet & modal fit...');
     const drawer3 = await cdp.eval(`(async () => {
