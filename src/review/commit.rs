@@ -415,7 +415,9 @@ impl ReviewStore {
             if targets.is_empty() {
                 return Err("没有勾选任何要提交的文件".into());
             }
-            let res = wc_commit(&self.engine.ctx, &targets, msg, 3)?;
+            let anchor = targets.first().and_then(|t| self.engine.resolve_remote_url_for_local_path(t))
+                .or_else(|| meta.get("dst_url").and_then(|v| v.as_str()).map(|s| s.to_string()));
+            let res = crate::ffi::wc_commit_with_verify(Some(&self.engine), &self.engine.ctx, &targets, msg, 3, anchor.as_deref())?;
             let _ = wc_revert(&self.engine.ctx, &wc_path, true);
             return Ok(res);
         }
@@ -460,7 +462,9 @@ impl ReviewStore {
             if targets.is_empty() {
                 return Err("没有勾选任何要提交的本地 WC 文件".into());
             }
-            return wc_commit(&self.engine.ctx, &targets, msg, depth_any);
+            let anchor = targets.first().and_then(|t| self.engine.resolve_remote_url_for_local_path(t))
+                .or_else(|| meta.get("files").and_then(|f| f.as_array()).and_then(|arr| arr.first()).and_then(|f0| f0.get("url")).and_then(|u| u.as_str()).map(|s| s.to_string()));
+            return crate::ffi::wc_commit_with_verify(Some(&self.engine), &self.engine.ctx, &targets, msg, depth_any, anchor.as_deref());
         }
 
         // Zero-WC: pre-check remote optimistic base, then server dry-run transaction (abort), then real atomic commit

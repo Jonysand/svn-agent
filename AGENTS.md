@@ -31,6 +31,12 @@
      - 优先级：同一事务内的 `propset`/`propdel svn:eol-style` > 远端目标文件 `svn:eol-style`；远端属性按仓库根池键 `|eol_props_w<N>` 用固定 8 个专属会话并行 `proplist` 预取（避免按文件 URL 建池撑爆 `sessions` 缓存并驱逐业务会话），仓库根不可读时回退 `with_session_anchored`；文件不存在（`E160013`/`E200009`/`E175007` 或 `not found`）视为无属性；其他属性读取错误必须中止提交，绝不静默绕过。无 `svn:eol-style` 的文件保持原字节不动。
      - 显式二进制（`CommitOp::skip_eol_normalize = true`，由 `binary_md5` 或零 WC 二进制合并设置）保持原始字节不做 EOL 转换；若目标最终同时有二进制 `svn:mime-type`（非 `text/*`，同事务 `propset`/`propdel` 优先于远端属性）与 `svn:eol-style`，返回明确错误拒绝混淆提交。
      - 同一文件的内容与属性修改由 `shim_commit.cpp` 合并进单次 `open/add` → `props` → `close` 周期，EOL 保护在 `CommitOp` 阶段处理字节即可，无需改变编辑器调用顺序。
+   - **提交日志（`svn:log`）UTF-8 乱码护栏铁律（`src/log_guard.rs`）**：
+     - **严禁引导 Agent 直接执行 `svn commit -m "中文"`**（本机代码页 936/GBK 会产生乱码）。若必须调用外部 `svn` CLI，必须先用 Python 写 **UTF-8 无 BOM** 临时文件：`open(p,'wb').write(msg.encode('utf-8'))`（**禁止用 `.ps1` 脚本、`Out-File`、`>` 生成**），再执行 `svn commit <files> -F <p> --encoding UTF-8`（漏写 `--encoding UTF-8` 会写成 `ä¸­æ–‡` 乱码）。修复乱码 log 可用 `svn propset svn:log --revprop -r <REV> -F <file> --encoding UTF-8` 或原生 `svn-agent fix-log`。
+     - svn-agent 所有提交/合并/审阅入口统一走 `log_guard::validate_log_text`（覆盖 `engine.commit_native_ops_with_authz_plan_opts`、`ffi::wc_commit`、`config::validate_commit_message`、`store.create_from_drafts` 与 `apply_client_patch`），拦截 BOM、NUL、`U+FFFD`、C1 控制符及经**可逆验证**确认的 `UTF-8→GBK` / `UTF-8→Latin-1/CP1252` 错码；**`dry_run` 和 `allow_placeholder_message=true` 均不得绕过**。正常中文严禁误伤（改动检测阈值必须跑 `log_guard` 单测）。
+     - **原生 UTF-8 直写 + `message_file` 支持**：MCP `message_file` 参数与 CLI `--message-file` 支持读取 UTF-8 **无 BOM** 文件（`log_guard::read_message_file_strict` 严格拒绝 BOM、UTF-16、GBK/ANSI、NUL 与 `.ps1`），进程内以 UTF-8 直传 libsvn `revprop_table` / `log_msg_func3`（不经控制台代码页）。
+     - **提交后回读验证与自动修复**：非 `dry_run` 提交返回 `log_verification`，在进程内回读 `svn:log` 原始字节比对，被改写时用 `shim_rev_prop_set`（`svn_ra_change_rev_prop2` / `svn_client_revprop_set2`）原子修复并二次回读；绝不因校验报错让上层误判提交失败而重试。
+     - **乱码 log 修复工具（`fix-log` / `svn_fix_log`）**：通过 RA `svn_ra_rev_prop` / `svn_ra_change_rev_prop2` 直接读写 UTF-8 原始字节（零临时文件），支持 `message` / `message_file` 显式指定或 `auto=true` 可逆自动还原；含 `U+FFFD` 等不可无损还原的错码绝不盲目覆盖。服务端未开启 `pre-revprop-change` 时返回原始错误信息。
 4. **服务器权限与 SVN API 边界情况**：
    - 部分服务器限制根路径浏览，`svn_ra_get_log2` 的 `paths` 参数**必须传非空数组**（空字符串表示 session 根），传 `NULL` 会被解释为仓库根而触发权限拒绝（`Item is not readable`）。
    - 若仓库根本身无读权限，仅传非空 `paths` 仍可能报 `E175013 Access to '/svn/!svn/rvr/<rev>' forbidden`；此时使用 `with_session_anchored(url, |s| s.log("", ...))` 将 session reparent 到目标子树再请求。
@@ -94,6 +100,7 @@
 - Windows: `py -3 build.py` / macOS: `python3 build.py`（零警告编译）
 - `py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t.test_local_full_lifecycle()"`（macOS: `python3` 替代 `py -3`）
 - `tests/e2e_review_ui.py`、`tests/e2e_compare_review.py`、`tests/e2e_grep_remote.py`、`tests/e2e_authz_commit.py`（本地 `svnserve` + `authz-db`）、`tests/e2e_review_bundle.py`、`tests/e2e_merge_zero_wc.py`、`tests/e2e_mobile_handoff.py`、`tests/verify_remote_https_abort_and_mcp.py` 均已支持 Windows 与 macOS（macOS 下使用 `python3` 运行，测试内自动使用 `svn-agent` 与 `Path.as_uri()`）。
+- `py -3 tests/e2e_log_guard.py`（本地隔离仓库验证提交说明 UTF-8 乱码护栏、`message_file` 严格无 BOM 校验、外部 `svn -F` 漏写 `--encoding UTF-8` 乱码复现与 `fix-log` 原生修复）
 - `tests/e2e_eol_guard.py`（本地隔离仓库验证零 WC 提交 EOL 保护：CRLF 归一化防 `--store-pristine no` 工作副本 E155017、同批 propset/propdel 覆盖、混合换行拦截、二进制保护；兼容 Windows 与 macOS。`--store-pristine` CLI 标志为 SVN 1.15+ 特性，1.14 客户端自动回退普通 checkout 并直接校验仓库字节）
 - `node tests/browser_ui_check.mjs`（本机有 Edge/Chrome 时）
 - `py -3 tests/e2e_review_bundle.py`

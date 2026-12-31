@@ -1822,4 +1822,63 @@ SHIM_EXPORT int shim_mergeinfo_filter_eligible(const char *existing_mergeinfo, c
     return n_out;
 }
 
+SHIM_EXPORT char *shim_rev_prop_get(void *sess_h, int64_t rev, const char *name,
+                                    size_t *out_len, int *found_out, char **err_out) {
+    ShSession *s = (ShSession *)sess_h;
+    if (out_len) *out_len = 0;
+    if (found_out) *found_out = 0;
+    if (rev < 0) {
+        if (err_out) *err_out = sh_dup_cstr("revision must be >= 0");
+        return NULL;
+    }
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_string_t *val = NULL;
+    svn_error_t *e = svn_ra_rev_prop(s->ra, (svn_revnum_t)rev, name ? name : SVN_PROP_REVISION_LOG, &val, tp);
+    if (e) {
+        if (err_out) *err_out = sh_format_err(e);
+        apr_pool_destroy(tp);
+        return NULL;
+    }
+    if (!val) {
+        apr_pool_destroy(tp);
+        return sh_dup_cstr("");
+    }
+    char *buf = (char *)sh_dup_buf(val->data, val->len, out_len);
+    if (found_out) *found_out = 1;
+    apr_pool_destroy(tp);
+    return buf;
+}
+
+SHIM_EXPORT int shim_rev_prop_set(void *sess_h, int64_t rev, const char *name,
+                                  const char *value_data, size_t value_len,
+                                  int has_old, const char *old_data, size_t old_len,
+                                  char **err_out) {
+    ShSession *s = (ShSession *)sess_h;
+    if (rev < 0) {
+        if (err_out) *err_out = sh_dup_cstr("revision must be >= 0");
+        return -1;
+    }
+    apr_pool_t *tp = svn_pool_create(NULL);
+    svn_string_t *val = value_data ? svn_string_ncreate(value_data, value_len, tp) : NULL;
+    const svn_string_t *old_holder = NULL;
+    const svn_string_t *const *old_pp = NULL;
+    if (has_old) {
+        svn_string_t *old_s = old_data ? svn_string_ncreate(old_data, old_len, tp) : NULL;
+        old_holder = old_s;
+        old_pp = &old_holder;
+        svn_boolean_t has_cap = FALSE;
+        svn_error_t *ce = svn_ra_has_capability(s->ra, &has_cap, SVN_RA_CAPABILITY_ATOMIC_REVPROPS, tp);
+        if (ce) { svn_error_clear(ce); has_cap = FALSE; }
+        if (!has_cap) old_pp = NULL;
+    }
+    svn_error_t *e = svn_ra_change_rev_prop2(s->ra, (svn_revnum_t)rev, name ? name : SVN_PROP_REVISION_LOG, old_pp, val, tp);
+    if (e) {
+        if (err_out) *err_out = sh_format_err(e);
+        apr_pool_destroy(tp);
+        return -1;
+    }
+    apr_pool_destroy(tp);
+    return 0;
+}
+
 } // extern "C"

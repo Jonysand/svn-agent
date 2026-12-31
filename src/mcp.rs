@@ -66,7 +66,7 @@ pub fn run_mcp(repo_root: Option<String>, data_dir: Option<PathBuf>, use_daemon:
                             "name": "svn-agent",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "SVN review workflow (applies in EVERY working directory): Never commit to remote SVN without explicit user confirmation. Before commit/merge/edit with review=true or svn_review_create, svn-agent exports a self-contained simplified-diff .html file and returns review_html_path. In Codex environments it ALSO returns codex_visualize_ref (a ready-made Codex Visualize reference token for an inline interactive diff preview): when codex_visualize_ref is present, you MUST emit its exact value verbatim ALONE on its own line (NO other text on that line, NOT in a code block, NOT in commentary) in your FINAL response of that turn so Codex renders the inline diff preview directly in the conversation; still keep review_html_path available as the full review HTML and commit target. Only after the user reviews the diff and explicitly confirms in chat, call svn_review_commit(review_file=review_html_path, expected_content_sha256=<reviewed content_sha256>, approve_first=true, message=..., included_files=...). To present an existing review_html_path via Codex visualize later, call svn_review_visualize(review_file=...). Outside Codex (no codex_visualize_ref), give review_html_path to the user as a clickable local file link for review. For branch diff comparison use svn_compare with review=true (read-only)."
+                        "instructions": "SVN review workflow (applies in EVERY working directory): Never commit to remote SVN without explicit user confirmation. Before commit/merge/edit with review=true or svn_review_create, svn-agent exports a self-contained simplified-diff .html file and returns review_html_path. In Codex environments it ALSO returns codex_visualize_ref (a ready-made Codex Visualize reference token for an inline interactive diff preview): when codex_visualize_ref is present, you MUST emit its exact value verbatim ALONE on its own line (NO other text on that line, NOT in a code block, NOT in commentary) in your FINAL response of that turn so Codex renders the inline diff preview directly in the conversation; still keep review_html_path available as the full review HTML and commit target. Only after the user reviews the diff and explicitly confirms in chat, call svn_review_commit(review_file=review_html_path, expected_content_sha256=<reviewed content_sha256>, approve_first=true, message=..., included_files=...). To present an existing review_html_path via Codex visualize later, call svn_review_visualize(review_file=...). Outside Codex (no codex_visualize_ref), give review_html_path to the user as a clickable local file link for review. For branch diff comparison use svn_compare with review=true (read-only). SVN LOG ENCODING GUARD: NEVER run `svn commit -m \"中文\"` (CP936/GBK console mojibake). Prefer svn-agent native commits or pass message (native UTF-8 in-process) / message_file (path to a UTF-8 WITHOUT BOM file written via Python `open(p,'wb').write(msg.encode('utf-8'))`, NEVER via .ps1 / Out-File / `>`) — svn-agent passes UTF-8 directly into libsvn with zero console transcoding. If external `svn` CLI is unavoidable, use `-F <utf8_no_bom_file> --encoding UTF-8`; fix garbled logs via svn_fix_log(url, rev, message|message_file|auto) or `svn propset svn:log --revprop -r <REV> -F <file> --encoding UTF-8`."
                     }
                 })
             }
@@ -79,6 +79,16 @@ pub fn run_mcp(repo_root: Option<String>, data_dir: Option<PathBuf>, use_daemon:
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let inner = dispatch_tool_name(name, &args);
+                // Resolve relative message_file against the MCP client's workspace cwd BEFORE
+                // any forwarding to a resident daemon (which may have a different cwd).
+                if let Some(mf) = args.get("message_file").and_then(|v| v.as_str()).map(str::to_string) {
+                    if !mf.trim().is_empty() {
+                        let abs = std::fs::canonicalize(&mf).map(|p| p.to_string_lossy().to_string()).unwrap_or(mf);
+                        if let Some(obj) = args.as_object_mut() {
+                            obj.insert("message_file".to_string(), json!(abs));
+                        }
+                    }
+                }
                 // Forward per-call Codex thread metadata (injected by Codex into params._meta) so the
                 // visualize directory belongs to the calling thread even when MCP processes are pooled.
                 if let Some(meta) = params.get("_meta") {

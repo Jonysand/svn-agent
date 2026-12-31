@@ -110,6 +110,7 @@ pub fn load_config(data_dir: &Path) -> AgentConfig {
 }
 
 pub fn validate_commit_message(cfg: &AgentConfig, msg: &str, allow_placeholder: bool) -> Result<(), String> {
+    crate::log_guard::validate_log_text(msg)?;
     let t = msg.trim();
     if t.is_empty() {
         return Err("提交说明（commit message）不能为空".into());
@@ -148,5 +149,6 @@ pub fn message_rule_json(cfg: &AgentConfig) -> Value {
         "message_regex": cfg.message_regex.clone().unwrap_or_default(),
         "message_placeholder": cfg.message_placeholder.clone().unwrap_or_default(),
         "message_hint": cfg.message_hint.clone().unwrap_or_default(),
+        "log_encoding_guard": crate::log_guard::message_rule_json_extra(),
     })
 }

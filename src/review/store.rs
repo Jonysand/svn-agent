@@ -283,7 +283,9 @@ impl ReviewStore {
     pub fn create_from_drafts(&self, spec: &Value, drafts: Vec<FileDraft>, extra_meta: Value) -> Result<Value, String> {
         let id = spec.get("review_id").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| self.next_id());
         let title = spec.get("title").and_then(|v| v.as_str()).unwrap_or("未命名审阅单").to_string();
-        let message = spec.get("message").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| crate::tools::default_message(&self.engine, "change"));
+        let raw_message = spec.get("message").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| crate::tools::default_message(&self.engine, "change"));
+        crate::log_guard::validate_log_text(&raw_message)?;
+        let message = crate::log_guard::normalize_log_newlines(&raw_message);
         let kind = spec.get("kind").and_then(|v| v.as_str()).unwrap_or("remote_ops").to_string();
         let base_url = spec.get("base_url").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let now = now_secs();
@@ -695,7 +697,8 @@ impl ReviewStore {
         let is_pending = cur_state == "pending";
 
         if let Some(m) = patch.get("message").and_then(|v| v.as_str()) {
-            meta["message"] = json!(m);
+            crate::log_guard::validate_log_text(m)?;
+            meta["message"] = json!(crate::log_guard::normalize_log_newlines(m));
         }
         if let Some(t) = patch.get("title").and_then(|v| v.as_str()) {
             if is_pending {

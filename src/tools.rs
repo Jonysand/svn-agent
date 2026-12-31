@@ -49,6 +49,32 @@ fn b_arg(args: &Value, key: &str, default: bool) -> bool {
 }
 
 pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Value, String> {
+    // Support `message_file` (strict UTF-8 without BOM) across every commit/review entry point.
+    // The bytes are decoded in-process and handed to libsvn as UTF-8 strings, never through a console code page.
+    let owned_args;
+    let args = if matches!(
+        name,
+        "edit" | "commit" | "put_files" | "merge" | "sparse_wc_commit"
+            | "review_create" | "review_update" | "review_commit" | "review_dry_run"
+    ) {
+        let mf = args
+            .get("message_file")
+            .or_else(|| args.get("log_file"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(mf) = mf {
+            let content = crate::log_guard::read_message_file_strict(mf)?;
+            let mut a = args.clone();
+            a["message"] = json!(content);
+            owned_args = a;
+            &owned_args
+        } else {
+            args
+        }
+    } else {
+        args
+    };
     if matches!(name, "cat" | "cat_many" | "ls" | "compare" | "find_paths") {
         let _ = engine.wc_index.ensure_loaded(&[]);
     }
@@ -532,7 +558,8 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
             if targets.is_empty() {
                 return Ok(json!({"committed": false, "reason": "no changes in sparse WC"}));
             }
-            let res = crate::ffi::wc_commit(&engine.ctx, &targets, msg, 3)?;
+            let anchor = targets.first().and_then(|t| engine.resolve_remote_url_for_local_path(t));
+            let res = crate::ffi::wc_commit_with_verify(Some(engine), &engine.ctx, &targets, msg, 3, anchor.as_deref())?;
             if b_arg(args, "cleanup_after_commit", true) {
                 // Revert remaining mergeinfo/changelist metadata left in WC so it's clean for next merge
                 let _ = crate::ffi::wc_revert(&engine.ctx, &wc, true);
@@ -568,6 +595,86 @@ pub fn call_tool(engine: &Arc<SvnEngine>, name: &str, args: &Value) -> Result<Va
         "review_commit" => crate::review::commit_review_tool(engine, args),
         "review_export" => crate::review::bundle::export_review_bundle_tool(engine, args),
         "review_visualize" => crate::review::review_visualize_tool(engine, args),
+        "fix_log" => {
+            let target = target_or_default(engine, args, &["url", "target", "path"]);
+            let rev = i_arg(args, "rev", -1);
+            if rev < 0 {
+                return Err("fix_log requires 'rev' (>= 0) and repository/subtree 'url'".into());
+            }
+            let before_raw = engine.get_rev_log_bytes(&target, rev)?;
+            let before_bytes = before_raw.clone().unwrap_or_default();
+            let before_info = crate::log_guard::inspect_stored_log_bytes(&before_bytes);
+            let has_explicit_msg = s_arg(args, "message").is_some() || s_arg(args, "message_file").is_some();
+            let (candidate_log, method) = if has_explicit_msg {
+                let m = if let Some(mf) = s_arg(args, "message_file").map(str::trim).filter(|s| !s.is_empty()) {
+                    crate::log_guard::read_message_file_strict(mf)?
+                } else {
+                    crate::log_guard::normalize_log_newlines(s_arg(args, "message").unwrap_or(""))
+                };
+                (m, "explicit_message".to_string())
+            } else {
+                let b_auto = b_arg(args, "auto", true);
+                if !b_auto {
+                    return Err("未提供 message / message_file，且 auto=false。请传入新的 UTF-8 提交说明或设置 auto=true 自动还原可逆乱码。".into());
+                }
+                let before_s = before_info.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                match crate::log_guard::attempt_auto_restore(before_s) {
+                    Some((restored, how)) => (restored, how),
+                    None => {
+                        return Ok(json!({
+                            "ok": true, "changed": false, "rev": rev, "url": target,
+                            "before": before_info,
+                            "message": "未能唯一、可逆地自动还原该乱码（可能包含已丢失字节的 U+FFFD 替换或 '?' 截断）。请确认原始提交意图后显式传入 message 或 UTF-8 无 BOM 的 message_file。",
+                        }));
+                    }
+                }
+            };
+            crate::log_guard::validate_log_text(&candidate_log)?;
+            let cand_norm = crate::log_guard::normalize_log_newlines(&candidate_log);
+            let cand_trim = cand_norm.trim_end_matches('\n');
+            let before_s_norm = before_info.get("text").and_then(|v| v.as_str()).unwrap_or("").replace("\r\n", "\n");
+            let already_ok = before_raw.is_some() && before_s_norm.trim_end_matches('\n') == cand_trim;
+            let dry_run = b_arg(args, "dry_run", false);
+            if already_ok {
+                return Ok(json!({
+                    "ok": true, "changed": false, "rev": rev, "url": target, "method": method,
+                    "looks_mojibake": before_info.get("looks_mojibake").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "before": before_info, "after": before_info,
+                    "message": format!("r{} 的 svn:log 已经是预期的 UTF-8 文本，无需修改", rev),
+                }));
+            }
+            if dry_run {
+                return Ok(json!({
+                    "ok": true, "dry_run": true, "would_change": true, "changed": false,
+                    "rev": rev, "url": target, "method": method,
+                    "before": before_info,
+                    "proposed_log": cand_norm,
+                    "message": "预演完成（未写入远端 revprop）。确认后去掉 dry_run 执行修复。",
+                }));
+            }
+            engine.set_rev_log_bytes(&target, rev, &cand_norm, before_raw.as_deref())?;
+            let after_raw = engine.get_rev_log_bytes(&target, rev)?;
+            let after_info = match after_raw {
+                Some(ref b) => crate::log_guard::inspect_stored_log_bytes(b),
+                None => json!({"missing": true}),
+            };
+            let verified = after_raw.as_deref().map(|b| {
+                String::from_utf8_lossy(b).replace("\r\n", "\n").trim_end_matches('\n') == cand_trim
+            }).unwrap_or(false);
+            Ok(json!({
+                "ok": true, "changed": true, "verified": verified, "dry_run": false,
+                "rev": rev, "url": target, "method": method,
+                "looks_mojibake": before_info.get("looks_mojibake").and_then(|v| v.as_bool()).unwrap_or(false),
+                "encoding": "UTF-8 (native libsvn revprop, locale-independent)",
+                "before": before_info,
+                "after": after_info,
+                "message": if verified {
+                    format!("已将 r{} 的 svn:log 修复为正确的 UTF-8 文本并回读确认一致", rev)
+                } else {
+                    format!("已提交 r{} 的 svn:log 修改，但回读字节与预期不完全一致（可能被 pre-revprop-change 钩子改写）", rev)
+                },
+            }))
+        }
         _ => Err(format!("unknown tool '{}'", name)),
     }
 }
@@ -769,14 +876,15 @@ pub fn tool_specs() -> Value {
                     "expected_rev": {"type": "integer", "default": -1},
                     "dry_run": {"type": "boolean", "default": false},
                     "review": {"type": "boolean", "default": false, "description": "Set true to NOT commit; instead return review_html_path (self-contained simplified diff HTML) for the user to review offline. Commit later via svn_review_commit(review_file=..., approve_first=true) only after user confirms."},
-                    "message": {"type": "string"}
+                    "message": {"type": "string", "description": "UTF-8 commit message (passed directly to libsvn as UTF-8, never through console code pages; mojibake/BOM is rejected)"},
+                    "message_file": {"type": "string", "description": "Path to a UTF-8 WITHOUT BOM message file (preferred for Chinese commit logs; rejects BOM/GBK/UTF-16/.ps1). Mutually overrides message."}
                 },
                 "required": ["url"]
             }
         },
         {
             "name": "svn_commit",
-            "description": "Atomically commit multiple zero-WC operations (put/mkdir/rm/cp/propset/propdel) in ONE new revision using native RA commit editor. Automatic parent dir creation and optimistic concurrency checks. Enforces svn:eol-style normalization before commit (same-tx propset svn:eol-style overrides remote property; files without svn:eol-style are untouched; eol_normalized_files count returned).",
+            "description": "Atomically commit multiple zero-WC operations (put/mkdir/rm/cp/propset/propdel) in ONE new revision using native RA commit editor. Automatic parent dir creation and optimistic concurrency checks. Enforces svn:eol-style normalization and UTF-8 log encoding guard (mojibake/BOM rejected even with allow_placeholder; non-dry-run commits verify stored svn:log bytes and auto-repair if altered). For Chinese logs prefer message_file (UTF-8 no BOM) or message (native UTF-8); NEVER run `svn commit -m \"中文\"`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -800,11 +908,12 @@ pub fn tool_specs() -> Value {
                             "required": ["action", "path"]
                         }
                     },
-                    "message": {"type": "string"},
+                    "message": {"type": "string", "description": "UTF-8 commit message (native libsvn UTF-8 revprop write; Chinese is safe here, unlike shell `svn commit -m`). Mojibake or U+FEFF BOM is rejected."},
+                    "message_file": {"type": "string", "description": "Optional path to a UTF-8 WITHOUT BOM commit message file (preferred for Chinese logs; generated e.g. via Python open(p,'wb').write(msg.encode('utf-8')), never via .ps1). Takes precedence over message. svn-agent reads it in-process as UTF-8 — no svn.exe --encoding needed."},
                     "review": {"type": "boolean", "default": false, "description": "Set true to produce review_html_path (simplified diff HTML bundle) without committing. Give the .html path to the user; commit later via svn_review_commit(review_file=..., approve_first=true)."},
                     "dry_run": {"type": "boolean", "default": false}
                 },
-                "required": ["base_url", "ops", "message"]
+                "required": ["base_url", "ops"]
             }
         },
         {
@@ -828,9 +937,26 @@ pub fn tool_specs() -> Value {
                     "dry_run": {"type": "boolean", "default": true},
                     "review": {"type": "boolean", "default": false, "description": "Set true to produce review_html_path (self-contained simplified diff HTML bundle, conflict markers visible) and NOT commit. Give the .html path to the user; commit via svn_review_commit(review_file=..., approve_first=true, resolved_overrides=...) after review."},
                     "keep_wc": {"type": "boolean", "default": true, "description": "For mode=sparse_wc: keep the isolated tool-owned sparse WC on disk so Agent can edit conflicted files locally and then call svn_sparse_wc_commit. Reset before each merge so merges are clean."},
-                    "message": {"type": "string"}
+                    "message": {"type": "string", "description": "UTF-8 commit message (passed natively to libsvn; Chinese safe; mojibake/BOM rejected)"},
+                    "message_file": {"type": "string", "description": "Optional UTF-8 WITHOUT BOM commit message file path (takes precedence over message)"}
                 },
                 "required": ["src_url", "dst_url"]
+            }
+        },
+        {
+            "name": "svn_fix_log",
+            "description": "Fix an existing garbled or incorrect SVN commit log message (svn:log revision property) directly via native libsvn UTF-8 revprop writes — ZERO temp files, ZERO shell encoding issues. Pass message or message_file (UTF-8 no BOM); or omit both to auto-restore reversible UTF-8/GBK/Latin-1 mojibake. Always reads back raw svn:log bytes to verify UTF-8 integrity.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Readable repository URL or subtree URL for opening the RA session (any URL in the same repository)"},
+                    "rev": {"type": "integer", "description": "Revision number whose svn:log to fix (>= 0)"},
+                    "message": {"type": "string", "description": "Correct UTF-8 commit message (native in-process UTF-8 write)"},
+                    "message_file": {"type": "string", "description": "Path to a UTF-8 WITHOUT BOM file containing the corrected message (preferred for Chinese logs; rejects BOM/GBK/UTF-16)"},
+                    "auto": {"type": "boolean", "default": true, "description": "When neither message nor message_file is given, attempt automatic reversible restoration of mojibake"},
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview proposed log and detection details without writing revprop"}
+                },
+                "required": ["url", "rev"]
             }
         },
         {
@@ -906,7 +1032,8 @@ pub fn tool_specs() -> Value {
                 "properties": {
                     "kind": {"type": "string", "enum": ["edit", "ops", "merge", "sparse_wc_merge", "wc_local", "branch_compare"], "description": "Inferred if omitted (ops present -> ops, dst_url present -> merge, wc_path -> wc_local, else edit)"},
                     "title": {"type": "string"},
-                    "message": {"type": "string", "description": "Commit message (if the repository requires a specific format, configure message_regex in config.json)"},
+                    "message": {"type": "string", "description": "UTF-8 commit message (passed natively to libsvn; mojibake/BOM rejected even with allow_placeholder_message=true)"},
+                    "message_file": {"type": "string", "description": "Optional UTF-8 WITHOUT BOM commit message file path (takes precedence over message)"},
                     "url": {"type": "string", "description": "For kind='edit': remote file URL"},
                     "old_text": {"type": "string"},
                     "new_text": {"type": "string"},
@@ -965,6 +1092,7 @@ pub fn tool_specs() -> Value {
                 "properties": {
                     "review_id": {"type": "string"},
                     "message": {"type": "string"},
+                    "message_file": {"type": "string", "description": "Optional UTF-8 WITHOUT BOM message file path (takes precedence over message)"},
                     "review_note": {"type": "string"},
                     "file_id": {"type": "string"},
                     "content": {"type": "string"},
@@ -1010,7 +1138,8 @@ pub fn tool_specs() -> Value {
                     "review_id": {"type": "string"},
                     "review_file": {"type": "string", "description": "Path to self-contained .html review bundle (alternative to review_id)"},
                     "approve_first": {"type": "boolean", "default": false, "description": "Set true only when user explicitly instructed to commit this content"},
-                    "message": {"type": "string", "description": "Optional commit message override (user-specified)"},
+                    "message": {"type": "string", "description": "Optional UTF-8 commit message override (native libsvn UTF-8 write; mojibake/BOM rejected)"},
+                    "message_file": {"type": "string", "description": "Optional UTF-8 WITHOUT BOM commit message file path (takes precedence over message)"},
                     "included_files": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of file IDs or paths to commit (e.g. ['f1','f3'])"},
                     "expected_content_sha256": {"type": "string", "description": "Optional content_sha256 shown on the reviewed HTML/viz card; reject if content differs (supported for both review_file and review_id)"},
                     "allow_placeholder_message": {"type": "boolean", "default": false},
@@ -1077,6 +1206,7 @@ pub fn dispatch_tool_name<'a>(name: &'a str, _args: &Value) -> &'a str {
         "svn_review_commit" => "review_commit",
         "svn_review_export" => "review_export",
         "svn_review_visualize" => "review_visualize",
+        "svn_fix_log" => "fix_log",
         other => other,
     }
 }

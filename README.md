@@ -159,7 +159,7 @@ args = ["mcp"]
   }
   ```
 
-重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 30 个工具。
+重启对应客户端后，Agent 即可直接调用 `svn_cat`、`svn_compare`、`svn_review_create` 等 31 个工具。
 
 ---
 
@@ -188,12 +188,12 @@ args = ["mcp"]
 字段说明：
 - `repo_root`：仓库根 URL（不传时可用环境变量 `SVNAGENT_REPO_ROOT` 或 `--repo-root`；传完整 URL 时会自动探测）。
 - `default_url`：MCP 工具未传 `url` 时的默认目录（不传时可用 `SVNAGENT_DEFAULT_URL`）。
-- `message_regex` / `message_placeholder` / `message_hint`：可选的提交说明格式校验。例如仓库提交钩子要求 `refs #单号` 格式，可设置 `"message_placeholder": "refs #000000"`, `"message_regex": "refs\\s*#\\d+"`。默认留空表示**只做非空校验**，适配任意 SVN 仓库。
+- `message_regex` / `message_placeholder` / `message_hint`：可选的提交说明格式校验。例如仓库提交钩子要求 `refs #单号` 格式，可设置 `"message_placeholder": "refs #000000"`, `"message_regex": "refs\\s*#\\d+"`。默认留空表示**只做非空校验**（此外始终启用 UTF-8 乱码护栏保护），适配任意 SVN 仓库。
 - `wc_search_roots`：本地工作副本元数据只读索引的搜索根目录列表（也可用环境变量 `SVNAGENT_WC_ROOTS` 分号分隔指定）。未配置时自动浅层扫描用户目录下的 `work` / `code` / `projects` 等常见目录。
 
 ---
 
-## 5. MCP 工具清单（29 个）
+## 5. MCP 工具清单（31 个）
 
 ### 5.1 远程代码阅读与检索（0 Checkout）
 
@@ -225,6 +225,36 @@ args = ["mcp"]
 | `svn_sparse_wc_commit` | 提交稀疏 WC 中的合并结果 |
 | `svn_sparse_wc_status` | 查看稀疏 WC 的 `status` |
 | `svn_sparse_wc_reset` | 清理/重置工具自有的稀疏 WC（有硬路径保护，绝不碰用户 WC） |
+| `svn_fix_log` | **修复乱码/错误的 SVN 提交日志（`svn:log` 版本属性）**：原生 libsvn UTF-8 revprop 写入，零临时文件、不经命令行代码页；支持传 `message` / `message_file`（UTF-8 无 BOM），或不传说明由 `auto` 自动逆向还原可逆乱码；写后自动回读原始字节确认一致 |
+
+#### 提交日志（`svn:log`）UTF-8 乱码护栏（`src/log_guard.rs`）
+在 Windows 代码页 936（GBK）环境下，直接执行 `svn commit -m "中文"`（或 PowerShell 直接 `-m` 传中文）会因控制台/ANSI 编码二次转换产生 `svn:log` 乱码。svn-agent 提供四层保护：
+
+1. **全入口乱码拦截**：所有提交与审阅入口（零 WC `commit_ops` / `merge` / `edit`、稀疏 WC 与本地 WC 提交、`review_create` / `review_update` / `review_dry_run` / `review_commit`）在写入前统一校验提交说明。若检测到乱码特征（UTF-8 BOM、NUL、`U+FFFD` 替换符簇、C1 控制符，或**可逆验证为** `UTF-8→GBK`、`UTF-8→Latin-1/CP1252` 错码的字符串），立即拒绝写入——`dry_run` 和 `allow_placeholder_message=true` 也**不能**绕过乱码护栏。正常中文说明经过严格可逆验证过滤，不会误伤。
+2. **原生 UTF-8 直写，不经任何控制台代码页**：svn-agent 的所有提交直接把 Rust UTF-8 字符串通过 libsvn 原生 `revprop_table`（`svn_ra_get_commit_editor3` / `svn_client_commit6`）写入，天然不受 CP936 影响。
+3. **支持 `message_file`（`--message-file`）读取 UTF-8 无 BOM 文件**：MCP 工具 `message_file` 参数和 CLI `--message-file`（`edit` / `commit` / `merge` / `fix-log` / `review create` / `review dry-run` / `review commit`）支持从文件读取提交说明。文件在进程内严格按 **UTF-8 无 BOM** 解码；带 UTF-8 BOM、UTF-16 BOM、GBK/ANSI 编码、含 NUL 或 `.ps1` 后缀的文件一律拒绝并给出正确写法提示。正确生成文件的方式（**禁止用 `.ps1` 脚本、`Out-File`、`>` 生成**）：
+   ```bash
+   # 用 Python 一次性写出 UTF-8 无 BOM 文件（不要写 .ps1 脚本来生成）
+   python -c "open(r'D:\tmp\svn_log.txt','wb').write('refs #12345 中文提交说明'.encode('utf-8'))"
+   # 交给 svn-agent（原生 UTF-8 直传 libsvn，无需 -F/--encoding 命令行转码）
+   svn-agent commit --base-url <URL> --ops @ops.json --message-file D:\tmp\svn_log.txt
+   ```
+   - 若 Agent 必须直接调用外部 `svn` CLI，则**严禁 `svn commit -m "中文"`**，必须用上面的 Python 方式写 UTF-8 无 BOM 临时文件后执行：
+     `svn commit <files> -F <p> --encoding UTF-8`（务必带 `--encoding UTF-8`，漏写会把 UTF-8 文件按系统 ANSI 误读为 `ä¸­æ–‡`）。
+   - 用外部 `svn` 修复乱码 log：`svn propset svn:log --revprop -r <REV> -F <file> --encoding UTF-8 <URL>`；或直接用 `svn-agent fix-log` 零临时文件完成。
+4. **提交后原生回读校验与自动修复**：非 `dry_run` 提交完成后（返回结果包含 `log_verification` 字段），svn-agent 在同一进程内通过原生 libsvn 接口回读新 revision 的 `svn:log` 原始字节并与预期文本比对；若被服务端旧钩子或中间层改写，自动用 UTF-8 原字节原子修复并二次确认。返回成功即代表提交本身已成功（绝不因日志校验异常诱导重试导致重复提交）。
+
+**修复已有乱码 log（`fix-log` / `svn_fix_log`）**：
+```bash
+# 自动还原可逆乱码（如漏写 --encoding 或 UTF-8 被按 Latin-1/CP1252、GBK 解读产生的可逆错码），支持 --dry-run 预览
+svn-agent fix-log --url <仓库内任意可读URL> -r <REV> --dry-run
+svn-agent fix-log --url <仓库内任意可读URL> -r <REV>
+
+# 显式指定正确的中文提交说明（传 --message 或 UTF-8 无 BOM 的 --message-file，进程内原生 UTF-8 写入）
+svn-agent fix-log --url <URL> -r <REV> --message-file D:\tmp\svn_log.txt
+svn-agent fix-log --url <URL> -r <REV> --message "refs #12345 正确的中文说明"
+```
+- 若乱码含有已丢失字节（如大量 `U+FFFD` 或 `?`）无法唯一无损还原，`fix-log` **绝不瞎猜覆盖**，会返回提示让 Agent 显式传入正确的 `message` 或 `message_file`。
 
 #### 零工作副本提交的 EOL（`svn:eol-style`）自动保护
 通过 `svn_edit` / `svn_commit` / 零 WC 合并（`mode='zero_wc'`）/ 零 WC 审阅单（`ops` 等）直接写入 SVN 时，绕过了本地工作副本层，因此工具会在提交前自动执行与官方 `svn commit` 一致的 EOL 归一化（直接调用 libsvn `svn_subst` 原生函数）：
@@ -286,13 +316,16 @@ svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve
 
 # 只提交其中一部分文件（例如 f1 和 f3），或临时换提交说明（无需改 HTML）
 svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve-first --files "f1,f3" --message "refs #12345 ..."
+
+# 或用 UTF-8 无 BOM 的提交说明文件（推荐中文提交说明使用）
+svn-agent review commit --file "D:\path\to\svn-review-commit-xxx.html" --approve-first --message-file D:\tmp\svn_log.txt
 ```
 
 **HTML 审阅包的安全与可靠性保证**：
 - **跨会话持久可用**：不依赖后台进程或端口；跨会话、跨天、Codex 重启后仍然可提交，甚至换到另一台装了 `svn-agent` 和凭据的电脑也能提交（零 WC 提交）。
 - **防篡改三重校验**：校验包级 `content_sha256` + 每个文件原始字节 SHA-1 哈希 + **强制检查展示的行与 `new_b64` 原始字节重新计算的 diff 完全一致**；给 Agent 的 diff 永远从原始字节实时重算。HTML 打开时也会自动在浏览器内自校验 SHA-256，不一致立即红条警告。
 - **防重复提交账本（Receipt）**：提交成功后写入 `<data_dir>/review_receipts/<commit_sha256>.json` 和 HTML 同目录的 `<文件名>.receipt.json`，并把回执写回 HTML；同一份内容再次提交直接返回「此前已提交」，不会写出第二个 revision。
-- **提交门禁**：需 `approve_first=true`（用户对话明确授权）；冲突文件、空提交说明或不符合 `message_regex` / `message_placeholder` 的说明一律拒绝。
+- **提交门禁**：需 `approve_first=true`（用户对话明确授权）；冲突文件、空提交说明、不符合 `message_regex` / `message_placeholder` 或含乱码/BOM 特征的说明一律拒绝。
 - **只读对比包不可提交**：跨分支只读对比（`branch_compare`）标记 `readonly=true`，后端硬门禁永久拒绝提交。
 
 ![并排 Diff 审阅界面](docs/review_split_diff.png)
@@ -443,6 +476,9 @@ py -3 -c "import sys; sys.path.insert(0, 'tests'); import e2e_local_repo as t; t
 # 2. 离线 HTML 审阅全生命周期测试（无后台服务、乐观锁、预演、提交）
 py -3 tests/e2e_review_ui.py
 py -3 tests/e2e_compare_review.py
+
+# 2.1 提交说明 UTF-8 乱码护栏 / --message-file / fix-log 原生修复测试
+py -3 tests/e2e_log_guard.py
 
 # 3. 真实浏览器无头点击回归 + 截图（需要本机安装 Edge 或 Chrome，Node.js 18+）
 node tests/browser_ui_check.mjs

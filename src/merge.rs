@@ -940,7 +940,8 @@ impl SvnEngine {
             } else if commit_targets.is_empty() {
                 commit_res = json!({"committed": false, "reason": "no WC changes produced"});
             } else {
-                commit_res = wc_commit(&self.ctx, &commit_targets, log_msg, 3)?;
+                let anchor = Some(dst_url.to_string());
+                commit_res = crate::ffi::wc_commit_with_verify(Some(self), &self.ctx, &commit_targets, log_msg, 3, anchor.as_deref())?;
                 committed = commit_res.get("committed").and_then(|v| v.as_bool()).unwrap_or(false);
             }
         }

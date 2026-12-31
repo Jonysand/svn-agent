@@ -70,6 +70,25 @@ extern "C" {
         message_only: c_int,
         err_out: *mut *mut c_char,
     ) -> *mut c_char;
+    fn shim_rev_prop_get(
+        sess: *mut c_void,
+        rev: i64,
+        name: *const c_char,
+        out_len: *mut usize,
+        found_out: *mut c_int,
+        err_out: *mut *mut c_char,
+    ) -> *mut c_char;
+    fn shim_rev_prop_set(
+        sess: *mut c_void,
+        rev: i64,
+        name: *const c_char,
+        value_data: *const c_char,
+        value_len: usize,
+        has_old: c_int,
+        old_data: *const c_char,
+        old_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> c_int;
     fn shim_dated_rev(sess: *mut c_void, epoch_micros: i64, err_out: *mut *mut c_char) -> *mut c_char;
     fn shim_proplist(sess: *mut c_void, path: *const c_char, rev: i64, err_out: *mut *mut c_char) -> *mut c_char;
     fn shim_file_fingerprint(sess: *mut c_void, path: *const c_char, rev: i64, err_out: *mut *mut c_char) -> *mut c_char;
@@ -462,6 +481,53 @@ impl RawSession {
         serde_json::from_str(&s).map_err(|e| format!("parse log json failed: {}", e))
     }
 
+    pub fn rev_prop_get(&self, rev: i64, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let cn = CString::new(name).map_err(|e| e.to_string())?;
+        let mut out_len: usize = 0;
+        let mut found: c_int = 0;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let p = unsafe { shim_rev_prop_get(self.ptr, rev, cn.as_ptr(), &mut out_len, &mut found, &mut err) };
+        if p.is_null() {
+            return Err(unsafe { take_err(err) });
+        }
+        if found == 0 {
+            unsafe { shim_free(p as *mut c_void) };
+            return Ok(None);
+        }
+        let bytes = if out_len > 0 {
+            unsafe { std::slice::from_raw_parts(p as *const u8, out_len).to_vec() }
+        } else {
+            Vec::new()
+        };
+        unsafe { shim_free(p as *mut c_void) };
+        Ok(Some(bytes))
+    }
+
+    pub fn rev_prop_set(
+        &self,
+        rev: i64,
+        name: &str,
+        value: Option<&[u8]>,
+        old: Option<Option<&[u8]>>,
+    ) -> Result<(), String> {
+        let cn = CString::new(name).map_err(|e| e.to_string())?;
+        let (has_old, old_ptr, old_len) = match old {
+            Some(Some(b)) => (1, b.as_ptr() as *const c_char, b.len()),
+            Some(None) => (1, std::ptr::null(), 0),
+            None => (0, std::ptr::null(), 0),
+        };
+        let (val_ptr, val_len) = match value {
+            Some(b) => (b.as_ptr() as *const c_char, b.len()),
+            None => (std::ptr::null(), 0),
+        };
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { shim_rev_prop_set(self.ptr, rev, cn.as_ptr(), val_ptr, val_len, has_old, old_ptr, old_len, &mut err) };
+        if rc != 0 {
+            return Err(unsafe { take_err(err) });
+        }
+        Ok(())
+    }
+
     pub fn log_messages(&self, rel_path: &str, start: i64, end: i64, limit: i32) -> Result<serde_json::Value, String> {
         let cp = CString::new(rel_path).map_err(|e| e.to_string())?;
         let mut err: *mut c_char = std::ptr::null_mut();
@@ -785,16 +851,41 @@ pub fn wc_status(ctx: &SvnContext, path: &std::path::Path, depth: i32) -> Result
 }
 
 pub fn wc_commit(ctx: &SvnContext, paths: &[PathBuf], log_msg: &str, depth: i32) -> Result<serde_json::Value, String> {
+    wc_commit_with_verify(None, ctx, paths, log_msg, depth, None)
+}
+
+/// `anchor_url` provides a remote repository URL for post-commit `svn:log` UTF-8 byte readback via a
+/// fresh RA session (never shares the WC commit's `client_ctx`).
+pub fn wc_commit_with_verify(
+    engine_opt: Option<&crate::engine::SvnEngine>,
+    ctx: &SvnContext,
+    paths: &[PathBuf],
+    log_msg: &str,
+    depth: i32,
+    anchor_url: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    crate::log_guard::validate_log_text(log_msg)?;
+    let norm_log = crate::log_guard::normalize_log_newlines(log_msg);
     let cpaths: Vec<CString> = paths.iter().map(|p| CString::new(local_path_for_svn(p)).unwrap()).collect();
     let ptrs: Vec<*const c_char> = cpaths.iter().map(|p| p.as_ptr()).collect();
-    let cm = CString::new(log_msg).map_err(|e| e.to_string())?;
+    let cm = CString::new(norm_log.as_str()).map_err(|e| e.to_string())?;
     let mut err: *mut c_char = std::ptr::null_mut();
     let p = unsafe { shim_wc_commit(ctx.ptr, ptrs.as_ptr(), ptrs.len() as c_int, cm.as_ptr(), depth, &mut err) };
     if p.is_null() {
         return Err(unsafe { take_err(err) });
     }
     let s = unsafe { take_str(p) };
-    serde_json::from_str(&s).map_err(|e| e.to_string())
+    let mut v: serde_json::Value = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    if let (Some(eng), Some(anchor), Some(rev)) = (
+        engine_opt,
+        anchor_url.filter(|u| !u.trim().is_empty()),
+        v.get("revision").and_then(|r| r.as_i64()),
+    ) {
+        if rev > 0 && v.get("committed").and_then(|c| c.as_bool()).unwrap_or(true) {
+            v["log_verification"] = crate::log_guard::verify_and_repair_committed_logs(eng, anchor, &[rev], &norm_log, true);
+        }
+    }
+    Ok(v)
 }
 
 extern "C" {

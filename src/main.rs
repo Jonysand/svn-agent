@@ -8,6 +8,7 @@ mod daemon;
 mod eol_guard;
 mod engine;
 mod ffi;
+mod log_guard;
 mod mcp;
 mod merge;
 mod path_filter;
@@ -235,6 +236,9 @@ enum Commands {
         /// Commit message (defaults to configured placeholder or "svn-agent edit")
         #[arg(long)]
         message: Option<String>,
+        /// Read UTF-8 (without BOM) commit message from a file (preferred for Chinese logs; rejects BOM/GBK/UTF-16/.ps1)
+        #[arg(long = "message-file", alias = "log-file")]
+        message_file: Option<String>,
     },
     /// Commit a JSON array of zero-WC operations
     Commit {
@@ -243,8 +247,12 @@ enum Commands {
         /// JSON string of ops array, or @path/to/ops.json, or '-' for stdin
         #[arg(long)]
         ops: String,
+        /// UTF-8 commit message (native libsvn UTF-8 write; never passes through OS console code pages)
         #[arg(long)]
-        message: String,
+        message: Option<String>,
+        /// Read UTF-8 (without BOM) commit message from a file (takes precedence over --message; write via Python open(p,'wb').write(msg.encode('utf-8')), never via .ps1)
+        #[arg(long = "message-file", alias = "log-file")]
+        message_file: Option<String>,
         #[arg(long)]
         dry_run: bool,
         /// Produce a pre-commit review sheet and open browser UI (never commits directly)
@@ -277,6 +285,30 @@ enum Commands {
         /// Commit message (defaults to configured placeholder or "svn-agent merge")
         #[arg(long)]
         message: Option<String>,
+        /// Read UTF-8 (without BOM) commit message from a file (takes precedence over --message)
+        #[arg(long = "message-file", alias = "log-file")]
+        message_file: Option<String>,
+    },
+    /// Fix an existing garbled or wrong SVN commit log (svn:log revprop) via native UTF-8 RA revprop calls (zero temp files)
+    FixLog {
+        /// Any readable repository or subtree URL in the repository (RA session anchor)
+        #[arg(long, short = 'u')]
+        url: String,
+        /// Revision number whose svn:log to fix
+        #[arg(long, short = 'r')]
+        rev: i64,
+        /// Correct UTF-8 commit message
+        #[arg(long)]
+        message: Option<String>,
+        /// Path to a UTF-8 WITHOUT BOM message file (takes precedence over --message)
+        #[arg(long = "message-file", alias = "log-file")]
+        message_file: Option<String>,
+        /// Automatically restore reversible mojibake when no --message/--message-file is given (default true; use --auto=false to disable)
+        #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
+        auto: bool,
+        /// Preview proposed log without writing revprop
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Find revisions matching a Redmine issue on source URL
     FindRevs {
@@ -354,6 +386,9 @@ enum ReviewAction {
         title: String,
         #[arg(long)]
         message: Option<String>,
+        /// Read UTF-8 (without BOM) commit message from a file (takes precedence over --message)
+        #[arg(long = "message-file", alias = "log-file")]
+        message_file: Option<String>,
         /// Do not auto-open browser
         #[arg(long)]
         no_open: bool,
@@ -402,6 +437,9 @@ enum ReviewAction {
         file: Option<String>,
         #[arg(long)]
         message: Option<String>,
+        /// Read UTF-8 (without BOM) message file (takes precedence over --message)
+        #[arg(long = "message-file", alias = "log-file")]
+        message_file: Option<String>,
         #[arg(long = "expect-sha256")]
         expect_sha256: Option<String>,
         #[arg(long)]
@@ -434,6 +472,9 @@ enum ReviewAction {
         file: Option<String>,
         #[arg(long)]
         message: Option<String>,
+        /// Read UTF-8 (without BOM) message file (takes precedence over --message)
+        #[arg(long = "message-file", alias = "log-file")]
+        message_file: Option<String>,
         /// Comma-separated file IDs (f1,f3) or paths to include (HTML bundle commit)
         #[arg(long)]
         files: Option<String>,
@@ -472,12 +513,27 @@ fn read_text_arg(s: &str) -> Result<String, String> {
     if s == "-" {
         let mut buf = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| e.to_string())?;
-        Ok(buf)
+        Ok(log_guard::normalize_log_newlines(&buf))
     } else if let Some(path) = s.strip_prefix('@') {
-        std::fs::read_to_string(path).map_err(|e| format!("read {} failed: {}", path, e))
+        let bytes = std::fs::read(path).map_err(|e| format!("read {} failed: {}", path, e))?;
+        log_guard::decode_message_bytes_strict(&bytes, path)
     } else {
-        Ok(s.to_string())
+        Ok(log_guard::normalize_log_newlines(s))
     }
+}
+
+/// Resolve CLI --message / --message-file (and legacy @file / '-' stdin) into a UTF-8 message string.
+fn resolve_cli_message(message: &Option<String>, message_file: &Option<String>, fallback: Option<String>) -> Result<Option<String>, String> {
+    if let Some(mf) = message_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(log_guard::read_message_file_strict(mf)?));
+    }
+    if let Some(m) = message {
+        if m == "-" || m.starts_with('@') {
+            return Ok(Some(read_text_arg(m)?));
+        }
+        return Ok(Some(log_guard::normalize_log_newlines(m)));
+    }
+    Ok(fallback.map(|m| log_guard::normalize_log_newlines(&m)))
 }
 
 fn print_value(v: &Value, compact: bool) {
@@ -676,10 +732,10 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
             "find_paths",
             json!({"url": url, "pattern": pattern, "max_depth": max_depth, "max_results": max_results, "exclude_dirs": exclude_dirs, "ext": ext}),
         )),
-        Commands::Edit { url, old, new, regex, from_file, expected_rev, commit, review, message } => {
+        Commands::Edit { url, old, new, regex, from_file, expected_rev, commit, review, message, message_file } => {
             let cfg = crate::config::load_config(_data_dir);
             let default_msg = cfg.message_placeholder.clone().map(|p| format!("{} svn-agent remote edit", p)).unwrap_or_else(|| "svn-agent remote edit".into());
-            let msg = message.clone().unwrap_or(default_msg);
+            let msg = resolve_cli_message(message, message_file, Some(default_msg))?.unwrap_or_default();
             let mut v = json!({
                 "url": url,
                 "old_text": old,
@@ -701,16 +757,19 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
             }
             Ok(("edit", v))
         }
-        Commands::Commit { base_url, ops, message, dry_run, review } => {
+        Commands::Commit { base_url, ops, message, message_file, dry_run, review } => {
             let txt = read_text_arg(ops)?;
             let parsed: Value = serde_json::from_str(&txt).map_err(|e| format!("invalid ops JSON: {}", e))?;
             let bu = base_url.clone().or_else(|| crate::config::load_config(_data_dir).default_url.clone()).ok_or("commit --review/--dry-run requires --base-url (or set default_url in config.json)")?;
-            Ok(("commit", json!({"base_url": bu, "ops": parsed, "message": message, "dry_run": dry_run, "review": review, "open": true})))
+            let cfg = crate::config::load_config(_data_dir);
+            let fallback = cfg.message_placeholder.clone().map(|p| format!("{} svn-agent commit", p)).unwrap_or_else(|| "svn-agent commit".into());
+            let msg = resolve_cli_message(message, message_file, Some(fallback))?.unwrap_or_default();
+            Ok(("commit", json!({"base_url": bu, "ops": parsed, "message": msg, "dry_run": dry_run, "review": review, "open": true})))
         }
-        Commands::Merge { src, dst, revs, issue, mode, resolve_policy, commit, dry_run, review, message } => {
+        Commands::Merge { src, dst, revs, issue, mode, resolve_policy, commit, dry_run, review, message, message_file } => {
             let cfg = crate::config::load_config(_data_dir);
             let default_msg = cfg.message_placeholder.clone().map(|p| format!("{} svn-agent merge", p)).unwrap_or_else(|| "svn-agent merge".into());
-            let msg = message.clone().unwrap_or(default_msg);
+            let msg = resolve_cli_message(message, message_file, Some(default_msg))?.unwrap_or_default();
             let mut v = json!({
                 "src_url": src,
                 "dst_url": dst,
@@ -740,6 +799,20 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
             if let Some(tr) = to_rev { v["start_rev"] = json!(tr); }
             Ok(("find_merge_revs", v))
         }
+        Commands::FixLog { url, rev, message, message_file, auto, dry_run } => {
+            let mut v = json!({"url": url, "rev": rev, "auto": auto, "dry_run": dry_run});
+            if let Some(mf) = message_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                // Resolve relative message_file against CLI invocation cwd (not daemon cwd)
+                v["message_file"] = json!(std::fs::canonicalize(mf).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| mf.to_string()));
+            } else if let Some(m) = message {
+                if m == "-" || m.starts_with('@') {
+                    v["message"] = json!(read_text_arg(m)?);
+                } else {
+                    v["message"] = json!(log_guard::normalize_log_newlines(m));
+                }
+            }
+            Ok(("fix_log", v))
+        }
         Commands::LocalWcs => Ok(("local_wcs", json!({}))),
         Commands::Stats => Ok(("stats", json!({}))),
         Commands::Call { tool, args } => {
@@ -751,7 +824,8 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 None => json!({}),
             };
             // Leak-free static name via mapping
-            let static_name: &'static str = match tool.as_str() {
+            let mapped = crate::tools::dispatch_tool_name(tool.as_str(), &obj);
+            let static_name: &'static str = match mapped {
                 "cat" => "cat",
                 "cat_many" => "cat_many",
                 "ls" => "ls",
@@ -781,7 +855,7 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
             Ok((static_name, obj))
         }
         Commands::Review { action } => match action {
-            ReviewAction::Create { kind, url, old, new, from_file, base_url, ops, src, dst, revs, issue, wc_path, mode, title, message, no_open, html_out, include_files } => {
+            ReviewAction::Create { kind, url, old, new, from_file, base_url, ops, src, dst, revs, issue, wc_path, mode, title, message, message_file, no_open, html_out, include_files } => {
                 let k = if kind.is_empty() {
                     if ops.is_some() { "ops" } else if dst.is_some() { "merge" } else if wc_path.is_some() { "wc_local" } else { "edit" }
                 } else { kind.as_str() };
@@ -792,7 +866,7 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(inf) = include_files {
                     v["include_files"] = json!(inf.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
                 }
-                if let Some(m) = message { v["message"] = json!(m); }
+                if let Some(m) = resolve_cli_message(message, message_file, None)? { v["message"] = json!(m); }
                 if let Some(u) = url { v["url"] = json!(u); }
                 if let Some(o) = old { v["old_text"] = json!(o); }
                 if let Some(n) = new { v["new_text"] = json!(n); }
@@ -835,8 +909,9 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(t) = thread_id { v["codex_thread_id"] = json!(t); }
                 Ok(("review_visualize", v))
             }
-            ReviewAction::DryRun { id, file, message, expect_sha256, files } => {
+            ReviewAction::DryRun { id, file, message, message_file, expect_sha256, files } => {
                 let mut v = json!({"message": message});
+                if let Some(m) = resolve_cli_message(message, message_file, None)? { v["message"] = json!(m); }
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
                 if let Some(s) = expect_sha256 { v["expected_content_sha256"] = json!(s); }
@@ -852,12 +927,12 @@ fn build_tool_args(cmd: &Commands, _data_dir: &PathBuf) -> Result<(&'static str,
                 if let Some(o) = out { v["out"] = json!(o); }
                 Ok(("review_export", v))
             }
-            ReviewAction::Commit { id, file, message, files, approve_first, allow_placeholder_message, force_recommit, expect_sha256 } => {
+            ReviewAction::Commit { id, file, message, message_file, files, approve_first, allow_placeholder_message, force_recommit, expect_sha256 } => {
                 let mut v = json!({"approve_first": approve_first, "allow_placeholder_message": allow_placeholder_message, "force_recommit": force_recommit});
                 if let Some(i) = id { v["review_id"] = json!(i); }
                 if let Some(f) = file { v["review_file"] = json!(f); }
                 if let Some(s) = expect_sha256 { v["expected_content_sha256"] = json!(s); }
-                if let Some(m) = message { v["message"] = json!(m); }
+                if let Some(m) = resolve_cli_message(message, message_file, None)? { v["message"] = json!(m); }
                 if let Some(fl) = files {
                     v["included_files"] = json!(fl.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
                 }

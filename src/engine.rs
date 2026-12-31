@@ -638,6 +638,62 @@ impl SvnEngine {
         self.with_session_anchored(&url, |s| s.log_messages("", start_rev, end_rev, limit))
     }
 
+    /// Resolve a local WC file/directory path to its corresponding remote URL by reading `wc.db` read-only.
+    /// Used after `wc_local` / `sparse_wc` commits to anchor an RA session for `svn:log` verification.
+    pub fn resolve_remote_url_for_local_path(&self, local_path: &std::path::Path) -> Option<String> {
+        let abs = std::fs::canonicalize(local_path).unwrap_or_else(|_| local_path.to_path_buf());
+        let mut cur = if abs.is_file() { abs.parent()?.to_path_buf() } else { abs.clone() };
+        loop {
+            let db_path = cur.join(".svn").join("wc.db");
+            if db_path.is_file() {
+                let conn_arc = self.wc_index.get_conn(&db_path).ok()?;
+                let conn = conn_arc.lock().ok()?;
+                let query_rel = abs.strip_prefix(&cur).ok()?.to_string_lossy().replace('\\', "/");
+                let sql = "SELECT r.root, n.repos_path FROM NODES n JOIN REPOSITORY r ON n.repos_id = r.id WHERE n.local_relpath = ?1 AND n.op_depth = 0 LIMIT 1";
+                let row: Result<(String, String), _> = conn.query_row(sql, rusqlite::params![query_rel], |r| Ok((r.get(0)?, r.get(1)?)));
+                if let Ok((root, rpath)) = row {
+                    let root_t = root.trim_end_matches('/');
+                    let rpath_t = rpath.trim_start_matches('/');
+                    return if rpath_t.is_empty() { Some(root_t.to_string()) } else { Some(format!("{}/{}", root_t, rpath_t)) };
+                }
+                // If `cur` itself is repo root dir or subdir and target wasn't committed at op_depth 0, try parent
+                let parent_query = query_rel.rsplit_once('/').map(|x| x.0).unwrap_or("");
+                let sql_dir = "SELECT r.root, n.repos_path FROM NODES n JOIN REPOSITORY r ON n.repos_id = r.id WHERE n.local_relpath = ?1 AND n.op_depth = 0 LIMIT 1";
+                if let Ok((root, rpath)) = conn.query_row(sql_dir, rusqlite::params![parent_query], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    let root_t = root.trim_end_matches('/');
+                    let rpath_t = rpath.trim_start_matches('/');
+                    return if rpath_t.is_empty() { Some(root_t.to_string()) } else { Some(format!("{}/{}", root_t, rpath_t)) };
+                }
+                return None;
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Read exact raw bytes of `svn:log` revprop for a revision (UTF-8, locale-independent).
+    pub fn get_rev_log_bytes(&self, target_url: &str, rev: i64) -> Result<Option<Vec<u8>>, String> {
+        if rev < 0 {
+            return Err("revision (-r) must be >= 0".into());
+        }
+        let (url, _rel) = self.rel_to_repo(target_url);
+        let anchor = if !url.is_empty() { url } else { self.resolve_repos_root_for(target_url) };
+        self.with_session_anchored(&anchor, |s| s.rev_prop_get(rev, "svn:log"))
+    }
+
+    pub fn set_rev_log_bytes(&self, target_url: &str, rev: i64, new_log: &str, expected_old: Option<&[u8]>) -> Result<(), String> {
+        if rev < 0 {
+            return Err("revision (-r) must be >= 0".into());
+        }
+        crate::log_guard::validate_log_text(new_log)?;
+        let norm = crate::log_guard::normalize_log_newlines(new_log);
+        let (url, _rel) = self.rel_to_repo(target_url);
+        let anchor = if !url.is_empty() { url } else { self.resolve_repos_root_for(target_url) };
+        self.with_session_anchored(&anchor, |s| s.rev_prop_set(rev, "svn:log", Some(norm.as_bytes()), expected_old.map(Some)))
+    }
+
     pub fn file_fingerprint(&self, target: &str, rev: i64) -> Result<Value, String> {
         let (url, _rel) = self.rel_to_repo(target);
         self.with_session_at(&url, |s| s.file_fingerprint(&url, rev))
@@ -946,6 +1002,9 @@ impl SvnEngine {
     }
 
     pub(crate) fn commit_native_ops_with_authz_plan_opts(&self, base_url: &str, native_ops: &[CommitOp], target_urls: &[String], log_msg: &str, dry_run: bool, preflight_already_done: bool) -> Result<Value, String> {
+        crate::log_guard::validate_log_text(log_msg)?;
+        let norm_log_msg = crate::log_guard::normalize_log_newlines(log_msg);
+        let log_msg = norm_log_msg.as_str();
         let (native_ops_guarded, eol_normalized_files) = crate::eol_guard::apply_eol_guard(self, native_ops, target_urls)?;
         let native_ops = &native_ops_guarded;
         let groups = crate::commit_plan::plan_groups(self, base_url, target_urls)?;
@@ -971,6 +1030,11 @@ impl SvnEngine {
                 obj.insert("split_by_authz".into(), json!(false));
                 obj.insert("total_ops".into(), json!(native_ops.len()));
                 obj.insert("eol_normalized_files".into(), json!(eol_normalized_files));
+                if !dry_run {
+                    let revs: Vec<i64> = res.get("revision").and_then(|v| v.as_i64()).into_iter().collect();
+                    let lv = crate::log_guard::verify_and_repair_committed_logs(self, &g.root_url, &revs, log_msg, true);
+                    res["log_verification"] = lv;
+                }
             }
             return Ok(res);
         }
@@ -1040,6 +1104,20 @@ impl SvnEngine {
         let revisions: Vec<i64> = succeeded_results.iter().map(|r| r.get("revision").and_then(|v| v.as_i64()).unwrap_or(-1)).collect();
         let committed_urls_flat: Vec<String> = committed_urls_by_group.values().flatten().cloned().collect();
         let max_rev = revisions.iter().copied().max().unwrap_or(-1);
+        let log_verification = if !dry_run {
+            let mut per_group = Vec::new();
+            for (idx, g) in groups.iter().enumerate() {
+                let rv = succeeded_results.get(idx).and_then(|r| r.get("revision").and_then(|v| v.as_i64())).into_iter().collect::<Vec<_>>();
+                per_group.push(crate::log_guard::verify_and_repair_committed_logs(self, &g.root_url, &rv, log_msg, true));
+            }
+            json!({
+                "all_match_expected": per_group.iter().all(|x| x.get("all_match_expected").and_then(|v| v.as_bool()).unwrap_or(false)),
+                "encoding": "UTF-8 (native libsvn revprop, locale-independent)",
+                "groups": per_group,
+            })
+        } else {
+            Value::Null
+        };
         Ok(json!({
             "committed": !dry_run,
             "aborted": dry_run,
@@ -1054,6 +1132,7 @@ impl SvnEngine {
             "commit_base_urls": groups.iter().map(|g| g.root_url.clone()).collect::<Vec<_>>(),
             "commits": succeeded_results,
             "committed_file_urls": committed_urls_flat,
+            "log_verification": log_verification,
             "note": format!("因服务端目录权限限制，本次改动自动按 {} 个授权子树根分别事务处理（每个子树根内部仍为原子 revision）。", groups.len()),
         }))
     }
