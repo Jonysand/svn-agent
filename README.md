@@ -256,7 +256,7 @@ args = ["mcp"]
 
 #### 在 Codex 中：直接内嵌渲染 diff（调用 Codex `visualize`）
 在 Codex（CLI / 桌面 App）会话里调用 MCP 审阅工具（或带 Codex 环境变量运行 CLI）时，工具除了返回完整的 `review_html_path`，还会自动返回 `codex_visualize_ref`：
-- **对话内直接看 diff，不用切窗口**：`codex_visualize_ref` 是标准的 Codex Visualize 引用（指向当前线程专属目录下的小于 1MB 的 HTML fragment），Agent 在最终回复中原样输出它，Codex 就会直接在对话流里渲染可交互 diff 卡片（支持并排/行内切换、字符级高亮、超宽行横向滚动、字号调节、上一处/下一处变更块跳转、文件切换、深浅色主题自适应），且**默认不再弹外部浏览器窗口**。
+- **对话内直接看 diff，不用切窗口**：`codex_visualize_ref` 是标准的 Codex Visualize 引用（指向当前线程专属目录下的小于 1MB 的 HTML fragment），Agent 在最终回复中原样输出它，Codex 就会直接在对话流里渲染可交互 diff 卡片（支持并排/行内切换、字符级高亮、超宽行横向滚动、字号调节、上一处/下一处变更块跳转、文件切换、深浅色主题自适应），且**默认不再弹外部浏览器窗口**。并排视图采用纯 `div` flex 布局（行号列固定在滚动区外、不随横向滚动移动；左右代码区统一内容宽度并联动横滑），即使遇到超长单行或宿主全局样式也不会出现代码与行号重叠错位。
 - **一键发回提交确认**：卡片底部「**确认提交给 Agent**」会把带 `expected_content_sha256` 的提交指令发回当前会话（只有用户点击才会触发）；也可以点「复制提交指令」粘贴到任意会话提交。提交时 `review_file` 渠道也会强校验 `expected_content_sha256`，确保提交的正是用户审阅过的版本。
 - **已有 HTML 随时内嵌展示**：对已有的审阅 HTML 调 `svn_review_visualize`（传 `review_file` 或 `review_id`），或 CLI `svn-agent review visualize --file <HTML路径>`，即可生成 `codex_visualize_ref` 在 Codex 内嵌展示。
 - **不在 Codex 里（如 DeepSeek Harness、普通终端）**：自动回退为纯本地 `review_html_path`（`file://` 链接）交付，行为完全不变。

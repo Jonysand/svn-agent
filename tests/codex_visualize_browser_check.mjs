@@ -123,7 +123,7 @@ async function main() {
   for (let i = 1; i <= 80; i++) {
     oldLines.push(`def block_${i}():`);
     newLines.push(`def block_${i}():`);
-    oldLines.push(`    return compute_value_${i}(alpha=${i}, beta=0)`);
+    oldLines.push(`    return compute_value_${i}(alpha=${i}, beta=0, legacy_left_segment_for_horizontal_scroll_testing_${'q'.repeat(85)})`);
     newLines.push(`    return compute_value_${i}(alpha=${i}, beta=99, gamma="extended_string_segment_for_horizontal_scroll_testing_${'z'.repeat(90)}")`);
     oldLines.push('');
     newLines.push('');
@@ -243,10 +243,10 @@ window.openai = {
       return {
         init: root.getAttribute('data-init'),
         modeText: root.querySelector('[data-role="btn-mode"]').textContent,
-        rows: root.querySelectorAll('.sv-table tbody tr').length,
+        rows: root.querySelectorAll('[data-pane="l"] .sv-code-line').length,
         hunkRows: root.querySelectorAll('[data-chg="1"]').length,
         highlights: root.querySelectorAll('.sv-hl').length,
-        addBgCells: root.querySelectorAll('td.sv-add-line').length,
+        addBgCells: root.querySelectorAll('.sv-code-line.sv-add-line').length,
         fontLabel: root.querySelector('[data-role="font-label"]').textContent,
         hasCommitBtn: !!root.querySelector('[data-role="btn-commit"]') && root.querySelector('[data-role="btn-commit"]').style.display !== 'none'
       };
@@ -281,35 +281,118 @@ window.openai = {
     }
 
     console.log('[3] Horizontal scrolling of long lines');
+    await evalInViz(`(function(){
+      const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])');
+      if (root.querySelector('[data-role="btn-mode"]').textContent !== '并排视图') root.querySelector('[data-role="btn-mode"]').click();
+      root.querySelector('[data-role="file-select"]').value = '0';
+      root.querySelector('[data-role="file-select"]').dispatchEvent(new Event('change'));
+      return true;
+    })()`);
+    await sleep(60);
+    await evalInViz(`(function(){
+      const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])');
+      const lCode = root.querySelector('[data-code-scroll="l"]');
+      const rCode = root.querySelector('[data-code-scroll="r"]');
+      lCode.scrollLeft = 220;
+      return true;
+    })()`);
+    await sleep(80);
     const scrollState = await evalInViz(`(function(){
       const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])');
-      root.querySelector('[data-role="btn-font-inc"]').click();
-      const sc = root.querySelector('.sv-scroll');
-      const before = sc.scrollLeft;
-      sc.scrollLeft = 220;
-      return { scrollWidth: sc.scrollWidth, clientWidth: sc.clientWidth, before, after: sc.scrollLeft };
+      const lCode = root.querySelector('[data-code-scroll="l"]');
+      const rCode = root.querySelector('[data-code-scroll="r"]');
+      const lPane = root.querySelector('[data-pane="l"]');
+      const rPane = root.querySelector('[data-pane="r"]');
+      const lGut = lPane.querySelector('.sv-gut-col');
+      const rGut = rPane.querySelector('.sv-gut-col');
+      const lGutRect = lGut.getBoundingClientRect();
+      const rGutRect = rGut.getBoundingClientRect();
+      const lPaneRect = lPane.getBoundingClientRect();
+      const rPaneRect = rPane.getBoundingClientRect();
+
+      // At gutter positions, elementsFromPoint must NEVER include code lines (gutter is opaque & covers scrolled text)
+      const midY = (lGutRect.top + Math.min(lGutRect.bottom, window.innerHeight) ) / 2 - 40;
+      const sampleY = Math.max(lGutRect.top + 30, Math.min(lGutRect.bottom - 10, lGutRect.top + 150));
+      function stackHasCode(x, y) {
+        return document.elementsFromPoint(x, y).some(el => el.classList && el.classList.contains('sv-code-line') && !el.classList.contains('sv-code-empty'));
+      }
+      const gutCleanL = !stackHasCode(lGutRect.left + lGutRect.width / 2, sampleY);
+      const gutCleanR = !stackHasCode(rGutRect.left + rGutRect.width / 2, sampleY);
+      // Right gutter area must never contain left-pane code lines
+      const rGutNoLeftCode = !document.elementsFromPoint(rGutRect.left + 10, sampleY).some(el => el.classList && el.classList.contains('sv-code-line') && el.getAttribute('data-side') === 'l');
+      // Gutter backgrounds must be opaque (not transparent)
+      const lBgOpaque = getComputedStyle(lGut).backgroundColor !== 'rgba(0, 0, 0, 0)' && getComputedStyle(lGut).backgroundColor !== 'transparent';
+      const rBgOpaque = getComputedStyle(rGut).backgroundColor !== 'rgba(0, 0, 0, 0)' && getComputedStyle(rGut).backgroundColor !== 'transparent';
+
+      // Compare corresponding rows y/height across entire file
+      const lRows = Array.from(lCode.querySelectorAll('.sv-code-line')).map(x => x.getBoundingClientRect());
+      const rRows = Array.from(rCode.querySelectorAll('.sv-code-line')).map(x => x.getBoundingClientRect());
+      let maxYDiff = 0, maxHDiff = 0;
+      for (let i = 0; i < Math.min(lRows.length, rRows.length); i++) {
+        maxYDiff = Math.max(maxYDiff, Math.abs(lRows[i].top - rRows[i].top));
+        maxHDiff = Math.max(maxHDiff, Math.abs(lRows[i].height - rRows[i].height));
+      }
+      return {
+        lAfter: lCode.scrollLeft, rAfter: rCode.scrollLeft,
+        lGutOff: Math.round(lGutRect.left - lPaneRect.left),
+        rGutOff: Math.round(rGutRect.left - rPaneRect.left),
+        gutCleanL, gutCleanR, rGutNoLeftCode, lBgOpaque, rBgOpaque,
+        countEq: lRows.length === rRows.length,
+        maxYDiff, maxHDiff,
+        lGutW: Math.round(lGutRect.width), rGutW: Math.round(rGutRect.width),
+        widthEqual: lCode.scrollWidth === rCode.scrollWidth && lCode.scrollWidth > lCode.clientWidth
+      };
     })()`);
-    if (!(scrollState.scrollWidth > scrollState.clientWidth) || scrollState.after <= scrollState.before) {
+    if (scrollState.lAfter < 100 || scrollState.rAfter !== scrollState.lAfter
+        || scrollState.lGutOff !== 0 || scrollState.rGutOff !== 0
+        || !scrollState.gutCleanL || !scrollState.gutCleanR || !scrollState.rGutNoLeftCode || !scrollState.lBgOpaque || !scrollState.rBgOpaque
+        || !scrollState.countEq || scrollState.maxYDiff !== 0 || scrollState.maxHDiff !== 0
+        || scrollState.lGutW !== 44 || scrollState.rGutW !== 44 || !scrollState.widthEqual) {
       throw new Error('Horizontal scroll failed: ' + JSON.stringify(scrollState));
     }
-    await evalInViz(`(function(){ const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])'); root.querySelector('[data-role="btn-mode"]').click(); })()`);
+    await cdp.screenshot(path.join(shotsDir, 'viz_codex_split_hscroll.png'));
+
+    // Test independent scroll toggle while in split mode
+    await evalInViz(`(function(){
+      const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])');
+      root.querySelector('[data-role="btn-link-scroll"]').click();
+      root.querySelector('[data-code-scroll="l"]').scrollLeft = 60;
+      return true;
+    })()`);
+    await sleep(60);
+    const indep = await evalInViz(`(function(){
+      const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])');
+      const out = { l: root.querySelector('[data-code-scroll="l"]').scrollLeft, r: root.querySelector('[data-code-scroll="r"]').scrollLeft };
+      root.querySelector('[data-role="btn-link-scroll"]').click();
+      return out;
+    })()`);
+    if (indep.l !== 60 || indep.r !== 220) throw new Error('Independent hscroll failed: ' + JSON.stringify(indep));
+
+    // Capture inline mode with horizontal scroll
+    await evalInViz(`(function(){ const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])'); root.querySelector('[data-role="btn-mode"]').click(); root.querySelector('[data-code-scroll="i"]').scrollLeft = 260; })()`);
+    await sleep(100);
     await cdp.screenshot(path.join(shotsDir, 'viz_codex_inline_scroll.png'));
 
+    // Switch back to split mode
+    await evalInViz(`(function(){ const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])'); root.querySelector('[data-role="btn-mode"]').click(); })()`);
+    await sleep(80);
     console.log('[4] Prev/next diff jump + file switching');
     const navState = await evalInViz(`(async function(){
       const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])');
       root.querySelector('[data-role="btn-next-hunk"]').click();
       await new Promise(r => setTimeout(r, 350));
-      const topAfterNext = root.querySelector('.sv-scroll').scrollTop;
+      const vscEl = root.querySelector('.sv-vscroll');
+      const st1 = root.querySelector('[data-role="status"]').textContent;
+      const topAfterNext = root.querySelector('.sv-vscroll').scrollTop;
       root.querySelector('[data-role="btn-next-hunk"]').click();
       await new Promise(r => setTimeout(r, 350));
-      const topAfterSecond = root.querySelector('.sv-scroll').scrollTop;
+      const topAfterSecond = root.querySelector('.sv-vscroll').scrollTop;
       root.querySelector('[data-role="btn-prev-hunk"]').click();
       await new Promise(r => setTimeout(r, 350));
-      const topAfterPrev = root.querySelector('.sv-scroll').scrollTop;
+      const topAfterPrev = root.querySelector('.sv-vscroll').scrollTop;
       root.querySelector('[data-role="btn-next-file"]').click();
       const counterAfterNextFile = root.querySelector('[data-role="file-counter"]').textContent;
-      return { topAfterNext, topAfterSecond, topAfterPrev, counterAfterNextFile };
+      return { topAfterNext, topAfterSecond, topAfterPrev, counterAfterNextFile,  st1, stLast: root.querySelector('[data-role="status"]').textContent, chgCount: root.querySelectorAll('[data-chg="1"]').length };
     })()`);
     if (!(navState.topAfterSecond > navState.topAfterNext) || !(navState.topAfterPrev < navState.topAfterSecond) || navState.counterAfterNextFile.trim() !== '2 / 2') {
       throw new Error('Navigation failed: ' + JSON.stringify(navState));
@@ -334,6 +417,34 @@ window.openai = {
     if (!followUp.calls || followUp.calls.length !== 1 || !followUp.calls[0].prompt.includes('approve_first=true')) {
       throw new Error('sendFollowUpMessage was not called with commit prompt: ' + JSON.stringify(followUp.calls));
     }
+    console.log('[6] Hostile external CSS immunity (table/td/preflight overrides)');
+    const immunity = await evalInViz(`(function(){
+      const style = document.createElement('style');
+      style.id = 'hostile-test-style';
+      style.textContent = 'div, span { display: block !important; padding: 20px 30px !important; margin: 5px !important; border: 2px solid red !important; font-family: serif !important; line-height: 40px !important; height: auto !important; max-height: none !important; width: auto !important; min-width: 0 !important; }';
+      document.head.appendChild(style);
+      const root = document.querySelector('div[id^="svn-viz-"]:not([id*="data-"])');
+      if (root.querySelector('[data-role="btn-mode"]').textContent !== '并排视图') root.querySelector('[data-role="btn-mode"]').click();
+      root.querySelector('[data-role="btn-prev-file"]').click();
+      const lCode = root.querySelector('[data-code-scroll="l"]');
+      const rCode = root.querySelector('[data-code-scroll="r"]');
+      const ll = Array.from(lCode.querySelectorAll('.sv-code-line')).slice(0, 12);
+      const rr = Array.from(rCode.querySelectorAll('.sv-code-line')).slice(0, 12);
+      const yDiff = ll.map((el, i) => Math.abs(el.getBoundingClientRect().top - rr[i].getBoundingClientRect().top));
+      const heights = ll.map(el => Math.round(el.getBoundingClientRect().height));
+      const hbar = root.querySelector('.sv-hbar');
+      const rGut = root.querySelector('[data-pane="r"] .sv-gut-col').getBoundingClientRect();
+      const gutterHasNoLeftCode = !document.elementsFromPoint(rGut.left + 10, rGut.top + 50).some(el => el.classList && el.classList.contains('sv-code-line') && el.getAttribute('data-side') === 'l');
+      const hbarLeft = hbar.getBoundingClientRect().left - root.querySelector('.sv-vscroll').getBoundingClientRect().left;
+      const fontFam = getComputedStyle(ll[0]).fontFamily;
+      style.remove();
+      return { maxYDiff: Math.max(...yDiff), heights, fontFam, hbarText: hbar.textContent, hbarLeft, gutterHasNoLeftCode };
+    })()`);
+    if (immunity.maxYDiff !== 0 || immunity.heights.some(h => h !== immunity.heights[0] || h > 25) || !immunity.hbarText.startsWith('@@ -') || Math.round(immunity.hbarLeft) !== 0 || immunity.fontFam.includes('serif') || !immunity.gutterHasNoLeftCode) {
+      throw new Error('External CSS immunity failed: ' + JSON.stringify(immunity));
+    }
+
+
     if (cdp.exceptions.length) {
       throw new Error('Uncaught JS exceptions during visualize interaction: ' + cdp.exceptions.join('; '));
     }
@@ -351,3 +462,4 @@ main().catch(err => {
   console.error(err);
   process.exit(1);
 });
+
